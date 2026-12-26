@@ -785,7 +785,7 @@ export class ToolBridgeHub {
         const img = images[0];
         const mediaType = typeof img.mediaType === "string" && img.mediaType ? img.mediaType : "image/png";
         const ext = mediaType === "image/jpeg" ? ".jpg" : mediaType === "image/webp" ? ".webp" : mediaType === "image/gif" ? ".gif" : ".png";
-        const base = path.basename(String(pending.originalPath || "image")).replace(/\.[^.]+$/u, "") || "image";
+        const base = (String(pending.originalPath || "image").split(/[\\/]/u).pop() || "image").replace(/\.[^.]+$/u, "") || "image";
         // Capy 桌面端 read 对图片返回 kind:"media"；bytes 按 schema codec 为 base64 字符串。
         this.finish(pending, { kind: "media", mediaKind: "image", name: `${base}${ext}`, mediaType, bytes: img.data, isError: false });
         return true;
