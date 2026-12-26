@@ -4,7 +4,7 @@ import { recoverStaleHeldTool } from "../src/capy/application/chat.mjs";
 import { learnToolLimits, clampToolCalls, parseArgLimit } from "../src/capy/application/tool-limits.mjs";
 import { guardRegionRefusalStream } from "../src/capy/application/response-guards.mjs";
 
-test("recoverStaleHeldTool does NOT kill in-flight heldTool (busy or live pending)", () => {
+test("recoverStaleHeldTool does NOT kill live pending tool calls; lock holder (entry.busy) may recover", () => {
   const calls = [];
   const options = {
     toolBridge: {
@@ -16,10 +16,12 @@ test("recoverStaleHeldTool does NOT kill in-flight heldTool (busy or live pendin
     nativeToolGuard: { unblock: () => calls.push(["unblock"]) },
     conversations: { dropIfCurrent: () => { calls.push(["dropIfCurrent"]); return true; } },
   };
-  assert.equal(recoverStaleHeldTool(options, "k1", { jamId: "jam_1", heldTool: true, busy: true }), false);
   options.toolBridge.hasPending = () => true;
   assert.equal(recoverStaleHeldTool(options, "k1", { jamId: "jam_1", heldTool: true }), false);
   assert.equal(calls.some((c) => c[0] === "failAll" || c[0] === "dropIfCurrent"), false);
+  // 调用方已通过 acquire() 持有该 entry，busy=true 是当前请求自己设的，不应阻止自愈。
+  options.toolBridge.hasPending = () => false;
+  assert.equal(recoverStaleHeldTool(options, "k1", { jamId: "jam_1", heldTool: true, busy: true }), true);
 });
 
 test("recoverStaleHeldTool drops mapping before releasing bridge, and respects dropIfCurrent result", () => {

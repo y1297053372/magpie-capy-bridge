@@ -21,8 +21,10 @@ function onceRelease(fn) {
 // 上一次工具调用处于 heldTool 等待回传，但对应的 role:tool 始终没回来（例如进程重启或客户端取消），
 // 内存中已无 pending 但映射仍标 heldTool，导致 threadState 长期 busy/waiting。
 // 只在「确认该映射无在途工具 pending」时才自愈，且先安全解绑映射再清理桥上下文，避免误杀在途请求。
+// 注意：调用方此时已经通过 conversations.acquire() 持有该 entry（entry.busy 必然是当前请求自己设的），
+// 因此这里不能以 entry.busy 判断“是否在途”；别的请求并发时会先被 acquire 的 busy 分支挡住，不会走到这里。
 export function recoverStaleHeldTool(options, key, entry) {
-  if (!entry?.heldTool || entry.busy === true)
+  if (!entry?.heldTool)
     return false;
   const jamId = entry.jamId;
   if (options.toolBridge?.hasPending?.(jamId))

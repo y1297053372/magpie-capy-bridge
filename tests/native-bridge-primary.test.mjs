@@ -355,6 +355,36 @@ test("主轨：DSH read_image 回传的合成图片消息随工具结果 settle 
   assert.ok(second.some((e) => e.type === "delta" && e.text.includes("看到了")));
 });
 
+test("主轨：重载后旧 jam 无 pending 且探测 busy 时自愈并新建线程，不再 503", async () => {
+  const calls1 = { create: [], send: [], interrupt: [] };
+  const hub1 = new ToolBridgeHub({ batchMs: 5, waitMs: 5000 });
+  const conversations = new ConversationRegistry();
+  const realtime1 = { async* stream({ onSubscribed }) { onSubscribed?.(); await new Promise(() => {}); } };
+  const app1 = makeApp(calls1, (jamId) => {
+    hub1.hold(jamId, { handler: "bash", params: { command: "Get-Date" }, invocationId: "inv_heal", respond: () => {} });
+  });
+  const chat1 = makeChat({ app: app1, realtime: realtime1, toolBridge: hub1, nativeBridgePrimary: true, conversations });
+  const conversation = { sessionId: "s-heal" };
+  const first = await collect(chat1.stream(session, { model: "m", messages: [{ role: "user", content: "现在几点" }], tools: CLIENT_TOOLS }, { modelId: "m", conversation }));
+  const toolEvent = first.find((e) => e.type === "tool");
+  assert.ok(toolEvent);
+  const oldJam = calls1.create[0].input.jamId;
+  // 模拟插件重载：新的 ChatUseCase + 新的空 ToolBridgeHub（旧 pending 已不在内存），持久化映射仍在。
+  const calls2 = { create: [], send: [], interrupt: [] };
+  const hub2 = new ToolBridgeHub({ batchMs: 5, waitMs: 5000 });
+  const realtime2 = { async* stream({ onSubscribed }) { onSubscribed?.(); yield { type: "delta", text: "恢复后回答" }; yield { type: "done" }; } };
+  const chat2 = makeChat({ app: makeApp(calls2), realtime: realtime2, toolBridge: hub2, nativeBridgePrimary: true, conversations });
+  chat2.threadState = async () => "busy";
+  const messages = [
+    { role: "user", content: "现在几点" },
+    { role: "assistant", content: "", toolCalls: toolEvent.calls.map((c) => ({ id: c.id, name: c.name, arguments: c.arguments })) },
+    { role: "tool", toolCallId: toolEvent.calls[0].id, content: "2026-12-26 19:00:00" },
+  ];
+  const second = await collect(chat2.stream(session, { model: "m", messages, tools: CLIENT_TOOLS }, { modelId: "m", conversation }));
+  assert.equal(calls2.create.length, 1, "自愈后应新建线程继续，而不是反复 503");
+  assert.ok(second.some((e) => e.type === "delta" && e.text.includes("恢复后回答")));
+});
+
 test("附件预处理不会上传 read_image 的合成图片消息，保留 data URL 供工具桥回传", async () => {
   const messages = [
     { role: "tool", toolCallId: "c1", content: "text" },
