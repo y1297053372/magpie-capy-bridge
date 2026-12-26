@@ -1,0 +1,108 @@
+// 免费广告/零消耗模型动态发现：合并 App /app/models 与 /app/orgs/{org}/models/routing。
+// 只借鉴跨项目验证的判定口径（不复制第三方代码），严格避免 pricing:null 被当成 0 价扣费。
+
+function isUnavailable(value) {
+  if (value === null || value === undefined || value === false || value === "")
+    return false;
+  return true;
+}
+
+export function isZeroCostFirstParty(raw) {
+  if (!raw || typeof raw !== "object")
+    return false;
+  if (raw.auth !== "capy" || raw.byok === true || isUnavailable(raw.unavailable))
+    return false;
+  if (raw.route && typeof raw.route === "object" && (raw.route.locked === true || raw.route.skipped != null))
+    return false;
+  const p = raw.pricing;
+  if (!p || typeof p !== "object")
+    return false;
+  const zero = (v) => v === 0 || v === 0.0;
+  return zero(p.input) && zero(p.output) && (p.cacheRead === undefined || zero(p.cacheRead)) && (p.cacheWrite === undefined || zero(p.cacheWrite));
+}
+
+function effortList(raw) {
+  const list = Array.isArray(raw?.efforts) ? raw.efforts : Array.isArray(raw?.reasoningModes) ? raw.reasoningModes : [];
+  return list.filter((m) => typeof m === "string" && m.trim());
+}
+
+export function extractRoutingFreeIds(body) {
+  const ids = new Map();
+  for (const cred of body?.credentials ?? []) {
+    for (const tick of cred?.ticks ?? []) {
+      for (const m of tick?.models ?? []) {
+        const id = String(m?.entryId ?? m?.id ?? "").trim();
+        if (!id.endsWith("-ads") || m?.ticked === false || m?.ads === false)
+          continue;
+        const name = String(m?.name ?? id);
+        if (!ids.has(id))
+          ids.set(id, { id, name, reasoningModes: ["none", "low", "high", "max"], free: true, ads: true });
+      }
+    }
+  }
+  return [...ids.values()];
+}
+
+export function mergeFreeModelSources(appModels, routingBody, staticExtras = []) {
+  const map = new Map();
+  const appList = Array.isArray(appModels) ? appModels : (Array.isArray(appModels?.items) ? appModels.items : Array.isArray(appModels?.models) ? appModels.models : []);
+  for (const m of appList) {
+    if (!isZeroCostFirstParty(m))
+      continue;
+    const id = String(m.id ?? "").trim();
+    if (!id)
+      continue;
+    const modes = effortList(m);
+    map.set(id, {
+      id,
+      name: String(m.name ?? id),
+      ...(modes.length ? { reasoningModes: modes } : {}),
+      ...(typeof m.limits?.context === "number" && m.limits.context > 0 ? { contextLimit: m.limits.context } : {}),
+      ...(typeof m.limits?.output === "number" && m.limits.output > 0 ? { outputLimit: m.limits.output } : {}),
+      free: true,
+      ads: m.ads === true || id.endsWith("-ads")
+    });
+  }
+  for (const item of extractRoutingFreeIds(routingBody)) {
+    if (!map.has(item.id))
+      map.set(item.id, item);
+  }
+  for (const extra of staticExtras) {
+    if (!map.has(extra.id))
+      map.set(extra.id, extra);
+  }
+  return [...map.values()];
+}
+
+export class AppFreeModelCache {
+  ttlMs;
+  now;
+  entries = new Map;
+  inflight = new Map;
+  constructor({ ttlMs = 5 * 60_000, now = () => Date.now() } = {}) {
+    this.ttlMs = ttlMs;
+    this.now = now;
+  }
+  async load(key, fetcher, signal) {
+    const hit = this.entries.get(key);
+    if (hit && this.now() - hit.at < this.ttlMs)
+      return hit.models;
+    if (this.inflight.has(key))
+      return this.inflight.get(key);
+    const p = (async () => {
+      try {
+        const models = await fetcher(signal);
+        this.entries.set(key, { at: this.now(), models });
+        return models;
+      } catch (error) {
+        if (hit)
+          return hit.models;
+        throw error;
+      } finally {
+        this.inflight.delete(key);
+      }
+    })();
+    this.inflight.set(key, p);
+    return p;
+  }
+}

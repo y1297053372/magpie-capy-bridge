@@ -1,0 +1,7 @@
+node_modules/
+.venv/
+.dsh-ops/
+.tmp/
+*.log
+.DS_Store
+PATCH-NOTES.local.md
