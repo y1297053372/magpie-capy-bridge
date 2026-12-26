@@ -460,6 +460,8 @@ test("主轨：DSH 独有工具与 MCP 工具都通过 JSON 信封回退提示�
   const hub = new ToolBridgeHub({ batchMs: 5, waitMs: 1000 });
   const realtime = { async* stream() { yield { type: "delta", text: "ok" }; yield { type: "done" }; } };
   const chat = makeChat({ app: makeApp(calls), realtime, toolBridge: hub, nativeBridgePrimary: true });
+  // 模拟 MCP 已注册：有持久化/最近客户端工具表时，不再注入 JSON 信封提示。
+  hub.persistedClientTools = parseClientTools(CLIENT_TOOLS);
   const tools = [
     ...CLIENT_TOOLS,
     { type: "function", function: { name: "todo_write", description: "Record todos", parameters: { type: "object", properties: {} } } },
@@ -467,9 +469,8 @@ test("主轨：DSH 独有工具与 MCP 工具都通过 JSON 信封回退提示�
   ];
   await collect(chat.stream(session, { model: "m", messages: [{ role: "user", content: "记录待办并查 GitHub 用户" }], tools }, { modelId: "m" }));
   const prompt = calls.create[0].input.message;
-  assert.match(prompt, /"tool_calls"\s*:/, "额外工具应提示 JSON 信封格式");
-  assert.match(prompt, /todo_write/);
-  assert.match(prompt, /mcp__github__get_me/);
-  assert.match(prompt, /不要用 mcp_call/);
+  assert.doesNotMatch(prompt, /"tool_calls"\s*:/, "MCP 已注册时不应再输出 JSON 信封提示");
+  assert.doesNotMatch(prompt, /可用工具：/, "MCP 已注册时不再列额外工具表");
+  assert.match(prompt, /记录待办并查 GitHub 用户/);
   assert.doesNotMatch(prompt, /可用工具：read；/, "原生已桥接工具不应重复列进额外工具表");
 });

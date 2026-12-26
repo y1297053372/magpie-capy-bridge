@@ -137,7 +137,10 @@ export class ChatUseCase {
         return !bridgeableClientNames.has(key);
       })
       : [];
-    const clientToolHint = extraClientTools.length > 0
+    // 额外工具已通过 mcp_sync 注册成 Capy 原生 MCP 工具；正常情况下不再需要 JSON 信封提示词。
+    // 只有当前插件实例还没有任何已注册工具（例如刚换事件流、MCP 尚未同步）时才退回 JSON 提示。
+    const mcpRegistered = (this.options.toolBridge?.latestClientTools?.()?.length ?? 0) > 0;
+    const clientToolHint = extraClientTools.length > 0 && !mcpRegistered
       ? `DSH 客户端还提供以下 Capy 原生工具集之外的客户端工具。需要调用它们时，请只输出一个 JSON 对象（不要用 mcp_call，也不要包在代码块里）：{"tool_calls":[{"name":"<工具名>","arguments":{...}}]}。可用工具：${extraClientTools.map((tool) => `${tool.name}${typeof tool.description === "string" && tool.description.trim() ? `（${tool.description.trim().slice(0, 80)}）` : ""}`).join("；")}`
       : "";
     const toolInstruction = !nativeBridgePrimary && this.options.toolsEnabled
