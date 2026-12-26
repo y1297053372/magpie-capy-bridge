@@ -135,7 +135,7 @@ export class ChatUseCase {
       })
       : [];
     const clientToolHint = extraClientTools.length > 0
-      ? `DSH 客户端还提供以下 Capy 原生工具集之外的客户端工具。需要时请调用 Capy 的 mcp_call 工具：name 填 "client.<工具名>"，arguments 填该工具的参数对象。可用工具：${extraClientTools.map((tool) => `${tool.name}${typeof tool.description === "string" && tool.description.trim() ? `（${tool.description.trim().slice(0, 80)}）` : ""}`).join("；")}`
+      ? `DSH 客户端还提供以下 Capy 原生工具集之外的客户端工具。需要调用它们时，请只输出一个 JSON 对象（不要用 mcp_call，也不要包在代码块里）：{"tool_calls":[{"name":"<工具名>","arguments":{...}}]}。可用工具：${extraClientTools.map((tool) => `${tool.name}${typeof tool.description === "string" && tool.description.trim() ? `（${tool.description.trim().slice(0, 80)}）` : ""}`).join("；")}`
       : "";
     const toolInstruction = !nativeBridgePrimary && this.options.toolsEnabled
       ? this.options.tools.instruction(request.tools ?? [], request.toolChoice, request.parallelToolCalls !== false)
