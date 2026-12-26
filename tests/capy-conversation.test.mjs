@@ -204,7 +204,7 @@ test("buildDeltaPrompt：包含新增 user / assistant 工具调用 / tool 结�
   assert.match(prompt, /\[assistant 发起了工具调用\] weather/);
   assert.match(prompt, /\[tool 结果\] tool_call_id=c1：晴/);
   assert.match(prompt, /\[user\] 那明天呢/);
-  assert.match(prompt, /请基于这些新消息继续/);
+  assert.doesNotMatch(prompt, /请基于这些新消息继续/);
 });
 
 test("ChatUseCase：同一会话第二次请求复用线程并只发送增量", async () => {

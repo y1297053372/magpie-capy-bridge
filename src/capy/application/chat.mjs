@@ -510,7 +510,7 @@ export class ChatUseCase {
       } else if (!nativeBridgePrimary && entry.toolHash && !toolHash) {
         if (run.reuseEntry || run.deltaInput) {
           prompt = deltaText();
-          prompt += "\n\n本轮没有提供工具，请直接回答，不要调用任何工具。";
+          prompt += "\n\n（本轮未提供客户端工具，请直接回答。）";
         } else {
           reused = false;
           entry = null;
@@ -528,8 +528,6 @@ export class ChatUseCase {
           prompt += `\n\n${toolInstruction}`;
         else if (toolInstruction)
           prompt += `\n\n提醒：Capy 原生工具已禁用；请只用 JSON 信封 {"tool_calls":[...]} 调用客户端工具。`;
-        else if (nativeBridgePrimary)
-          prompt += `\n\n提醒：可以正常使用你的原生工具，系统会自动把需要客户端执行的调用转交给客户端；不需要输出 JSON 信封。`;
       } else {
         prompt = deltaText();
       }

@@ -199,7 +199,7 @@ test("buildPrompt：单条 user 原样发送；多轮用 nonce 标签并转义�
   assert.match(prompt, /<<<CAPY:n1:CONVERSATION>>>/)
   assert.match(prompt, /<<<CAPY:n1:USER>>>/)
   assert.match(prompt, /<<<CAPY:n1:ASSISTANT>>>/)
-  assert.match(prompt, /<<<CAPY:n1:END-CONVERSATION>>>/)
+  assert.doesNotMatch(prompt, /END-CONVERSATION|Reply to the last user message\./)
   assert.match(prompt, /<<<CAPY-ESCAPED:fake/)
   assert.equal(escapeForPrompt("a <<<CAPY:b"), "a <<<CAPY-ESCAPED:b")
   assert.throws(() => buildPrompt([{ role: "system", content: "only" }]), /没有 user\/assistant 内容/)

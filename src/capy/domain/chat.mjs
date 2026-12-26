@@ -84,8 +84,8 @@ ${escapeForPrompt(systems.join(`
     if (turn.role === "tool") {
       const name = SAFE_TOOL_NAME.test(turn.name ?? "") ? String(turn.name) : "tool";
       const callId = turn.toolCallId && SAFE_TOOL_NAME.test(turn.toolCallId) ? ` call_id=${turn.toolCallId}` : "";
-      blocks.push(`${tag(`TOOL name=${name}${callId}`)}
-${escapeForPrompt(turn.text)}`);
+      // 工具结果在最前放一行明文，避免 Capy 模型被自定义标签干扰。
+      blocks.push(`[tool result: ${name}]${callId ? ` (${callId})` : ""}\n${escapeForPrompt(turn.text)}`);
       continue;
     }
     blocks.push(`${tag(turn.role === "assistant" ? "ASSISTANT" : "USER")}
@@ -95,9 +95,8 @@ ${escapeForPrompt(turn.text)}`);
 ${escapeForPrompt(JSON.stringify(turn.toolCalls.map((call) => ({ id: call.id, name: call.name, arguments: call.arguments }))))}`);
     }
   }
-  blocks.push(tag("END-CONVERSATION"));
-  const last = turns[turns.length - 1];
-  blocks.push(last?.role === "assistant" ? "Continue the last assistant message." : "Reply to the last user message.");
+  // 不再附加 END-CONVERSATION 标签与 "Reply to the last user message." 之类的固定指令；
+  // Capy 自己的 agent 提示词已经包含这些要求，重复提示只会稀释用户指令。
   if (trimmedInstruction)
     blocks.push(escapeForPrompt(toolInstruction));
   const prompt = blocks.join(`
@@ -111,7 +110,7 @@ ${escapeForPrompt(JSON.stringify(turn.toolCalls.map((call) => ({ id: call.id, na
 export function buildDeltaPrompt(messages, sentCount = 0) {
   const list = Array.isArray(messages) ? messages : [];
   const start = Number.isInteger(sentCount) && sentCount >= 0 && sentCount <= list.length ? sentCount : 0;
-  const lines = ["客户端新增了以下消息（补充在你上一轮回答之后）："];
+  const lines = [];
   for (const message of list.slice(start)) {
     const text = textOfContent(message.content).trim();
     if (message.role === "tool") {
@@ -135,7 +134,6 @@ export function buildDeltaPrompt(messages, sentCount = 0) {
         lines.push(`- [system] ${truncate(text, 800)}`);
     }
   }
-  lines.push("", "请基于这些新消息继续：该调用工具就调用，能回答就直接回答。");
   return lines.join("\n");
 }
 function truncate(text, limit) {
