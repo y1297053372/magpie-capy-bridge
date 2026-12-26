@@ -81,9 +81,11 @@ export class ChatUseCase {
       }
     });
     const names = (context?.clientTools ?? clientTools).map((tool) => tool.name);
-    const blockReason = names.length > 0
-      ? `Capy 内置工具在本轮已禁用：客户端提供了自己的工具（${names.join(", ")}），请通过 JSON 信封调用它们，不要调用 Capy 原生工具。`
-      : reason;
+    const blockReason = this.options.nativeBridgePrimary
+      ? `Capy 内置工具由设备工具桥承接并映射到客户端工具（${names.join(", ")}）；未映射的工具不可在本机直接执行，请改用已映射的工具或直接回答。`
+      : names.length > 0
+        ? `Capy 内置工具在本轮已禁用：客户端提供了自己的工具（${names.join(", ")}），请通过 JSON 信封调用它们，不要调用 Capy 原生工具。`
+        : reason;
     this.options.nativeToolGuard?.block(jamId, blockReason);
     return context;
   }
@@ -104,19 +106,27 @@ export class ChatUseCase {
     };
     const account = accountKey(session);
     const modelId = run.modelId ?? request.model;
-    const toolInstruction = this.options.toolsEnabled ? this.options.tools.instruction(request.tools ?? [], request.toolChoice, request.parallelToolCalls !== false) : "";
-    const toolHash = toolInstruction ? hashMessages([{ role: "system", content: toolInstruction }]) : "";
-    const clientTools = parseClientTools(request.tools ?? []);
-    const clientToolNames = new Set(clientTools.map((tool) => tool.name));
-    const toolBridge = clientToolNames.size > 0;
-    const nativeToolGuard = this.options.nativeToolGuard;
-    const nativeToolBlockReason = toolBridge
-      ? `Capy 内置工具在本轮已禁用：客户端提供了自己的工具（${[...clientToolNames].join(", ")}），必须通过 JSON 信封调用它们。不要调用 execute/read/write/edit/bash/wait 等 Capy 原生工具。请只回复一个 JSON 对象：{"tool_calls":[{"name":"<客户端工具名>","arguments":{...}}]}。`
-      : "";
     const realtimeClient = this.options.realtime;
     const realtimeAvailable = Boolean(realtimeClient)
       && (typeof realtimeClient.isAvailable !== "function" || realtimeClient.isAvailable());
     const toolBridgeHub = this.options.toolBridge;
+    // 原生工具桥作为主轨：Capy 使用自己的原生工具，由设备隧道 -> ToolBridgeHub.hold()
+    // 映射成客户端工具调用；不再把客户端工具表以 JSON 信封提示词注入，避免两套工具协议竞争。
+    // realtime 不可用时 hold() 无法接住事件，自动退回 JSON 信封模式。
+    const nativeBridgePrimary = this.options.nativeBridgePrimary !== false && Boolean(toolBridgeHub) && realtimeAvailable;
+    const toolInstruction = !nativeBridgePrimary && this.options.toolsEnabled
+      ? this.options.tools.instruction(request.tools ?? [], request.toolChoice, request.parallelToolCalls !== false)
+      : "";
+    const clientTools = parseClientTools(request.tools ?? []);
+    const toolHash = toolInstruction ? hashMessages([{ role: "system", content: toolInstruction }]) : "";
+    const clientToolNames = new Set(clientTools.map((tool) => tool.name));
+    const toolBridge = clientToolNames.size > 0;
+    const nativeToolGuard = this.options.nativeToolGuard;
+    const nativeToolBlockReason = !toolBridge
+      ? ""
+      : nativeBridgePrimary
+        ? `Capy 内置工具由设备工具桥映射到客户端工具（${[...clientToolNames].join(", ")}）；未映射的工具不可直接执行，请改用客户端声明的工具，或直接回答。`
+        : `Capy 内置工具在本轮已禁用：客户端提供了自己的工具（${[...clientToolNames].join(", ")}），必须通过 JSON 信封调用它们。不要调用 execute/read/write/edit/bash/wait 等 Capy 原生工具。请只回复一个 JSON 对象：{"tool_calls":[{"name":"<客户端工具名>","arguments":{...}}]}。`;
     let toolBridgeActive = Boolean(toolBridgeHub && clientTools.length > 0 && realtimeAvailable);
     const pendingCallIdsOf = (jamId) => new Set((toolBridgeHub?.pendingFor(jamId) ?? []).map((pending) => pending.callId));
     const matchedToolResultsOf = (messages, jamId) => {
@@ -443,7 +453,7 @@ export class ChatUseCase {
     if (reused) {
       if (continuation) {
         prompt = "";
-      } else if (entry.toolHash && !toolHash) {
+      } else if (!nativeBridgePrimary && entry.toolHash && !toolHash) {
         if (run.reuseEntry || run.deltaInput) {
           prompt = deltaText();
           prompt += "\n\n本轮没有提供工具，请直接回答，不要调用任何工具。";
@@ -464,6 +474,8 @@ export class ChatUseCase {
           prompt += `\n\n${toolInstruction}`;
         else if (toolInstruction)
           prompt += `\n\n提醒：Capy 原生工具已禁用；请只用 JSON 信封 {"tool_calls":[...]} 调用客户端工具。`;
+        else if (nativeBridgePrimary)
+          prompt += `\n\n提醒：可以正常使用你的原生工具，系统会自动把需要客户端执行的调用转交给客户端；不需要输出 JSON 信封。`;
       } else {
         prompt = deltaText();
       }
@@ -772,6 +784,11 @@ export class ChatUseCase {
               continue;
             }
             if (event.type === "native_tool") {
+              // 原生工具桥主轨下，execute 是云端编排层、bash/read/write 等由设备隧道
+              // /v1/invocations 触发 hold/settle；realtime 上的这些 native_tool 只是通知，
+              // 一律忽略，不计数不熔断，避免正常工具链被误判为"连续调用内置工具"。
+              if (nativeBridgePrimary && (event.name === "execute" || isBridgeableHandler(event.name)))
+                continue;
               nativeToolSeen = true;
               nativeToolCount += 1;
               run.needsProbe = true;
@@ -786,6 +803,8 @@ export class ChatUseCase {
                   }
                   continue;
                 }
+                if (nativeBridgePrimary)
+                  continue;
                 const timer = setTimeout(() => {
                   fallbackTimers.delete(timer);
                   toolBridgeSession?.push({ type: "native_tool_fallback", name: event.name, input: event.input });
@@ -1199,7 +1218,7 @@ function isAbort(error) {
 function errorMessage(error) {
   return error instanceof Error ? error.message : String(error);
 }
-const NATIVE_TOOL_LIMIT = 1;
+const NATIVE_TOOL_LIMIT = 5;
 function nativeToolCallOf(name, input, clientToolNames) {
   const params = input && typeof input === "object" && !Array.isArray(input) ? input : {};
   if (name === "execute" && clientToolNames.has("execute")) {

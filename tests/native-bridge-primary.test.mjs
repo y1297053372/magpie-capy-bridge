@@ -1,0 +1,247 @@
+// 原生工具桥主轨回归：Capy 用自己的原生工具 -> 设备隧道 hold -> 映射为客户端工具 -> settle 回传。
+import test from "node:test";
+import assert from "node:assert/strict";
+import { ChatUseCase } from "../src/capy/application/chat.mjs";
+import { ConversationRegistry } from "../src/capy/application/conversation.mjs";
+import path from "node:path";
+import { ToolBridgeHub, buildClientCall, matchClientTool, parseClientTools, wrapPosixForPowerShell, inferToolError, shapeClientResult } from "../src/capy/application/tool-bridge.mjs";
+import { PromptToolBridge } from "../src/capy/application/tools.mjs";
+
+const session = {
+  accountId: "tester",
+  uid: "user_1",
+  orgId: "org_1",
+  clientId: "0123456789abcdef0123456789abcdef",
+  accessToken: "capy_test",
+  clerk: { clientJwt: "client-jwt", sessionId: "sess_1" },
+  source: "cookie",
+};
+
+const CLIENT_TOOLS = [
+  { type: "function", function: { name: "read", parameters: { type: "object", properties: { file_path: { type: "string" }, offset: { type: "number" }, limit: { type: "number" } }, required: ["file_path"] } } },
+  { type: "function", function: { name: "pwsh", parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] } } },
+  { type: "function", function: { name: "edit", parameters: { type: "object", properties: { file_path: { type: "string" }, old_string: { type: "string" }, new_string: { type: "string" } }, required: ["file_path"] } } },
+];
+
+function makeApp(calls, onCreate) {
+  return {
+    async sessionJwt() { return "jwt"; },
+    async createJam(jwt, orgId, input, signal, clientId) {
+      calls.create.push({ input });
+      onCreate?.(input.jamId);
+      return { id: input.jamId, primaryMachine: { kind: "device" }, ask: null };
+    },
+    async sendMessage(jwt, orgId, jamId, input) {
+      calls.send.push({ jamId, input });
+      return { id: "msg_1", deduped: false };
+    },
+    async getJam(jwt, orgId, jamId) { return { id: jamId, status: "running" }; },
+    async getJamEvents() { return []; },
+    async interruptJam(jwt, orgId, jamId) { calls.interrupt.push(jamId); },
+  };
+}
+
+function makeChat({ app, realtime, toolBridge, nativeBridgePrimary, conversations }) {
+  let n = 0;
+  return new ChatUseCase({
+    app,
+    publicApi: { async* streamThread() {} },
+    device: { async ensure() { return { id: "device_1" }; }, async owns() { return true; } },
+    ids: { ulid: () => `01J0000000000000000000000${n++}`, uuid: () => `uuid-${n++}` },
+    clock: { now: () => 1_700_000_000_000 },
+    tools: new PromptToolBridge(),
+    toolsEnabled: true,
+    realtime,
+    toolBridge,
+    nativeBridgePrimary,
+    ...(conversations ? { conversations, reuseEnabled: true } : {}),
+  });
+}
+
+async function collect(events) {
+  const out = [];
+  for await (const event of events) out.push(event);
+  return out;
+}
+
+function idleRealtime(calls = []) {
+  return {
+    async* stream({ jamId }) {
+      calls.push(jamId);
+      await new Promise(() => {});
+    },
+  };
+}
+
+test("主轨：不再注入 JSON 信封工具表，提示模型可正常使用原生工具", async () => {
+  const calls = { create: [], send: [], interrupt: [] };
+  const hub = new ToolBridgeHub({ batchMs: 5, waitMs: 1000 });
+  const realtime = {
+    async* stream() {
+      yield { type: "delta", text: "ok" };
+      yield { type: "done" };
+    },
+  };
+  const chat = makeChat({ app: makeApp(calls), realtime, toolBridge: hub, nativeBridgePrimary: true });
+  const events = await collect(chat.stream(session, { model: "m", messages: [{ role: "user", content: "hi" }], tools: CLIENT_TOOLS }, { modelId: "m" }));
+  assert.equal(calls.create.length, 1);
+  const prompt = calls.create[0].input.message;
+  assert.doesNotMatch(prompt, /"tool_calls"\s*:/);
+  assert.doesNotMatch(prompt, /TOOL BRIDGE MODE/);
+  assert.match(prompt, /hi/);
+  assert.deepEqual(events.map((e) => e.type), ["delta", "done"]);
+});
+
+test("主轨：execute 外层事件被忽略，不计数不熔断", async () => {
+  const calls = { create: [], send: [], interrupt: [] };
+  const realtime = {
+    async* stream() {
+      for (let i = 0; i < 8; i += 1)
+        yield { type: "native_tool", name: "execute", input: { code: "return await tools.capy.bash({command:'ls'})" } };
+      yield { type: "delta", text: "ok" };
+      yield { type: "done" };
+    },
+  };
+  const hub = new ToolBridgeHub({ batchMs: 5, waitMs: 1000 });
+  const chat = makeChat({ app: makeApp(calls), realtime, toolBridge: hub, nativeBridgePrimary: true });
+  const events = await collect(chat.stream(session, { model: "m", messages: [{ role: "user", content: "hi" }], tools: CLIENT_TOOLS }, { modelId: "m" }));
+  assert.equal(events.some((e) => e.type === "error"), false);
+  assert.equal(calls.interrupt.length, 0);
+  assert.deepEqual(events.map((e) => e.type), ["delta", "done"]);
+});
+
+test("主轨：设备隧道 hold 映射为客户端工具，settle 回传原生形状", async () => {
+  const calls = { create: [], send: [], interrupt: [] };
+  const hub = new ToolBridgeHub({ batchMs: 5, waitMs: 2000 });
+  const responses = [];
+  let heldCallId = "";
+  const app = makeApp(calls, (jamId) => {
+    const out = hub.hold(jamId, { handler: "bash", params: { command: "Get-Date" }, invocationId: "inv_1", respond: (env) => responses.push(env) });
+    assert.equal(out.held, true);
+    heldCallId = out.callId;
+  });
+  const chat = makeChat({ app, realtime: idleRealtime(), toolBridge: hub, nativeBridgePrimary: true });
+  const events = await collect(chat.stream(session, { model: "m", messages: [{ role: "user", content: "现在几点" }], tools: CLIENT_TOOLS }, { modelId: "m" }));
+  const toolEvent = events.find((e) => e.type === "tool");
+  assert.ok(toolEvent, "应产出客户端 tool 事件");
+  assert.equal(toolEvent.calls[0].name, "pwsh");
+  const mapped = JSON.parse(toolEvent.calls[0].arguments);
+  assert.match(mapped.command, /Get-Date/, "POSIX bash 命令应被保留并包进 bash -c");
+  assert.match(mapped.command, /-c/);
+  assert.equal(mapped.timeout, undefined, "客户端 pwsh schema 未声明 timeout 时不透传多余参数");
+  assert.equal(toolEvent.calls[0].id, heldCallId);
+  // DSH 回传结果 -> settle 整形为 Capy 原生 bash 形状
+  const settled = hub.settle(calls.create[0].input.jamId, heldCallId, { content: "2026-12-26 18:00:00" });
+  assert.equal(settled, true);
+  assert.equal(responses.length, 1);
+  assert.equal(responses[0].status, "succeeded");
+  assert.equal(responses[0].result.kind, "bash");
+  assert.equal(responses[0].result.stdout, "2026-12-26 18:00:00");
+  assert.equal(responses[0].result.exitCode, 0);
+});
+
+test("主轨：原生 read 的 limit 被夹到 1e4 再交给客户端，且路径/offset 保留", async () => {
+  const calls = { create: [], send: [], interrupt: [] };
+  const hub = new ToolBridgeHub({ batchMs: 5, waitMs: 2000 });
+  const app = makeApp(calls, (jamId) => {
+    const out = hub.hold(jamId, { handler: "read", params: { path: "D:\\AgentTools\\a.txt", offset: 1, limit: 50000 }, invocationId: "inv_2", respond: () => {} });
+    assert.equal(out.held, true);
+  });
+  const chat = makeChat({ app, realtime: idleRealtime(), toolBridge: hub, nativeBridgePrimary: true });
+  const events = await collect(chat.stream(session, { model: "m", messages: [{ role: "user", content: "读文件" }], tools: CLIENT_TOOLS }, { modelId: "m" }));
+  const toolEvent = events.find((e) => e.type === "tool");
+  assert.ok(toolEvent);
+  assert.equal(toolEvent.calls[0].name, "read");
+  assert.deepEqual(JSON.parse(toolEvent.calls[0].arguments), { file_path: "D:\\AgentTools\\a.txt", offset: 1, limit: 10000 });
+});
+
+test("主轨：bash→PowerShell 包装保留 POSIX 命令并转义单引号、切到 Capy worktree 根目录", () => {
+  const root = "C:\\Users\\x\\.capy\\worktrees\\jam_1";
+  const wrapped = wrapPosixForPowerShell("ls -1Ap 'C:\\a b'", { root });
+  assert.match(wrapped, /^Set-Location -LiteralPath 'C:\\Users\\x\\\.capy\\worktrees\\jam_1'; /);
+  assert.match(wrapped, /-c 'ls -1Ap ''C:\\a b'''; exit \$LASTEXITCODE$/);
+});
+
+test("主轨：OpenAI 工具结果没有 isError 时从文本推断失败并提取退出码", () => {
+  assert.equal(inferToolError("Error: cannot read x", false), true);
+  assert.equal(inferToolError("ls: cannot access\n[exit code: 2]", false), true);
+  assert.equal(inferToolError("all good", false), false);
+  const shaped = shapeClientResult("bash", {}, "ls: cannot access\n[exit code: 2]", true);
+  assert.equal(shaped.exitCode, 2);
+  assert.equal(shaped.isError, true);
+  assert.match(shaped.stderr, /cannot access/);
+});
+
+test("主轨：原生 read 的相对路径按 Capy worktree 根目录解析", async () => {
+  const calls = { create: [], send: [], interrupt: [] };
+  const hub = new ToolBridgeHub({ batchMs: 5, waitMs: 2000 });
+  const root = process.platform === "win32" ? "C:\\work\\jam_1" : "/work/jam_1";
+  const app = makeApp(calls, (jamId) => {
+    const out = hub.hold(jamId, { handler: "read", params: { path: "notes/a.txt", offset: 1, limit: 10 }, root, invocationId: "inv_3", respond: () => {} });
+    assert.equal(out.held, true);
+  });
+  const chat = makeChat({ app, realtime: idleRealtime(), toolBridge: hub, nativeBridgePrimary: true });
+  const events = await collect(chat.stream(session, { model: "m", messages: [{ role: "user", content: "读" }], tools: CLIENT_TOOLS }, { modelId: "m" }));
+  const toolEvent = events.find((e) => e.type === "tool");
+  assert.deepEqual(JSON.parse(toolEvent.calls[0].arguments), { file_path: path.resolve(root, "notes/a.txt"), offset: 1, limit: 10 });
+});
+
+test("主轨：DSH pwsh 声明 workdir/timeoutMs 时映射到这些参数，不再多余透传", () => {
+  const tools = parseClientTools([{ type: "function", function: { name: "pwsh", description: "Execute a PowerShell command (pwsh -Command) and return its stdout/stderr.", parameters: { type: "object", properties: { command: { type: "string" }, timeoutMs: { type: "number" }, workdir: { type: "string" } }, required: ["command"] } } }]);
+  const built = buildClientCall("bash", { command: "ls -1Ap", timeout: 30000, cwd: "C:\\work\\jam_1" }, tools[0], { root: "C:\\fallback" });
+  const args = JSON.parse(built.call.arguments);
+  assert.equal(args.workdir, "C:\\work\\jam_1");
+  assert.equal(args.timeoutMs, 30000);
+  assert.equal(args.timeout, undefined);
+  assert.match(args.command, /-c 'ls -1Ap'/);
+  assert.doesNotMatch(args.command, /Set-Location/);
+});
+
+test("主轨映射：pwsh/powershell/shell 与 edit 参数别名可被正确承接", () => {
+  const tools = parseClientTools(CLIENT_TOOLS);
+  const run = matchClientTool("bash", {}, tools);
+  assert.equal(run.tool.name, "pwsh");
+  assert.equal(matchClientTool("shell", {}, tools).tool.name, "pwsh");
+  assert.equal(matchClientTool("powershell", {}, tools).tool.name, "pwsh");
+  const editTool = tools.find((tool) => tool.name === "edit");
+  const built = buildClientCall("edit", { path: "a.txt", old_text: "x", new_text: "y" }, editTool);
+  assert.deepEqual(JSON.parse(built.call.arguments), { file_path: "a.txt", old_string: "x", new_string: "y" });
+});
+
+test("主轨：held_tool 回传后复用同一 jam 并 settle 结果，最终输出答案", async () => {
+  const calls = { create: [], send: [], interrupt: [] };
+  const hub = new ToolBridgeHub({ batchMs: 5, waitMs: 5000 });
+  const conversations = new ConversationRegistry();
+  let subscriptions = 0;
+  const realtime = {
+    async* stream({ onSubscribed }) {
+      subscriptions += 1;
+      onSubscribed?.();
+      if (subscriptions === 1) {
+        await new Promise(() => {});
+        return;
+      }
+      yield { type: "delta", text: "最终答案" };
+      yield { type: "done" };
+    },
+  };
+  const app = makeApp(calls, (jamId) => {
+    hub.hold(jamId, { handler: "bash", params: { command: "Get-Date" }, invocationId: "inv_reuse", respond: () => {} });
+  });
+  const chat = makeChat({ app, realtime, toolBridge: hub, nativeBridgePrimary: true, conversations });
+  const conversation = { sessionId: "s-reuse" };
+  const first = await collect(chat.stream(session, { model: "m", messages: [{ role: "user", content: "现在几点" }], tools: CLIENT_TOOLS }, { modelId: "m", conversation }));
+  const toolEvent = first.find((e) => e.type === "tool");
+  assert.ok(toolEvent);
+  const jamA = calls.create[0].input.jamId;
+  const messages = [
+    { role: "user", content: "现在几点" },
+    { role: "assistant", toolCalls: toolEvent.calls.map((c) => ({ id: c.id, name: c.name, arguments: c.arguments })) },
+    { role: "tool", toolCallId: toolEvent.calls[0].id, content: "2026-12-26 18:00:00" },
+  ];
+  const second = await collect(chat.stream(session, { model: "m", messages, tools: CLIENT_TOOLS }, { modelId: "m", conversation }));
+  assert.equal(calls.create.length, 1, "第二次请求应复用同一 jam，而不是新建线程");
+  assert.ok(calls.send.length === 0, "续轮不应重新 sendMessage");
+  assert.ok(second.some((e) => e.type === "delta" && e.text.includes("最终答案")));
+  assert.equal(hub.hasPending(jamA), false, "工具结果应已 settle 掉挂起调用");
+});

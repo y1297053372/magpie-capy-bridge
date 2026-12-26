@@ -1,11 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import { JamSession } from "./jam-session.mjs";
 
-const BRIDGEABLE = new Set(["bash", "read", "write", "edit", "apply_patch", "file_read", "file_write", "mcp_call"]);
+const BRIDGEABLE = new Set(["bash", "shell", "read", "write", "edit", "apply_patch", "file_read", "file_write", "mcp_call"]);
 
 const KIND_OF = {
   bash: "run",
   shell: "run",
+  powershell: "run",
   read: "read",
   file_read: "read",
   write: "write",
@@ -16,7 +19,7 @@ const KIND_OF = {
 };
 
 const ALIASES = {
-  run: ["execute_command", "run_command", "run_shell_command", "run_terminal_cmd", "shell_exec", "execute_bash", "terminal", "shell", "bash", "exec", "command", "execute", "run"],
+  run: ["execute_command", "run_command", "run_shell_command", "run_terminal_cmd", "shell_exec", "execute_bash", "terminal", "shell", "bash", "pwsh", "powershell", "exec", "command", "execute", "run"],
   read: ["read_file", "file_read", "view_file", "read_text_file", "open_file", "cat", "read", "view"],
   write: ["write_file", "file_write", "create_file", "write_to_file", "save_file", "write_file_content", "write"],
   edit: ["edit_file", "replace_in_file", "str_replace_editor", "str_replace", "edit", "modify_file"],
@@ -24,7 +27,7 @@ const ALIASES = {
 };
 
 const KEYWORDS = {
-  run: { hit: /(exec|command|shell|bash|terminal)/u, miss: /(read|write|edit|patch|list|glob|search)/u },
+  run: { hit: /(exec|command|shell|bash|terminal|pwsh|powershell)/u, miss: /(read|write|edit|patch|list|glob|search)/u },
   read: { hit: /(read|cat|view|open|load|head|tail)/u, miss: /(write|save|create|edit|patch|replace|delete|remove)/u },
   write: { hit: /(write|save|create|put|append)/u, miss: /(read|edit|patch|replace|delete|remove|list)/u },
   edit: { hit: /(edit|replace|modify|update|str_replace)/u, miss: /(read|write|create|delete|remove|list)/u },
@@ -227,7 +230,57 @@ export function nativeToolCode(handler, params) {
   return "";
 }
 
-function buildArguments(handler, params, tool) {
+function detectPosixBash() {
+  if (process.platform !== "win32")
+    return "bash";
+  const candidates = [
+    "C:\\Program Files\\Git\\bin\\bash.exe",
+    "C:\\Program Files\\Git\\usr\\bin\\bash.exe",
+    "C:\\Program Files (x86)\\Git\\bin\\bash.exe",
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate))
+        return candidate;
+    } catch {}
+  }
+  return "bash";
+}
+
+function psQuote(text) {
+  return `'${String(text).replaceAll("'", "''")}'`;
+}
+
+function isPowerShellTool(tool) {
+  const name = String(tool?.name ?? "");
+  if (/^(?:pwsh|powershell)$/iu.test(name))
+    return true;
+  return /powershell/iu.test(String(tool?.description ?? "")) && !/\b(?:bash|posix|sh)\b/iu.test(name);
+}
+
+// Capy 原生 bash 工具是 POSIX 语义（Windows 上也是 Git Bash）。DSH 在 Windows 只提供
+// PowerShell 工具时，把命令包进 Git Bash 执行，避免 `ls -1Ap`、heredoc 等 POSIX 写法被
+// PowerShell 解析失败；执行仍完全由客户端工具完成。
+function wrapPosixForPowerShell(command, options = {}) {
+  const bash = detectPosixBash();
+  const parts = [];
+  if (options.root)
+    parts.push(`Set-Location -LiteralPath ${psQuote(options.root)}`);
+  parts.push(`& ${psQuote(bash)} -c ${psQuote(command)}`);
+  parts.push("exit $LASTEXITCODE");
+  return parts.join("; ");
+}
+
+function resolveAgainstRoot(value, root) {
+  const raw = String(value ?? "");
+  if (!root || !raw)
+    return raw;
+  if (/^[A-Za-z]:[\\/]/u.test(raw) || raw.startsWith("\\\\") || raw.startsWith("/"))
+    return raw;
+  return path.resolve(root, raw);
+}
+
+function buildArguments(handler, params, tool, options = {}) {
   const args = params && typeof params === "object" && !Array.isArray(params) ? params : {};
   const kind = toolKindOf(handler);
   if (kind === "mcp")
@@ -238,39 +291,45 @@ function buildArguments(handler, params, tool) {
   }
   const properties = propertiesOf(tool);
   if (kind === "run") {
-    const command = args.command ?? args.cmd ?? args.script ?? "";
-    const out = { [pickKey(properties, ARG_KEYS.command, "command")]: String(command) };
-    if (args.timeoutSeconds !== undefined || args.timeout !== undefined) {
+    let command = String(args.command ?? args.cmd ?? args.script ?? "");
+    const requestedCwd = args.cwd ?? args.workdir;
+    const posixHandler = handler === "bash" || handler === "shell";
+    const powerShell = posixHandler && isPowerShellTool(tool);
+    const declared = (candidates) => Boolean(properties) && candidates.some((key) => Object.hasOwn(properties, key));
+    const cwdKey = properties ? ARG_KEYS.cwd.find((key) => Object.hasOwn(properties, key)) : "";
+    const effectiveRoot = requestedCwd !== undefined ? resolveAgainstRoot(requestedCwd, options.root) : options.root;
+    // 客户端工具支持 workdir/cwd 时直接交给它设置工作目录；否则在包装命令里 Set-Location。
+    if (powerShell)
+      command = wrapPosixForPowerShell(command, { root: cwdKey ? "" : effectiveRoot });
+    const out = { [pickKey(properties, ARG_KEYS.command, "command")]: command };
+    if ((args.timeoutSeconds !== undefined || args.timeout !== undefined) && declared(ARG_KEYS.timeout)) {
       const timeout = args.timeout ?? (Number(args.timeoutSeconds) > 0 ? Number(args.timeoutSeconds) * 1000 : undefined);
       if (timeout !== undefined)
         out[pickKey(properties, ARG_KEYS.timeout, "timeout")] = timeout;
     }
-    if (args.cwd !== undefined || args.workdir !== undefined) {
-      const cwd = args.cwd ?? args.workdir;
-      if (cwd !== undefined)
-        out[pickKey(properties, ARG_KEYS.cwd, "cwd")] = String(cwd);
-    }
+    if (effectiveRoot && cwdKey)
+      out[cwdKey] = effectiveRoot;
     return out;
   }
   if (kind === "read") {
-    const out = { [pickKey(properties, ARG_KEYS.path, "path")]: String(args.path ?? args.file_path ?? "") };
+    const out = { [pickKey(properties, ARG_KEYS.path, "path")]: resolveAgainstRoot(String(args.path ?? args.file_path ?? ""), options.root) };
     if (typeof args.offset === "number")
       out[pickKey(properties, ARG_KEYS.offset, "offset")] = args.offset;
     if (typeof args.limit === "number")
-      out[pickKey(properties, ARG_KEYS.limit, "limit")] = args.limit;
+      out[pickKey(properties, ARG_KEYS.limit, "limit")] = Math.max(1, Math.min(1e4, args.limit));
     return out;
   }
   if (kind === "write") {
     return {
-      [pickKey(properties, ARG_KEYS.path, "path")]: String(args.path ?? args.file_path ?? ""),
+      [pickKey(properties, ARG_KEYS.path, "path")]: resolveAgainstRoot(String(args.path ?? args.file_path ?? ""), options.root),
       [pickKey(properties, ARG_KEYS.content, "content")]: String(args.content ?? "")
     };
   }
   if (kind === "edit") {
     const out = {
-      [pickKey(properties, ARG_KEYS.path, "path")]: String(args.path ?? args.file_path ?? ""),
-      [pickKey(properties, ARG_KEYS.old, "old_string")]: String(args.oldString ?? args.old_string ?? ""),
-      [pickKey(properties, ARG_KEYS.new, "new_string")]: String(args.newString ?? args.new_string ?? "")
+      [pickKey(properties, ARG_KEYS.path, "path")]: resolveAgainstRoot(String(args.path ?? args.file_path ?? ""), options.root),
+      [pickKey(properties, ARG_KEYS.old, "old_string")]: String(args.oldString ?? args.old_string ?? args.old_text ?? args.oldText ?? ""),
+      [pickKey(properties, ARG_KEYS.new, "new_string")]: String(args.newString ?? args.new_string ?? args.new_text ?? args.newText ?? "")
     };
     if (args.replaceAll === true || args.replace_all === true)
       out[pickKey(properties, ["replace_all", "replaceAll"], "replace_all")] = true;
@@ -296,8 +355,8 @@ function missingRequired(args, tool) {
   return "";
 }
 
-export function buildClientCall(handler, params, tool) {
-  const args = buildArguments(handler, params, tool);
+export function buildClientCall(handler, params, tool, options = {}) {
+  const args = buildArguments(handler, params, tool, options);
   if (!args)
     return { error: `无法把 ${handler} 映射到客户端工具 ${tool.name}` };
   const missing = missingRequired(args, tool);
@@ -345,16 +404,29 @@ function patchPaths(patchText) {
   return { added, modified, deleted, moved };
 }
 
+// OpenAI 兼容客户端（如 DSH）回传 tool 结果时没有 isError 字段，只能从文本里推断：
+// DSH pwsh 失败时附带 `[exit code: N]`，参数/文件错误以 `Error:` 开头。
+export function inferToolError(content, explicit) {
+  if (explicit === true)
+    return true;
+  const text = typeof content === "string" ? content : content == null ? "" : String(content);
+  if (/\[exit code: [1-9]\d*\]\s*$/u.test(text))
+    return true;
+  return /^(?:[A-Za-z]*Error):\s/u.test(text.trimStart());
+}
+
 export function shapeClientResult(handler, params, content, isError = false) {
   const text = typeof content === "string" ? content : content == null ? "" : String(content);
   const error = isError === true;
   const args = params && typeof params === "object" && !Array.isArray(params) ? params : {};
   if (handler === "bash" || handler === "shell") {
+    const exitMatch = /\[exit code: (\d+)\]\s*$/u.exec(text);
+    const exitCode = error ? (exitMatch ? Number(exitMatch[1]) : 1) : 0;
     return {
       kind: "bash",
       stdout: text,
       stderr: error ? text : "",
-      exitCode: error ? 1 : 0,
+      exitCode,
       durationMs: 0,
       timedOut: false,
       isError: error
@@ -558,7 +630,7 @@ export class ToolBridgeHub {
       return { held: false, refusal: failureResult(`本轮 tool_choice 指定了 ${forced}，不能调用 ${mapped.tool.name}。`) };
     if (context.parallel === false && context.pending.size > 0)
       return { held: false, refusal: failureResult("parallel_tool_calls=false，本轮只发一个调用。") };
-    const built = buildClientCall(handler, params, mapped.tool);
+    const built = buildClientCall(handler, params, mapped.tool, { root: typeof invocation?.root === "string" ? invocation.root : "" });
     if (built.error)
       return { held: false, refusal: failureResult(built.error) };
     const callId = `call_${randomUUID().replaceAll("-", "").slice(0, 24)}`;
@@ -653,7 +725,7 @@ export class ToolBridgeHub {
     const pending = this.pendingByCall.get(toolCallId);
     if (!pending || pending.jamId !== jamId)
       return false;
-    this.finish(pending, shapeClientResult(pending.handler, pending.params, result?.content ?? "", result?.isError === true));
+    this.finish(pending, shapeClientResult(pending.handler, pending.params, result?.content ?? "", inferToolError(result?.content ?? "", result?.isError === true)));
     return true;
   }
   fail(jamId, toolCallId, message) {
@@ -734,4 +806,4 @@ export class ToolBridgeHub {
   }
 }
 
-export { BRIDGEABLE, matchClientTool };
+export { BRIDGEABLE, matchClientTool, wrapPosixForPowerShell };

@@ -25,6 +25,7 @@
 
 - **支持 1214-ads 与动态免费模型发现**：上游只强塞写死的两个旧 `-ads` ID；本版在公共目录之外，同时拉取私有 `/app/models?orgId=` 与 `/app/orgs/{org}/models/routing` 合并去重，按严格一方零消耗判据（`auth=capy`、非 `byok`、非锁定/可用、`pricing` 非空且各项为 0）识别免费模型。官方以后上架新的日期版 `-ads` 免费模型时通常无需改代码；目录拉取失败时保留已知免费兜底并沿用缓存。
 - **多轮工具调用与连续执行命令修复**：修复上游文本 JSON 工具信封提前结束流时生成器停在 `yield`、导致会话锁 `busy` 不释放（后续工具回填报 503「会话正在处理中」）的问题；补充 `aborted/cancelled` 等终态识别、会话锁 `onceRelease` 幂等化、原生 `tool` 事件干净关闭，以及固定 `jamId`/`requestId`/`clientKey` 的幂等重试。工具定义按名称排序稳定缓存前缀，并提示模型可将多个独立工具放进同一 `tool_calls` 数组并行调用。
+- **原生工具桥主轨（0.4.2）**：默认让 Capy 直接使用它自己的原生工具（`read`/`bash`/`write`/`edit`/`apply_patch` 等），由设备隧道 `/v1/invocations` → `ToolBridgeHub.hold()` 映射成客户端（DSH 等）工具调用，客户端结果再经 `settle()` 整形回 Capy 原生结果信封（`bash` 带 `stdout/stderr/exitCode`、`read` 带 `content/totalLines` 等）。不再把客户端工具表以 JSON 信封提示词注入，从源头消除「Capy 原生 Agent 与客户端工具协议竞争」导致的 `AGENTS.md/CLAUDE.md` 反复扫描、`read.limit` 超限与 `execute` 连续调用 503。映射时按客户端 schema 选参数：`bash` 在只有 PowerShell 工具的 Windows 宿主上自动包进 Git Bash 执行并映射 `workdir`/`timeoutMs`；`read.limit` 夹到 1e4；相对路径按 Capy worktree 根解析；从结果文本推断 `isError`/退出码。`MAGPIE_CAPY_NATIVE_TOOL_BRIDGE=0` 可回退到旧的 JSON 信封模式。
 - **真实 token 与上下文窗口占用**：解析 realtime `step-finish`/`finish` 的 usage（输入取快照、输出跨步累加并去重），并在回合收尾时以短超时读取官方 `/events/context-usage` 的真实 `usedTokens` 填入 OpenAI `usage`，让客户端的长上下文压缩基于真实窗口占用，而不是增量字符串的粗略估算。
 - **WebSocket 真正跟随同一代理出口**：绕开 Bun 运行时全局 `WebSocket` 忽略 `proxy` 参数的坑，使用支持 `{ proxy }` 的内置 `ws` 构造器接入 realtime 与设备隧道，避免「HTTP 走代理、长连接直连本机 IP」的指纹错位。
 - **限流与反封细节**：识别 `429` 与建线程时的「HTTP 400 空响应体」限流，采用带随机抖动和 `Retry-After` 的有界内部退避；拦截被伪装成 HTTP 200 正文的广告地区拒绝说明并改抛 `403 region_unsupported`；保留 `AccountSuspended` 识别与退避。
@@ -94,6 +95,7 @@ Magpie 桌面端：**Plugins → Add a plugin → GitHub**，填入 `y1297053372
 | `MAGPIE_CAPY_REALTIME` | `1` | `0` 关闭 realtime WS 加速（多轮线程复用也依赖实时通道） |
 | `MAGPIE_CAPY_THREAD_REUSE` / `MAGPIE_CAPY_THREAD_PERSIST` | 开 | 会话线程复用与跨重启持久化 |
 | `MAGPIE_CAPY_PROXY` | 系统代理 | 指定代理 URL，`off` 强制直连（地区不符会导致广告模型拒绝） |
+| `MAGPIE_CAPY_NATIVE_TOOL_BRIDGE` | `1` | 原生工具桥主轨（Capy 用自带工具 → 映射成客户端工具）。`0` 回退旧的 JSON 信封提示词模式；realtime 不可用时也会自动回退 |
 | `MAGPIE_CAPY_MACHINE_TOOLS` 设为 `off` 的副作用 | — | 部分会话可能因为线程未落到无头设备而提示设备错误，建议用 `files` 而非 `off` |
 
 其他参数与完整变量见 `src/capy/application/chat.mjs` 及 [CHANGELOG.md](./CHANGELOG.md)。

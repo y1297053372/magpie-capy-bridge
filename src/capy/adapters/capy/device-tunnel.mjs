@@ -1204,6 +1204,7 @@ export class HeadlessDevice {
           invocationId: typeof record.invocationId === "string" ? record.invocationId : "",
           handler,
           params,
+          root,
           respond: (envelope) => this.respond(stream.streamId, 200, envelope)
         });
         if (outcome?.held)

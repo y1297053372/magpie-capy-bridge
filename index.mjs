@@ -374,7 +374,10 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   const usage = new UsageUseCase({ publicApi, cache })
   const tools = new PromptToolBridge()
   const workspaceResolver = new WorkspaceResolver({ app, clock })
+  const nativeBridgeFlag = String(process.env.MAGPIE_CAPY_NATIVE_TOOL_BRIDGE ?? "1").trim().toLowerCase()
+  const nativeBridgePrimary = nativeBridgeFlag !== "0" && nativeBridgeFlag !== "false" && nativeBridgeFlag !== "off"
   const chat = new ChatUseCase({
+    nativeBridgePrimary,
     app,
     publicApi,
     device,
