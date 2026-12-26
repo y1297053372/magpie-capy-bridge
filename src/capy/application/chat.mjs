@@ -131,7 +131,10 @@ export class ChatUseCase {
     const extraClientTools = nativeBridgePrimary && this.options.toolsEnabled
       ? clientTools.filter((tool) => {
         const key = nameKey(tool.name);
-        return !bridgeableClientNames.has(key) && !key.startsWith("mcp_");
+        // DSH 的 MCP 工具（mcp__server__tool）也走这条回退通道：Capy 云端没有
+        // 为它注册对应的 MCP server，原生 mcp_call 无法直接调用；JSON 信封可以
+        // 用原始工具名直接命中 DSH 的 allowedNames。
+        return !bridgeableClientNames.has(key);
       })
       : [];
     const clientToolHint = extraClientTools.length > 0
