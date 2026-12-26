@@ -56,7 +56,7 @@ import {
   retryAfterSeconds,
   toOpenAiError,
 } from "../src/capy/domain/errors.mjs"
-import { encodeErrorResponse } from "../src/capy/protocol/openai.mjs"
+import { encodeErrorResponse, parseChatRequest } from "../src/capy/protocol/openai.mjs"
 
 function fakeJwt(payload) {
   const header = Buffer.from(JSON.stringify({ alg: "none", typ: "JWT" })).toString("base64url")
@@ -745,4 +745,15 @@ test("mapUpstream 分类：401/402/403/429/404/400/409/5xx/未知", () => {
   assert.equal(internal.error.status, 502)
   assert.equal(CAPY_PUBLIC, "https://api.capy.ai/api/v1")
   assert.equal(CAPY_SIGN_IN_URL, "https://capy.ai/sign-in")
+})
+
+test("parseChatRequest 不再限制 200 条消息：DSH 长会话 250 条仍可解析", () => {
+  const messages = Array.from({ length: 250 }, (_, index) => ({
+    role: index % 2 === 0 ? "user" : "assistant",
+    content: `m${index}`,
+  }))
+  const parsed = parseChatRequest({ model: "capy/deepseek/deepseek-v4.1-flash-1214-ads", messages })
+  assert.equal(parsed.messages.length, 250)
+  assert.equal(parsed.messages[0].content, "m0")
+  assert.equal(parsed.messages[249].content, "m249")
 })
