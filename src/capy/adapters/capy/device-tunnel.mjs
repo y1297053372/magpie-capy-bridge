@@ -835,6 +835,9 @@ export class HeadlessDevice {
   roots = new JamRootRegistry;
   pingTimer = null;
   connectTimer = null;
+  reconnectTimer = null;
+  reconnectAttempt = 0;
+  closed = false;
   constructor(options) {
     this.credential = options.credential;
     this.versionProbe = options.versionProbe;
@@ -868,6 +871,23 @@ export class HeadlessDevice {
       return;
     this.roots.set(jamId, path.resolve(root));
   }
+  scheduleReconnect() {
+    if (this.closed || this.reconnectTimer || this.connectPromise)
+      return;
+    const delay = Math.min(30000, 2000 * 2 ** Math.min(this.reconnectAttempt, 4)) + Math.floor(Math.random() * 400);
+    this.reconnectAttempt += 1;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.closed)
+        return;
+      void this.ensure(READY_TIMEOUT_MS).then(() => {
+        this.reconnectAttempt = 0;
+      }).catch(() => {
+        this.scheduleReconnect();
+      });
+    }, delay);
+    this.reconnectTimer.unref?.();
+  }
   async ensure(timeoutMs = READY_TIMEOUT_MS, signal) {
     if (signal?.aborted)
       throw abortError();
@@ -883,6 +903,11 @@ export class HeadlessDevice {
     }
   }
   close() {
+    this.closed = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     this.ready = false;
     this.clearPing();
     if (this.connectTimer) {
@@ -989,6 +1014,7 @@ export class HeadlessDevice {
     ws.addEventListener("close", (event) => {
       if (this.ws !== ws)
         return;
+      const wasReady = this.ready;
       this.ready = false;
       this.ws = null;
       this.clearPing();
@@ -1000,6 +1026,10 @@ export class HeadlessDevice {
       const failure = new Error(`Capy 设备隧道已关闭（${event.code}${reason ? `：${reason}` : ""}）`);
       failure.code = rejected ? "device_token_rejected" : "device_connect_failed";
       this.readyReject?.(failure);
+      // 连接已建立后被代理/网络断开时自动重连，保持设备在线，避免 Capy 设置页
+      // “Test / Refresh” 找不到可运行 STDIO MCP server 的机器。
+      if (wasReady && !this.closed && !rejected)
+        this.scheduleReconnect();
     });
     ws.addEventListener("error", () => {
       if (this.ws !== ws)
