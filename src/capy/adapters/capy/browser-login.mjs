@@ -246,7 +246,7 @@ function freePort() {
     });
   });
 }
-function launchArgs(port, profile) {
+function launchArgs(port, profile, proxyUrl = "") {
   return [
     `--remote-debugging-port=${port}`,
     `--user-data-dir=${profile}`,
@@ -254,6 +254,8 @@ function launchArgs(port, profile) {
     "--no-default-browser-check",
     "--disable-extensions",
     "--disable-background-networking",
+    // 登录页必须和后续 API/WS 走同一个出口，否则账号会看到登录与使用 IP 跳变。
+    ...proxyUrl ? [`--proxy-server=${proxyUrl}`] : [],
     CAPY_SIGN_IN_URL
   ];
 }
@@ -287,7 +289,7 @@ async function chromiumLogin(options = {}) {
     let port = 0;
     for (let attempt = 0;attempt < 3 && !port; attempt += 1) {
       const tryPort = attempt === 0 ? 0 : await freePort();
-      child = spawn(exe, launchArgs(tryPort, profile), { stdio: "ignore", windowsHide: false });
+      child = spawn(exe, launchArgs(tryPort, profile, options.proxyUrl), { stdio: "ignore", windowsHide: false });
       if (tryPort === 0) {
         port = await waitDevToolsFile(profile, signal, 15000);
         if (!port) {
@@ -370,8 +372,10 @@ async function chromiumLogin(options = {}) {
 
 export class CapyLoginSources {
   logger;
-  constructor(logger) {
+  proxyUrl;
+  constructor(logger, options = {}) {
     this.logger = logger;
+    this.proxyUrl = String(options.proxyUrl ?? "");
   }
   async local() {
     return readCapyInstall();
@@ -379,7 +383,8 @@ export class CapyLoginSources {
   async browser(signal) {
     return chromiumLogin({
       ...signal ? { signal } : {},
-      ...this.logger ? { logger: this.logger } : {}
+      ...this.logger ? { logger: this.logger } : {},
+      ...this.proxyUrl ? { proxyUrl: this.proxyUrl } : {}
     });
   }
 }

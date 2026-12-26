@@ -373,7 +373,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   })
   const runtime = new HeadlessDeviceRuntime({ app, store, clock, logger, workspace, nativeToolGuard, toolBridge, ...(proxiedWsImpl ? { WebSocketImpl: proxiedWsImpl } : {}) })
   const device = new DeviceUseCase(runtime)
-  const login = new LoginUseCase({ app, sources: new CapyLoginSources(logger) })
+  const login = new LoginUseCase({ app, sources: new CapyLoginSources(logger, { proxyUrl }) })
   const catalog = new CatalogUseCase({
     publicPort: publicApi,
     fallback: STATIC_CATALOG,
