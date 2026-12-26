@@ -644,6 +644,16 @@ export class ToolBridgeHub {
   contextOf(jamId) {
     return this.contexts.get(jamId);
   }
+  // mcp_sync 在设置页“测试连接”时可能还没有 jamId/上下文；回退到最近一次 DSH 请求的客户端工具表。
+  latestClientTools() {
+    const contexts = [...this.contexts.values()];
+    for (let index = contexts.length - 1; index >= 0; index -= 1) {
+      const tools = contexts[index]?.clientTools;
+      if (Array.isArray(tools) && tools.length > 0)
+        return tools;
+    }
+    return [];
+  }
   hasPending(jamId) {
     const context = this.contexts.get(jamId);
     return Boolean(context && context.pending.size > 0);
