@@ -18,7 +18,7 @@
 - 防封加固：Retry-After 超过客户端等待上限时直接返回 429 不再截断后提前重发；threadState 不再把 429/401/403 吞成 busy 重试 10 次；直连附件恢复 DNS 解析校验；脱敏规则补 X-Api-Key/AWS 等环境变量与 Windows 用户路径，machine_audit 记录先脱敏；新铸造 API key 标签改为 CapyBridge。
 - 浏览器登录继承同一代理（Chromium `--proxy-server`），登录页与 API/WS 不再出现出口 IP 跳变。
 - 统一客户端画像：版本探测成功后同步更新所有 HTTP/Clerk/公共 API/realtime/设备隧道的 UA 与 clientVersion，避免同进程多版本分裂。
-- DSH 独有工具（glob/grep/todo/skill/web_search 等）在原生主轨下通过客户端工具 JSON 信封回退通道调用（模型只对这些额外工具输出 `{"tool_calls":[...]}`，普通操作仍走 Capy 原生工具桥）；未桥接原生工具仍会触发熔断。
+- DSH 独有工具（glob/grep/todo/skill/web_search 等）优先走已注册的 `dsh__*` 原生 MCP 工具；仅当 MCP 尚未注册/不可用时才退回客户端工具 JSON 信封；未桥接原生工具仍会触发熔断。
 - MCP 原生化第一步：设备隧道实现 `mcp_sync`，把 DSH 客户端工具表投影成 MCP `tools/list`（name/description/inputSchema）回报给 Capy；`mcp_call` 兼容 `serverKey` 前缀命名并映射回 DSH 同名工具，DSH 工具可像 Capy 原生 MCP 工具一样被模型调用（需在 Capy 项目 MCP 设置中登记一个 server 条目触发云端下发）。
 - 模型能力改为按已验证元数据声明：1214 声明图片与 1M 上下文、PDF 不再虚报；未知模型默认 128K 上下文、不假装多模态。
 
