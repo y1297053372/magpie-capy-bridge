@@ -277,6 +277,11 @@ export function encodeChatStream(events, meta, usage, onCancel) {
   let emitted = false;
   let text = "";
   let toolText = "";
+  const closeUpstream = async () => {
+    try {
+      await iterator.return?.(undefined);
+    } catch {}
+  };
   const stream = new ReadableStream({
     async pull(controller) {
       if (closed)
@@ -292,7 +297,7 @@ export function encodeChatStream(events, meta, usage, onCancel) {
         roleSent = true;
         push(encodeChunk(meta, { role: "assistant", content: "" }));
       };
-      const finish = () => {
+      const finish = async () => {
         if (closed)
           return;
         push(encodeChunk(meta, {}, "stop"));
@@ -305,13 +310,15 @@ export function encodeChatStream(events, meta, usage, onCancel) {
         push(SSE_DONE);
         closed = true;
         controller.close();
+        await closeUpstream();
       };
-      const fail = (error) => {
+      const fail = async (error) => {
         if (closed)
           return;
         push(encodeSseError(error));
         closed = true;
         controller.close();
+        await closeUpstream();
       };
       for (;; ) {
         if (closed)
@@ -320,13 +327,13 @@ export function encodeChatStream(events, meta, usage, onCancel) {
         try {
           step = await iterator.next();
         } catch (error) {
-          fail(error);
+          await fail(error);
           return;
         }
         if (closed)
           return;
         if (step.done) {
-          fail(new CapyError("upstream_unavailable", "上游流在完成前中断"));
+          await fail(new CapyError("upstream_unavailable", "上游流在完成前中断"));
           return;
         }
         const event = step.value;
@@ -381,14 +388,15 @@ export function encodeChatStream(events, meta, usage, onCancel) {
           push(SSE_DONE);
           closed = true;
           controller.close();
+          await closeUpstream();
           return;
         }
         if (event.type === "error") {
-          fail(event.error);
+          await fail(event.error);
           return;
         }
         if (event.type === "done") {
-          finish();
+          await finish();
           return;
         }
       }
