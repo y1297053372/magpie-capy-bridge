@@ -1639,7 +1639,12 @@ export class HeadlessDeviceRuntime {
   async waitConnected(jwt, orgId, deviceId, signal, clientId = "") {
     const deadline = Date.now() + 20000;
     while (Date.now() < deadline) {
-      const devices = await this.app.listDevices(jwt, orgId, signal, clientId).catch(() => []);
+      const devices = await this.app.listDevices(jwt, orgId, signal, clientId).catch((error) => {
+        // 限流/鉴权失败不能按“设备还没连上”继续轮询，否则会在冷却期持续放大请求。
+        if (error instanceof CapyError && (error.status === 429 || error.status === 401 || error.status === 403 || error.code === "rate_limited"))
+          throw error;
+        return [];
+      });
       const hit = devices.find((device) => device.id === deviceId);
       if (hit?.connected)
         return true;

@@ -144,8 +144,19 @@ function matchClientTool(handler, params, clientTools) {
     const exact = clientTools.find((tool) => tool.name === name);
     if (exact)
       return { tool: exact, kind: "mcp" };
-    const normalized = normalizeName(name);
-    const folded = clientTools.find((tool) => normalizeName(tool.name) === normalized);
+    // Capy 的 MCP 名通常是 server.tool，DSH 暴露的是 mcp__server__tool；
+    // 同时兼容已规范化的 server_tool / server__tool 写法。
+    const variants = new Set([name]);
+    const dot = name.indexOf(".");
+    if (dot > 0) {
+      const server = name.slice(0, dot);
+      const tool = name.slice(dot + 1);
+      variants.add(`mcp__${server}__${tool}`);
+      variants.add(`${server}__${tool}`);
+      variants.add(`${server}_${tool}`);
+    }
+    const normalized = new Set([...variants].map((value) => normalizeName(value)));
+    const folded = clientTools.find((tool) => variants.has(tool.name) || normalized.has(normalizeName(tool.name)));
     return folded ? { tool: folded, kind: "mcp" } : null;
   }
   const kind = toolKindOf(handler);

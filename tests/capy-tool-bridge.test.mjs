@@ -166,6 +166,10 @@ test("tool-bridge：解析客户端工具、强制工具名与映射", () => {
   assert.equal(mcpMatch.tool.name, "github.search")
   assert.equal(mcpMatch.kind, "mcp")
 
+  const dshMcp = matchClientTool("mcp_call", { name: "github.get_me", arguments: {} }, parseClientTools([{ type: "function", function: { name: "mcp__github__get_me", parameters: { type: "object", properties: {} } } }]))
+  assert.equal(dshMcp.tool.name, "mcp__github__get_me", "Capy server.tool 应匹配 DSH mcp__server__tool")
+  assert.equal(dshMcp.kind, "mcp")
+
   assert.equal(matchClientTool("bash", { command: "ls" }, parseClientTools([readTool])), null)
 })
 
