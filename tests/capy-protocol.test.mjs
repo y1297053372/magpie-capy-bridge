@@ -757,3 +757,13 @@ test("parseChatRequest 不再限制 200 条消息：DSH 长会话 250 条仍可�
   assert.equal(parsed.messages[0].content, "m0")
   assert.equal(parsed.messages[249].content, "m249")
 })
+
+test("客户端画像统一：rememberDesktopVersion 同步更新所有通道共用的 UA", async () => {
+  const m = await import("../src/capy/adapters/capy/client-version.mjs")
+  const before = m.UA
+  m.rememberDesktopVersion("0.15.0")
+  assert.equal(m.activeDesktopVersion(), "0.15.0")
+  assert.ok(m.UA.includes("Capy/0.15.0"))
+  m.rememberDesktopVersion("0.14.0")
+  assert.equal(m.UA, before)
+})

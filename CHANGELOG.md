@@ -16,6 +16,10 @@
 - 修复主轨未桥接原生工具不计入熔断导致反复重试/30s 挂起；`parallel_tool_calls` 现被两协议正确解析；工具参数上限学习只认明确错误文本，不再把成功输出里的普通文字当约束。
 - 修复动态发现的免费模型只在列表可见、实际请求仍按静态快照解析的问题；app 明确收费/byok 的模型不再被 routing 或静态兜底洗白成免费。
 - 防封加固：Retry-After 超过客户端等待上限时直接返回 429 不再截断后提前重发；threadState 不再把 429/401/403 吞成 busy 重试 10 次；直连附件恢复 DNS 解析校验；脱敏规则补 X-Api-Key/AWS 等环境变量与 Windows 用户路径，machine_audit 记录先脱敏；新铸造 API key 标签改为 CapyBridge。
+- 浏览器登录继承同一代理（Chromium `--proxy-server`），登录页与 API/WS 不再出现出口 IP 跳变。
+- 统一客户端画像：版本探测成功后同步更新所有 HTTP/Clerk/公共 API/realtime/设备隧道的 UA 与 clientVersion，避免同进程多版本分裂。
+- DSH 独有工具（glob/grep/todo/skill/web_search 等）可通过 Capy 原生 `mcp_call` 的 `client.<工具名>` 通用通道调用；未桥接工具仍会触发熔断。
+- 模型能力改为按已验证元数据声明：1214 声明图片与 1M 上下文、PDF 不再虚报；未知模型默认 128K 上下文、不假装多模态。
 
 ## 0.4.1 — 2026-12-26
 

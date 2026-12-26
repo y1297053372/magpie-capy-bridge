@@ -170,6 +170,10 @@ test("tool-bridge：解析客户端工具、强制工具名与映射", () => {
   assert.equal(dshMcp.tool.name, "mcp__github__get_me", "Capy server.tool 应匹配 DSH mcp__server__tool")
   assert.equal(dshMcp.kind, "mcp")
 
+  const generic = matchClientTool("mcp_call", { name: "client.todo_write", arguments: { todos: [] } }, parseClientTools([{ type: "function", function: { name: "todo_write", parameters: { type: "object", properties: {} } } }]))
+  assert.equal(generic.tool.name, "todo_write", "Capy 原生工具集之外的 DSH 工具可通过 client.<name> 调用")
+  assert.equal(generic.kind, "mcp")
+
   assert.equal(matchClientTool("bash", { command: "ls" }, parseClientTools([readTool])), null)
 })
 

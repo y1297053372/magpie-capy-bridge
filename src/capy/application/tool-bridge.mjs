@@ -144,6 +144,15 @@ function matchClientTool(handler, params, clientTools) {
     const exact = clientTools.find((tool) => tool.name === name);
     if (exact)
       return { tool: exact, kind: "mcp" };
+    // 通用逃生舱：Capy 没有 glob/grep/skill 等原生工具，客户端独有工具通过
+    // Capy 原生 mcp_call 的 client.<工具名> 调用，再映射回客户端同名工具。
+    const generic = /^(?:client|dsh)\.(.+)$/iu.exec(name);
+    if (generic) {
+      const target = generic[1];
+      const hit = clientTools.find((tool) => tool.name === target || normalizeName(tool.name) === normalizeName(target));
+      if (hit)
+        return { tool: hit, kind: "mcp" };
+    }
     // Capy 的 MCP 名通常是 server.tool，DSH 暴露的是 mcp__server__tool；
     // 同时兼容已规范化的 server_tool / server__tool 写法。
     const variants = new Set([name]);

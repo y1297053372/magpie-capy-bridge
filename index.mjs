@@ -107,25 +107,29 @@ function toMagpieModel(model, providerId, toolsEnabled) {
   const variants = model.reasoningModes.length > 0
     ? Object.fromEntries(model.reasoningModes.map((mode) => [mode, {}]))
     : undefined
+  const caps = model.capabilities ?? {}
+  const image = caps.image === true
+  const pdf = caps.pdf === true
+  const attachment = caps.attachment === true
   return {
     id: model.id,
     providerID: providerId,
     name: model.name,
     ...(model.free ? { free: true } : {}),
     tool_call: toolsEnabled,
-    attachment: true,
+    attachment,
     api: { id: model.id, url: BASE, npm: SDK },
     status: "active",
     headers: {},
     options: {},
-    limit: { context: model.contextLimit ?? 1048576, ...(model.outputLimit ? { output: model.outputLimit } : {}) },
-    modalities: { input: ["text", "image"], output: ["text"] },
+    limit: { context: model.contextLimit ?? 128000, ...(model.outputLimit ? { output: model.outputLimit } : {}) },
+    modalities: { input: ["text", ...(image ? ["image"] : [])], output: ["text"] },
     capabilities: {
       temperature: false,
       reasoning: model.reasoningModes.length > 0,
-      attachment: true,
+      attachment,
       toolcall: toolsEnabled,
-      input: { text: true, image: true, audio: false, video: false, pdf: true },
+      input: { text: true, image, audio: false, video: false, pdf },
       output: { text: true, image: false, audio: false, video: false, pdf: false },
       interleaved: false,
     },

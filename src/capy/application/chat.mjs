@@ -123,9 +123,23 @@ export class ChatUseCase {
     if (nativeBridgeWanted && realtimeClient && !realtimeAvailable)
       throw new CapyError("upstream_unavailable", "Capy 实时通道暂时不可用，请稍后重试");
     const nativeBridgePrimary = nativeBridgeWanted && realtimeAvailable;
+    // Capy 原生工具集没有 glob/grep/skill/todo/web_search 等能力。主轨下用 Capy 自带的
+    // mcp_call 作为通用逃生舱：客户端独有工具以 client.<name> 形式调用，由工具桥映射回
+    // 客户端同名工具，避免 DSH 插件工具在原生模式下完全不可用。
+    const bridgeableClientNames = new Set(["read", "write", "edit", "apply_patch", "pwsh", "powershell", "bash", "shell", "read_image", "readimage", "execute"]);
+    const nameKey = (value) => String(value ?? "").toLowerCase().replace(/[^a-z0-9]+/gu, "_").replace(/^_+|_+$/gu, "");
+    const extraClientTools = nativeBridgePrimary && this.options.toolsEnabled
+      ? clientTools.filter((tool) => {
+        const key = nameKey(tool.name);
+        return !bridgeableClientNames.has(key) && !key.startsWith("mcp_");
+      })
+      : [];
+    const clientToolHint = extraClientTools.length > 0
+      ? `DSH 客户端还提供以下 Capy 原生工具集之外的客户端工具。需要时请调用 Capy 的 mcp_call 工具：name 填 "client.<工具名>"，arguments 填该工具的参数对象。可用工具：${extraClientTools.map((tool) => `${tool.name}${typeof tool.description === "string" && tool.description.trim() ? `（${tool.description.trim().slice(0, 80)}）` : ""}`).join("；")}`
+      : "";
     const toolInstruction = !nativeBridgePrimary && this.options.toolsEnabled
       ? this.options.tools.instruction(request.tools ?? [], request.toolChoice, request.parallelToolCalls !== false)
-      : "";
+      : clientToolHint;
     const toolHash = toolInstruction ? hashMessages([{ role: "system", content: toolInstruction }]) : "";
     const nativeToolGuard = this.options.nativeToolGuard;
     const nativeToolBlockReason = !toolBridge

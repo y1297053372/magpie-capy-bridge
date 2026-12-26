@@ -3,7 +3,18 @@ export const CAPY_UPDATE_MANIFEST_URL = "https://downloads.capy.ai/stable/latest
 export const FALLBACK_DESKTOP_VERSION = "0.14.0";
 export const DESKTOP_CHROME_VERSION = "156.0.8078.100";
 export const DESKTOP_ELECTRON_VERSION = "45.3.3";
-export const UA = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Capy/${FALLBACK_DESKTOP_VERSION} Chrome/${DESKTOP_CHROME_VERSION} Electron/${DESKTOP_ELECTRON_VERSION} Safari/537.36`;
+// 进程级唯一客户端画像：任何通道探测到新版本后，UA 与 clientVersion 一起更新。
+let activeVersion = FALLBACK_DESKTOP_VERSION;
+export let UA = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Capy/${activeVersion} Chrome/${DESKTOP_CHROME_VERSION} Electron/${DESKTOP_ELECTRON_VERSION} Safari/537.36`;
+export function activeDesktopVersion() {
+  return activeVersion;
+}
+export function rememberDesktopVersion(version) {
+  if (typeof version !== "string" || !/^\d+\.\d+\.\d+$/u.test(version))
+    return;
+  activeVersion = version;
+  UA = desktopUserAgent(version);
+}
 export const DEFAULT_VERSION_TTL_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_VERSION_TIMEOUT_MS = 6000;
 export const VERSION_FAILURE_TTL_MS = 5 * 60 * 1000;
@@ -67,6 +78,7 @@ export function createDesktopVersionProbe(options = {}) {
         if (version) {
           cached = { version, atMs: now() };
           negativeUntil = 0;
+          rememberDesktopVersion(version);
           return version;
         }
       }
@@ -86,6 +98,7 @@ export function createDesktopVersionProbe(options = {}) {
       }
       cached = { version, atMs: now() };
       negativeUntil = 0;
+      rememberDesktopVersion(version);
       return version;
     } catch (error) {
       noteFailure(error instanceof Error ? error.message : String(error));

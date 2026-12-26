@@ -27,6 +27,13 @@ export const EXTRA_FREE_MODELS = [
     reasoningModes: ["none", "low", "high", "max"]
   }
 ];
+// 只写经过验证的模型能力；未知模型不再假装“全都能看图/读 PDF/1M 上下文”。
+const MODEL_HINTS = {
+  "deepseek/deepseek-v4.1-flash-1214-ads": { contextLimit: 1_000_000, outputLimit: 64_000, image: true, pdf: false },
+  "deepseek/deepseek-v4.1-flash-ads": { contextLimit: 1_000_000, outputLimit: 64_000, image: true, pdf: false },
+  "zai/glm-5.3-flash-ads": { contextLimit: 1_000_000, outputLimit: 64_000, image: false, pdf: false },
+  "particle/particle-1": { contextLimit: 1_000_000, outputLimit: 128_000, image: false, pdf: false },
+};
 export function isFreeModel(id) {
   return FREE_MODEL_IDS.has(String(id).trim());
 }
@@ -52,19 +59,26 @@ export function describeModel(raw, options) {
   const id = String(raw.id).trim();
   const name = String(raw.name ?? "").trim() || id;
   const reasoningModes = normalizeModes(raw.reasoningModes);
+  const hints = MODEL_HINTS[id] ?? {};
+  const declared = raw.capabilities && typeof raw.capabilities === "object" ? raw.capabilities : {};
+  const image = typeof declared.image === "boolean" ? declared.image : (declared.input?.image ?? hints.image === true);
+  const pdf = typeof declared.pdf === "boolean" ? declared.pdf : (declared.input?.pdf ?? hints.pdf === true);
+  const attachment = typeof declared.attachment === "boolean" ? declared.attachment : image;
+  const contextLimit = typeof raw.contextLimit === "number" && raw.contextLimit > 0 ? raw.contextLimit : hints.contextLimit;
+  const outputLimit = typeof raw.outputLimit === "number" && raw.outputLimit > 0 ? raw.outputLimit : hints.outputLimit;
   return {
     id,
     name,
     vendor: vendorOf(id),
     free: raw.free === true || isFreeModel(id),
-    ...(typeof raw.contextLimit === "number" && raw.contextLimit > 0 ? { contextLimit: raw.contextLimit } : {}),
-    ...(typeof raw.outputLimit === "number" && raw.outputLimit > 0 ? { outputLimit: raw.outputLimit } : {}),
+    ...(contextLimit ? { contextLimit } : {}),
+    ...(outputLimit ? { outputLimit } : {}),
     reasoningModes,
     capabilities: {
       text: true,
-      image: true,
-      pdf: true,
-      attachment: true,
+      image,
+      pdf,
+      attachment,
       tools: options.toolsEnabled
     }
   };

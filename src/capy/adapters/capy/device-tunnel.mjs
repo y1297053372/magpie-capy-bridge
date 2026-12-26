@@ -8,7 +8,7 @@ import { CapyError, accountSuspendedError, isAccountSuspended } from "../../doma
 import { detectGitRepo, isPathInside, normalizePathForMatch, normalizeWorkspace } from "../../domain/workspace.mjs";
 import { dpapiProtect, dpapiUnprotect } from "../platform/dpapi.mjs";
 import { ulid } from "../platform/ulid.mjs";
-import { desktopUserAgent, FALLBACK_DESKTOP_VERSION } from "./client-version.mjs";
+import { activeDesktopVersion, UA } from "./client-version.mjs";
 import { CONTRACT_VERSION, DEVICE_TUNNEL } from "./endpoints.mjs";
 import { machineCapabilityOf, refusalFor, shouldWarnFull } from "./machine-capability.mjs";
 import { JamRootRegistry, confine, jamIdOf, resolveMachineRoot } from "./machine-path.mjs";
@@ -924,13 +924,13 @@ export class HeadlessDevice {
     }
     const hardware = this.hardware ?? await probeHardware();
     // 同一条隧道连接里，握手 UA 与 hello.clientVersion 必须来自同一版本快照。
-    const ver = this.versionProbe?.cachedVersion?.() || FALLBACK_DESKTOP_VERSION;
+    const ver = activeDesktopVersion();
     let ws;
     try {
       ws = new this.WebSocketImpl(DEVICE_TUNNEL, {
         headers: {
           authorization: `Bearer ${this.credential.token}`,
-          "user-agent": desktopUserAgent(ver),
+          "user-agent": UA,
           "x-capy-device-sso-refusal": "1"
         }
       });

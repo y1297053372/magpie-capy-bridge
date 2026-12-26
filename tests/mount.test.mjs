@@ -104,8 +104,10 @@ test("config() 未登录也声明了模型，且 modalities / 五个 input 布�
   const models = provider?.models
   assert.ok(models && Object.keys(models).length > 0, "config.models 不能为空（铁律 1）")
   for (const [id, model] of Object.entries(models)) {
-    assert.deepEqual(model.modalities.input, ["text", "image"], `${id}.modalities.input 必须给`)
+    assert.ok(Array.isArray(model.modalities.input) && model.modalities.input.includes("text"), `${id}.modalities.input 必须给`)
     assert.deepEqual(model.modalities.output, ["text"], `${id}.modalities.output 必须给`)
+    if (id.includes("1214-ads"))
+      assert.equal(model.capabilities.input.image, true, "已验证支持图片的 1214 必须声明 image")
     for (const key of ["text", "image", "audio", "video", "pdf"]) {
       assert.equal(typeof model.capabilities.input[key], "boolean", `${id}.capabilities.input.${key} 必须是布尔`)
       assert.equal(typeof model.capabilities.output[key], "boolean", `${id}.capabilities.output.${key} 必须是布尔`)
@@ -202,11 +204,14 @@ test("provider.models：未登录返回静态模型表；条目 API 字段完整
     assert.equal(model.api.npm, "@ai-sdk/openai-compatible")
     assert.equal(typeof model.capabilities.toolcall, "boolean")
     assert.equal(model.capabilities.input.text, true)
-    assert.equal(model.capabilities.input.image, true)
-    assert.equal(model.capabilities.input.pdf, true)
+    assert.equal(typeof model.capabilities.input.image, "boolean")
+    assert.equal(typeof model.capabilities.input.pdf, "boolean")
     assert.equal(model.capabilities.output.text, true)
     assert.ok(model.modalities.input.includes("text"))
-    assert.ok(model.modalities.input.includes("image"))
+    if (id.includes("1214-ads")) {
+      assert.equal(model.capabilities.input.image, true)
+      assert.equal(model.capabilities.input.pdf, false, "插件没有 PDF 解析路径，不能虚报")
+    }
   }
 })
 
