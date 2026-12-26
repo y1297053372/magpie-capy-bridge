@@ -18,6 +18,32 @@ function onceRelease(fn) {
   };
 }
 
+// 上一次工具调用处于 heldTool 等待回传，但对应的 role:tool 始终没回来（例如进程重启或客户端取消），
+// 内存中已无 pending 但映射仍标 heldTool，导致 threadState 长期 busy/waiting。
+// 只在「确认该映射无在途工具 pending」时才自愈，且先安全解绑映射再清理桥上下文，避免误杀在途请求。
+export function recoverStaleHeldTool(options, key, entry) {
+  if (!entry?.heldTool || entry.busy === true)
+    return false;
+  const jamId = entry.jamId;
+  if (options.toolBridge?.hasPending?.(jamId))
+    return false;
+  let dropped = false;
+  if (key && options.conversations)
+    dropped = options.conversations.dropIfCurrent(key, entry) === true;
+  else {
+    entry.dropped = true;
+    dropped = true;
+  }
+  if (!dropped)
+    return false;
+  options.toolBridge?.failAll?.(jamId, "上次工具调用未完成回传，已自动释放并重新发起。");
+  options.toolBridge?.closeSession?.(jamId);
+  options.toolBridge?.unregister?.(jamId, "工具调用已超时释放");
+  if (jamId)
+    options.nativeToolGuard?.unblock?.(jamId);
+  return true;
+}
+
 export class ChatUseCase {
   options;
   jwtCache = new Map;
@@ -136,6 +162,7 @@ export class ChatUseCase {
     let release = () => {};
     let startGeneration = 0;
     let reuseFailure = null;
+    let selfHealed = false;
 
     if (reuseEntry) {
       target = reuseEntry.target;
@@ -151,6 +178,7 @@ export class ChatUseCase {
         release = onceRelease(acquired.release);
         startGeneration = acquired.entry?.generation ?? 0;
         if (acquired.busy) {
+          // acquired.busy 表示该映射正被另一个在途请求持有，绝不能自愈拆桥。
           reuseFailure = new CapyError("upstream_unavailable", "会话正在处理中，请稍后重试");
           release();
           release = () => {};
@@ -179,6 +207,13 @@ export class ChatUseCase {
             release = () => {};
             acquired = null;
             throw new DOMException("Aborted", "AbortError");
+          } else if (recoverStaleHeldTool(this.options, key, reuseEntry)) {
+            selfHealed = true;
+            alive = false;
+            release();
+            release = () => {};
+            acquired = null;
+            reuseEntry = undefined;
           } else {
             alive = false;
             reuseFailure = new CapyError("upstream_unavailable", state === "waiting" ? "会话正在等待人工处理，请稍后重试" : "会话正在处理中，请稍后重试");
@@ -190,9 +225,9 @@ export class ChatUseCase {
           deltaMessages = request.messages;
           sentCount = 0;
         } else {
-          if (!reuseFailure)
+          if (!reuseFailure && !selfHealed)
             reuseFailure = new CapyError("invalid_request", "previous_response_id 对应的线程当前不可复用，请重发完整对话历史");
-          if (reuseFailure.kind === "invalid_request") {
+          if (reuseFailure?.kind === "invalid_request") {
             if (key)
               this.options.conversations?.dropIfCurrent(key, reuseEntry);
             else
@@ -205,7 +240,7 @@ export class ChatUseCase {
         }
       }
     }
-    if (hadReuseEntry && !reuseEntry)
+    if (hadReuseEntry && !reuseEntry && !selfHealed)
       throw reuseFailure ?? new CapyError("invalid_request", "previous_response_id 对应的线程当前不可复用，请重发完整对话历史");
     if (!reuseEntry) {
       const deltaConversation = run.deltaInput === true && Boolean(run.conversation?.conversationId);
@@ -269,6 +304,9 @@ export class ChatUseCase {
                   release = () => {};
                   acquired = null;
                   throw new DOMException("Aborted", "AbortError");
+                } else if (recoverStaleHeldTool(this.options, key, candidate)) {
+                  selfHealed = true;
+                  alive = false;
                 } else {
                   alive = false;
                   reuseFailure = new CapyError("upstream_unavailable", state === "waiting" ? "会话正在等待人工处理，请稍后重试" : "会话正在处理中，请稍后重试");
@@ -295,7 +333,7 @@ export class ChatUseCase {
                 release = () => {};
                 acquired = null;
               } else {
-                this.options.conversations.drop(key);
+                this.options.conversations.dropIfCurrent(key, candidate);
                 if (deltaConversation) {
                   reuseFailure = new CapyError("invalid_request", "conversation 对应的线程当前不可复用，请重发完整对话历史");
                   release();
@@ -315,7 +353,7 @@ export class ChatUseCase {
           }
         }
       }
-      if (reuseFailure)
+      if (reuseFailure && !selfHealed)
         throw reuseFailure;
     }
 

@@ -49,6 +49,7 @@ import { sanitizeMessageUserMessages, sanitizeMessageUserStream, sniffToolPrefix
 import { createProxiedWebSocketClass } from "./src/capy/adapters/platform/proxy-websocket.mjs"
 import { AppFreeModelCache, mergeFreeModelSources } from "./src/capy/application/app-free-models.mjs"
 import { guardRegionRefusalStream } from "./src/capy/application/response-guards.mjs"
+import { clampToolCallStream, clampToolCalls, learnToolLimits } from "./src/capy/application/tool-limits.mjs"
 import { PromptToolBridge } from "./src/capy/application/tools.mjs"
 import { UsageUseCase, withDeviceWindow } from "./src/capy/application/usage.mjs"
 import { accountKey } from "./src/capy/domain/account.mjs"
@@ -305,10 +306,12 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   })
   if (proxyUrl) logger.event("proxy_enabled", { proxy: describeProxy(proxyUrl) })
 
-  const attachmentFetch = createGuardedFetch(fetch, {
+  // 远程附件也走同一个代理出口，避免 HTTP 走代理、附件直连暴露本机 IP。
+  const attachmentFetch = createGuardedFetch(fetchImpl, {
     maxRedirects: 3,
     timeoutMs: 15_000,
     allowPorts: [80, 443],
+    skipDnsCheck: true,
     onBlock: (reason) => logger.warn("attachment fetch blocked", { reason }),
   })
 
@@ -321,9 +324,19 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   const realtimeEnabled = _options?.realtime !== false && String(process.env.MAGPIE_CAPY_REALTIME ?? "1").trim().toLowerCase() !== "0"
   const prewarmDevice = _options?.prewarmDevice !== false && String(process.env.MAGPIE_CAPY_PREWARM_DEVICE ?? "1").trim().toLowerCase() !== "0"
   const prewarmAbort = new AbortController()
+  // 代理启用时 WebSocket 必须走同一出口；在 Magpie 的 Bun 运行时下加载失败即 fail-closed，
+  // 不允许悄悄回退全局 WebSocket 直连暴露本机 IP。Node 仅用于离线测试/门禁校验，不建真实连接。
   const proxiedWsImpl = proxyUrl
-    ? await createProxiedWebSocketClass(proxyUrl).catch((error) => {
-        logger.warn("WS 代理适配加载失败，回退默认 WebSocket", { error: String(error?.message ?? error) })
+    ? await createProxiedWebSocketClass(proxyUrl).then((impl) => {
+        if (!impl && typeof Bun !== "undefined")
+          throw new CapyError("upstream_unavailable", "WebSocket 代理适配不可用，已拒绝直连以防止出口 IP 错位")
+        return impl
+      }).catch((error) => {
+        if (error instanceof CapyError) throw error
+        if (typeof Bun !== "undefined") {
+          throw new CapyError("upstream_unavailable", `WebSocket 代理适配加载失败，已拒绝直连：${String(error?.message ?? error)}`, { cause: error })
+        }
+        logger.warn("Node 测试环境未加载 WS 代理适配", { error: String(error?.message ?? error) })
         return undefined
       })
     : undefined
@@ -383,7 +396,8 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   function scheduleOwnedJamCleanup(entry) {
     const jamId = entry?.jamId
     const orgId = entry?.orgId
-    if (!jamId || !orgId) return
+    // 与上游 heldToolEmitted 语义保持一致：等待工具结果回填的线程不清理。
+    if (!jamId || !orgId || entry?.heldTool === true || entry?.needsProbe === true) return
     const timer = setTimeout(() => {
       void (async () => {
         try {
@@ -777,21 +791,34 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                   if (ctx && Number.isFinite(ctx.usedTokens)) usageState.promptTokensOverride = ctx.usedTokens
                   else if (Number.isFinite(ru.promptTokens)) usageState.promptTokensOverride = ru.promptTokens
                 }
-                async function* withUsageEnrichment(streamEvents) {
-                  for await (const ev of streamEvents) {
-                    if (ev?.type === "done" || ev?.type === "tool") await enrichUsage()
-                    yield ev
+                // 透传事件；仅在 done（底层流已自然结束、会话锁已释放）后补拉真实 usage。
+                // 消费者提前停止时 finally 会转发 return() 直达 chat.stream 的 finally。
+                async function* passthroughStream(streamEvents) {
+                  const iterator = streamEvents?.[Symbol.asyncIterator]?.()
+                  if (!iterator) {
+                    yield* streamEvents
+                    return
                   }
-                  await enrichUsage()
+                  try {
+                    for (;; ) {
+                      const step = await iterator.next()
+                      if (step.done) return
+                      if (step.value?.type === "done" || step.value?.type === "tool") await enrichUsage()
+                      yield step.value
+                    }
+                  } finally {
+                    try { await iterator.return?.(undefined) } catch {}
+                  }
                 }
                 const safeEvents = guardRegionRefusalStream(events)
                 const encodeText = async (streamEvents) => {
-                  const wrapped = withUsageEnrichment(streamEvents)
+                  const wrapped = passthroughStream(streamEvents)
                   if (isResponses) {
                     if (requestBody.stream) {
                       return encodeResponsesStream(wrapped, meta, usageState, onCancel)
                     }
                     const output = await collectOutput(wrapped)
+                    await enrichUsage()
                     return encodeResponsesCompletion({
                       id: meta.id,
                       model: meta.model,
@@ -809,6 +836,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                     return encodeChatStream(wrapped, meta, usageState, onCancel)
                   }
                   const output = await collectOutput(wrapped)
+                  await enrichUsage()
                   return encodeCompletion(meta.id, meta.model, meta.created, output.text, {
                     ...usageState,
                     promptTokens: usageState.promptTokensOverride ?? promptTokens,
@@ -816,18 +844,20 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                   }, output.reasoning)
                 }
                 if (wantsTools) {
+                  const toolLimits = learnToolLimits(prepared.messages)
+                  if (toolLimits.size > 0) logger.event("tool_limits_learned", { limits: [...toolLimits] })
                   if (requestBody.stream) {
-                    const streamEvents = sniffToolStream(safeEvents, allowedNames, undefined, () => { run.toolCallDetected = true })
+                    const streamEvents = clampToolCallStream(sniffToolStream(safeEvents, allowedNames, undefined, () => { run.toolCallDetected = true }), toolLimits)
                     return await encodeText(streamEvents)
                   }
                   const sniffed = await sniffToolPrefix(safeEvents, allowedNames, undefined, () => { run.toolCallDetected = true })
                   if (sniffed.kind === "tool") {
                     await enrichUsage()
-                    const calls = sniffed.calls.map((call) => ({
+                    const calls = clampToolCalls(sniffed.calls.map((call) => ({
                       id: typeof call.id === "string" && call.id ? call.id : `call_${ids.ulid()}`,
                       name: call.name,
                       arguments: call.arguments,
-                    }))
+                    })), toolLimits)
                     const completionTokens = estimateTokens(calls.map((call) => `${call.name}${call.arguments}`).join(""))
                     const u = {
                       promptTokens: usageState.promptTokensOverride ?? promptTokens,

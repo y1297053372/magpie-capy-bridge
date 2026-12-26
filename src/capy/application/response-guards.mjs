@@ -10,9 +10,15 @@ export function isRegionRefusalText(text) {
 }
 
 export async function* guardRegionRefusalStream(events) {
+  const iterator = events?.[Symbol.asyncIterator]?.();
+  if (!iterator) {
+    yield* events;
+    return;
+  }
   let prefix = "";
   let holding = true;
-  for await (const event of events) {
+  try {
+  for await (const event of { [Symbol.asyncIterator]: () => iterator }) {
     if (holding && event?.type === "delta") {
       prefix += String(event.text ?? "");
       const trimmed = prefix.trimStart();
@@ -34,6 +40,12 @@ export async function* guardRegionRefusalStream(events) {
       prefix = "";
     }
     holding = false;
+    if (event?.type === "final" && isRegionRefusalText(event.text)) {
+      throw new CapyError("region_unsupported", "广告免费模型受出口 IP 地区限制：当前出口不在支持地区（请更换支持地区的固定代理出口后重试）", { detail: "region_restricted" });
+    }
     yield event;
+  }
+  } finally {
+    try { await iterator.return?.(undefined); } catch {}
   }
 }

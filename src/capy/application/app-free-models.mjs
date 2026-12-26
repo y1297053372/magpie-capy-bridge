@@ -92,8 +92,10 @@ export class AppFreeModelCache {
     const p = (async () => {
       try {
         const models = await fetcher(signal);
-        this.entries.set(key, { at: this.now(), models });
-        return models;
+        // 两源都失败时 fetcher 可能返回空数组，不要用空结果覆盖已有可用缓存。
+        if (models.length > 0 || !hit)
+          this.entries.set(key, { at: this.now(), models });
+        return models.length > 0 ? models : (hit?.models ?? models);
       } catch (error) {
         if (hit)
           return hit.models;
