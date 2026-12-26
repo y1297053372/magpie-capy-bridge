@@ -97,13 +97,30 @@ export function parseClientTools(tools) {
   return out;
 }
 
+// 去掉 DSH 工具 schema 里的 x-mcp-header 标注：那是 DSH 连接远端 MCP 时的传输层提示，
+// 我们的虚拟 MCP server 直接在本机执行工具，不需要云端按 MCP 2026-07-28 的 per-call header
+// 机制发送；保留它会让 Capy 把这些工具判为 Unavailable。
+function stripMcpHeaderAnnotations(value) {
+  if (Array.isArray(value))
+    return value.map(stripMcpHeaderAnnotations);
+  if (!value || typeof value !== "object")
+    return value;
+  const out = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (key === "x-mcp-header")
+      continue;
+    out[key] = stripMcpHeaderAnnotations(item);
+  }
+  return out;
+}
+
 // 把 DSH 客户端工具表投影成 MCP tools/list 形状，供设备隧道回应 Capy 的 mcp_sync。
 export function mcpToolsOf(clientTools) {
   return (Array.isArray(clientTools) ? clientTools : []).map((tool) => ({
     name: String(tool.name),
     description: typeof tool.description === "string" && tool.description ? tool.description : String(tool.name),
     inputSchema: tool.parameters && typeof tool.parameters === "object" && !Array.isArray(tool.parameters)
-      ? tool.parameters
+      ? stripMcpHeaderAnnotations(tool.parameters)
       : { type: "object", properties: {} }
   }));
 }

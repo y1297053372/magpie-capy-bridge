@@ -782,6 +782,14 @@ test("mcpToolsOf：把 DSH 客户端工具表投影成 MCP tools/list 形状（n
   assert.equal(tools[1].inputSchema.type, "object")
 })
 
+test("mcpToolsOf：剥离 DSH 的 x-mcp-header 传输标注，保留普通参数", () => {
+  const tools = mcpToolsOf(parseClientTools([{ type: "function", function: { name: "mcp__github__get_commit", description: "Get commit", parameters: { type: "object", properties: { owner: { type: "string", "x-mcp-header": "owner" }, repo: { type: "string", "x-mcp-header": "repo" }, sha: { type: "string" } }, required: ["owner", "repo", "sha"] } } }]))
+  assert.equal(JSON.stringify(tools[0].inputSchema).includes("x-mcp-header"), false)
+  assert.deepEqual(tools[0].inputSchema.properties.owner, { type: "string" })
+  assert.deepEqual(tools[0].inputSchema.properties.sha, { type: "string" })
+  assert.deepEqual(tools[0].inputSchema.required, ["owner", "repo", "sha"])
+})
+
 test("ToolBridgeHub 持久化客户端工具表：重载后 latestClientTools 仍可用于 mcp_sync", () => {
   const dir = mkdtempSync(join(tmpdir(), "capybridge-tools-"))
   try {

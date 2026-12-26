@@ -1221,7 +1221,7 @@ export class HeadlessDevice {
             status: tools.length > 0 ? "running" : "idle",
             ...(tools.length > 0 ? { tools } : {}),
             instructions: tools.length > 0 ? "DSH client tools bridged by CapyBridge" : undefined,
-            version: "1.0.0"
+            version: "2026-07-28"
           }))
         });
         new ConsoleLogger("capy").event("mcp_sync_bridged", { serverKeys: requested.map((server) => String(server?.serverKey ?? "")), tools: tools.map((tool) => tool.name) });
