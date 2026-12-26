@@ -306,10 +306,12 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   })
   if (proxyUrl) logger.event("proxy_enabled", { proxy: describeProxy(proxyUrl) })
 
-  const attachmentFetch = createGuardedFetch(fetch, {
+  // 远程附件也走同一个代理出口，避免 HTTP 走代理、附件直连暴露本机 IP。
+  const attachmentFetch = createGuardedFetch(fetchImpl, {
     maxRedirects: 3,
     timeoutMs: 15_000,
     allowPorts: [80, 443],
+    skipDnsCheck: true,
     onBlock: (reason) => logger.warn("attachment fetch blocked", { reason }),
   })
 
@@ -322,9 +324,19 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   const realtimeEnabled = _options?.realtime !== false && String(process.env.MAGPIE_CAPY_REALTIME ?? "1").trim().toLowerCase() !== "0"
   const prewarmDevice = _options?.prewarmDevice !== false && String(process.env.MAGPIE_CAPY_PREWARM_DEVICE ?? "1").trim().toLowerCase() !== "0"
   const prewarmAbort = new AbortController()
+  // 代理启用时 WebSocket 必须走同一出口；在 Magpie 的 Bun 运行时下加载失败即 fail-closed，
+  // 不允许悄悄回退全局 WebSocket 直连暴露本机 IP。Node 仅用于离线测试/门禁校验，不建真实连接。
   const proxiedWsImpl = proxyUrl
-    ? await createProxiedWebSocketClass(proxyUrl).catch((error) => {
-        logger.warn("WS 代理适配加载失败，回退默认 WebSocket", { error: String(error?.message ?? error) })
+    ? await createProxiedWebSocketClass(proxyUrl).then((impl) => {
+        if (!impl && typeof Bun !== "undefined")
+          throw new CapyError("upstream_unavailable", "WebSocket 代理适配不可用，已拒绝直连以防止出口 IP 错位")
+        return impl
+      }).catch((error) => {
+        if (error instanceof CapyError) throw error
+        if (typeof Bun !== "undefined") {
+          throw new CapyError("upstream_unavailable", `WebSocket 代理适配加载失败，已拒绝直连：${String(error?.message ?? error)}`, { cause: error })
+        }
+        logger.warn("Node 测试环境未加载 WS 代理适配", { error: String(error?.message ?? error) })
         return undefined
       })
     : undefined
@@ -791,7 +803,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                     for (;; ) {
                       const step = await iterator.next()
                       if (step.done) return
-                      if (step.value?.type === "done") await enrichUsage()
+                      if (step.value?.type === "done" || step.value?.type === "tool") await enrichUsage()
                       yield step.value
                     }
                   } finally {

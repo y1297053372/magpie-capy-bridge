@@ -5,12 +5,12 @@ const LIMIT_PATTERNS = [
   /\b([A-Za-z_][A-Za-z0-9_.-]*)\s+must be less than or equal to\s+(\d+)/i,
   /\b([A-Za-z_][A-Za-z0-9_.-]*)\s+(?:must be\s+)?at most\s+(\d+)/i,
   /\b([A-Za-z_][A-Za-z0-9_.-]*)\s+exceeds?\s+(?:the\s+)?maximum\s+of\s+(\d+)/i,
-  /\bmaximum\s+(?:for\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s+is\s+(\d+)/i,
 ];
 
 export function parseArgLimit(text) {
   const s = String(text ?? "");
-  if (!/invalid arguments|must be|exceeds|maximum/i.test(s))
+  // 只在明确的客户端参数报错中学上限，避免把 read/grep 返回正文里的普通描述误当成约束。
+  if (!/^(?:\s*(?:error|invalid arguments|tool args error)\b|\S.*\b(?:must be less than or equal to|must be at most|exceeds? (?:the )?maximum of)\b)/i.test(s))
     return null;
   for (const re of LIMIT_PATTERNS) {
     const m = re.exec(s);
@@ -43,7 +43,9 @@ export function learnToolLimits(messages) {
     if (message.role !== "tool")
       continue;
     const callId = message.toolCallId ?? message.tool_call_id;
-    const toolName = String(message.name ?? callTool.get(callId) ?? "").trim();
+    // Responses API 的 function_call_output 没有 name，插件会填入合成名 "tool"；
+    // 必须以 tool_call_id 关联到的真实工具名为准，忽略合成名。
+    const toolName = String(callTool.get(callId) ?? (message.name && message.name !== "tool" ? message.name : "")).trim();
     if (!toolName)
       continue;
     const text = typeof message.content === "string"
