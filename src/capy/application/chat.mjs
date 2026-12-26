@@ -311,6 +311,7 @@ export class ChatUseCase {
           release = onceRelease(acquired.release);
           startGeneration = acquired.entry?.generation ?? 0;
           if (acquired.busy) {
+            this.options.logger?.event?.("reuse_busy", { jamId: acquired.entry?.jamId ?? "", heldTool: acquired.entry?.heldTool === true });
             reuseFailure = new CapyError("upstream_unavailable", "会话正在处理中，请稍后重试");
             release();
             release = () => {};
@@ -332,6 +333,7 @@ export class ChatUseCase {
               const pendingToolResults = matchedToolResultsOf(request.messages, candidate.jamId);
               if (pendingToolResults.length === 0 && (candidate.needsProbe === true || this.options.clock.now() - candidate.lastUsed > STALE_PROBE_MS)) {
                 const state = await this.threadState(jwt, session.orgId, candidate.jamId, run.signal, session.clientId);
+                this.options.logger?.event?.("reuse_probe", { jamId: candidate.jamId, state, heldTool: candidate.heldTool === true, needsProbe: candidate.needsProbe === true, pending: pendingToolResults.length, messages: request.messages.length, sentCount: candidate.sentCount });
                 if (state === "idle" || state === "failed") {
                   alive = true;
                 } else if (state === "missing") {
@@ -379,6 +381,7 @@ export class ChatUseCase {
                 }
               }
             } else {
+              this.options.logger?.event?.("reuse_invalid", { jamId: candidate.jamId, messages: request.messages.length, sentCount: candidate.sentCount, prefixMatch: hashMessages(request.messages.slice(0, candidate.sentCount)) === candidate.prefixHash });
               this.options.conversations.drop(key);
               if (deltaConversation) {
                 reuseFailure = new CapyError("invalid_request", "conversation 对应的线程当前不可复用，请重发完整对话历史");
@@ -475,6 +478,8 @@ export class ChatUseCase {
     };
     const matchedToolResults = reused && entry ? matchedToolResultsOf(deltaMessages, entry.jamId) : [];
     const continuation = matchedToolResults.length > 0;
+    if (reused && entry)
+      this.options.logger?.event?.("reuse_continue", { jamId: entry.jamId, matched: matchedToolResults.length, pending: toolBridgeHub?.pendingFor(entry.jamId)?.length ?? 0, delta: deltaMessages.length });
     if (continuation && toolBridgeHub && realtimeAvailable)
       toolBridgeActive = true;
     if (reused) {
