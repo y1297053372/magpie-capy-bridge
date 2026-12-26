@@ -3,6 +3,18 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.4.1 — 2026-12-26
+
+**修复真实 DSH 工具链中的会话锁卡死与参数错误死循环（PR #1，含 3 轮独立审查加固）**
+
+- 修复流式编码器在 `done` / `tool` / `error` 终止时未调用 `iterator.return()` 导致会话锁永久卡住、连续 503「会话正在处理中」的根因；`passthroughStream` / `guardRegionRefusalStream` / `clampToolCallStream` 全部转发 `return()`。
+- 修复 `heldTool` 僵死自愈路径的空指针与误杀在途请求竞态：仅在 `!entry.busy && !toolBridge.hasPending(jamId)` 时自愈，先安全解绑再清理桥上下文。
+- 新增错误文本驱动的工具参数上限学习与重复超限自动夹紧（兼容 Chat Completions 与 Responses API；只学明确报错句式，不写死任何客户端常量），打断 `read.limit > 20000` 死循环。
+- 补回流式工具调用路径的真实 usage 补拉；地区拒绝假正文拦截覆盖 `final` 事件。
+- 远程附件下载与 WebSocket 统一走同一代理出口；Magpie Bun 运行时下 WS 代理适配失败即 fail-closed，杜绝直连暴露本机 IP。
+- 免费模型目录两源全失败时不再用空结果覆盖缓存；`owned_jam_cleaned` 增加 `heldTool`/`needsProbe` 守卫。
+- 新增 4 组回归测试（621 pass / 0 fail，`scripts/check.mjs` 45/45）。
+
 ## 0.4.0 — 2026-12-26
 
 **Capy Plus 首个社区增强开源版：1214 免费模型、多轮工具链修复与全链路代理对齐**

@@ -1,6 +1,6 @@
 {
   "name": "magpie-capy-plus",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Community-enhanced Capy AI provider plugin for magpie: Capy 1214-ads and dynamic free-model discovery, desktop 0.14.0 alignment, real context usage, multi-turn tool fixes, and same-proxy WebSockets.",
   "type": "module",
   "main": "./index.mjs",
