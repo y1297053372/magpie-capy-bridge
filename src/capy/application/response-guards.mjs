@@ -10,9 +10,15 @@ export function isRegionRefusalText(text) {
 }
 
 export async function* guardRegionRefusalStream(events) {
+  const iterator = events?.[Symbol.asyncIterator]?.();
+  if (!iterator) {
+    yield* events;
+    return;
+  }
   let prefix = "";
   let holding = true;
-  for await (const event of events) {
+  try {
+  for await (const event of { [Symbol.asyncIterator]: () => iterator }) {
     if (holding && event?.type === "delta") {
       prefix += String(event.text ?? "");
       const trimmed = prefix.trimStart();
@@ -35,5 +41,8 @@ export async function* guardRegionRefusalStream(events) {
     }
     holding = false;
     yield event;
+  }
+  } finally {
+    try { await iterator.return?.(undefined); } catch {}
   }
 }

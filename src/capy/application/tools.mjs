@@ -39,6 +39,7 @@ export class PromptToolBridge {
       '{"tool_calls":[{"name":"<tool_name>","arguments":{}}]}',
       "Do not wrap the JSON in a code fence. Do not add text before or after it.",
       parallel ? "If you need several independent tools, put multiple items in the tool_calls array (at most 16) so they can run in parallel." : "Call at most one tool in this response.",
+      "If the client reports an invalid-argument error, correct the arguments according to the error message and retry once; do not repeat the exact same call.",
       "If no client tool is needed, answer normally in text."
     ];
     if (forced)

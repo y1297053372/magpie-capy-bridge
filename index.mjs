@@ -383,7 +383,8 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   function scheduleOwnedJamCleanup(entry) {
     const jamId = entry?.jamId
     const orgId = entry?.orgId
-    if (!jamId || !orgId) return
+    // 与上游 heldToolEmitted 语义保持一致：等待工具结果回填的线程不清理。
+    if (!jamId || !orgId || entry?.heldTool === true || entry?.needsProbe === true) return
     const timer = setTimeout(() => {
       void (async () => {
         try {
@@ -777,21 +778,34 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                   if (ctx && Number.isFinite(ctx.usedTokens)) usageState.promptTokensOverride = ctx.usedTokens
                   else if (Number.isFinite(ru.promptTokens)) usageState.promptTokensOverride = ru.promptTokens
                 }
-                async function* withUsageEnrichment(streamEvents) {
-                  for await (const ev of streamEvents) {
-                    if (ev?.type === "done" || ev?.type === "tool") await enrichUsage()
-                    yield ev
+                // 透传事件；仅在 done（底层流已自然结束、会话锁已释放）后补拉真实 usage。
+                // 消费者提前停止时 finally 会转发 return() 直达 chat.stream 的 finally。
+                async function* passthroughStream(streamEvents) {
+                  const iterator = streamEvents?.[Symbol.asyncIterator]?.()
+                  if (!iterator) {
+                    yield* streamEvents
+                    return
                   }
-                  await enrichUsage()
+                  try {
+                    for (;; ) {
+                      const step = await iterator.next()
+                      if (step.done) return
+                      if (step.value?.type === "done") await enrichUsage()
+                      yield step.value
+                    }
+                  } finally {
+                    try { await iterator.return?.(undefined) } catch {}
+                  }
                 }
                 const safeEvents = guardRegionRefusalStream(events)
                 const encodeText = async (streamEvents) => {
-                  const wrapped = withUsageEnrichment(streamEvents)
+                  const wrapped = passthroughStream(streamEvents)
                   if (isResponses) {
                     if (requestBody.stream) {
                       return encodeResponsesStream(wrapped, meta, usageState, onCancel)
                     }
                     const output = await collectOutput(wrapped)
+                    await enrichUsage()
                     return encodeResponsesCompletion({
                       id: meta.id,
                       model: meta.model,
@@ -809,6 +823,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                     return encodeChatStream(wrapped, meta, usageState, onCancel)
                   }
                   const output = await collectOutput(wrapped)
+                  await enrichUsage()
                   return encodeCompletion(meta.id, meta.model, meta.created, output.text, {
                     ...usageState,
                     promptTokens: usageState.promptTokensOverride ?? promptTokens,
