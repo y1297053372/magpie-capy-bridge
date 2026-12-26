@@ -663,6 +663,18 @@ export class ChatUseCase {
           .filter(Boolean)
           .join("\n\n");
         const pendingImages = toolImagesOf(deltaMessages);
+        // 只应清理「上一轮回复里真正交给客户端、但客户端没执行」的调用。
+        // Capy 可能在上一次响应返回后又陆续发出同一批并行调用（间隔超过 batchMs），
+        // 它们还挂在 pending 里等待下一轮 held_tool 交付；此时绝不能当成“未执行”fail 掉。
+        const deliveredCallIds = new Set();
+        for (const message of deltaMessages) {
+          if (message.role !== "assistant" || !Array.isArray(message.toolCalls))
+            continue;
+          for (const call of message.toolCalls) {
+            if (call?.id)
+              deliveredCallIds.add(call.id);
+          }
+        }
         const settled = new Set();
         matchedToolResults.forEach((message, index) => {
           const content = textOfContent(message.content);
@@ -679,7 +691,7 @@ export class ChatUseCase {
           settled.add(message.toolCallId);
         });
         for (const pending of toolBridgeHub.pendingFor(thread.id)) {
-          if (!settled.has(pending.callId))
+          if (!settled.has(pending.callId) && deliveredCallIds.has(pending.callId))
             toolBridgeHub.fail(thread.id, pending.callId, "这个调用没有被调用方执行，请重新发起。");
         }
       }

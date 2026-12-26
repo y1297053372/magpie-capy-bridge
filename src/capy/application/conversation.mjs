@@ -12,8 +12,44 @@ function digest(value) {
   return createHash("sha256").update(value).digest("hex").slice(0, 32);
 }
 
+// DSH 会按每次请求的图片预算自动降采样、重编码或卸载历史图片（替换成
+// "[image omitted to fit request image limits; ...]" / "Image ...; request preview WxHpx." 文本），
+// 导致同一段对话的原始 JSON 每次都变。图片载荷已由工具桥的 media 结果交给 Capy 线程，
+// 历史里的图片与占位文本不参与前缀哈希，只保留角色、工具调用/结果与普通文本。
+const IMAGE_PLACEHOLDER_PATTERNS = [
+  /^Attached image\(s\) from tool result:\s*$/u,
+  /^\[image omitted to fit request image limits;/u,
+  /^Image .*; request preview \d+x\d+px\./u,
+];
+function stableHashContent(content) {
+  if (typeof content === "string")
+    return content;
+  if (!Array.isArray(content))
+    return "";
+  const parts = [];
+  for (const part of content) {
+    if (!part || typeof part !== "object")
+      continue;
+    if (part.type !== "text" && part.type !== "input_text" && part.type !== "output_text")
+      continue;
+    const text = typeof part.text === "string" ? part.text : "";
+    if (IMAGE_PLACEHOLDER_PATTERNS.some((pattern) => pattern.test(text)))
+      continue;
+    parts.push({ type: "text", text });
+  }
+  return parts;
+}
 export function hashMessages(messages) {
-  return digest(JSON.stringify(messages ?? []));
+  const stable = (messages ?? []).map((message) => ({
+    role: message.role,
+    ...message.toolCallId ? { toolCallId: message.toolCallId } : {},
+    ...message.name ? { name: message.name } : {},
+    ...Array.isArray(message.toolCalls) && message.toolCalls.length > 0
+      ? { toolCalls: message.toolCalls.map((call) => ({ id: call.id, name: call.name, arguments: call.arguments })) }
+      : {},
+    content: stableHashContent(message.content),
+  }));
+  return digest(JSON.stringify(stable));
 }
 
 export function derivedSeed(messages) {

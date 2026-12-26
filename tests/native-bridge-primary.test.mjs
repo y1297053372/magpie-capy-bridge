@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { ChatUseCase } from "../src/capy/application/chat.mjs";
-import { ConversationRegistry } from "../src/capy/application/conversation.mjs";
+import { ConversationRegistry, hashMessages } from "../src/capy/application/conversation.mjs";
 import { collectAttachments } from "../src/capy/application/attachments.mjs";
 import path from "node:path";
 import { ToolBridgeHub, buildClientCall, matchClientTool, parseClientTools, wrapPosixForPowerShell, inferToolError, shapeClientResult } from "../src/capy/application/tool-bridge.mjs";
@@ -383,6 +383,66 @@ test("主轨：重载后旧 jam 无 pending 且探测 busy 时自愈并新建线
   const second = await collect(chat2.stream(session, { model: "m", messages, tools: CLIENT_TOOLS }, { modelId: "m", conversation }));
   assert.equal(calls2.create.length, 1, "自愈后应新建线程继续，而不是反复 503");
   assert.ok(second.some((e) => e.type === "delta" && e.text.includes("恢复后回答")));
+});
+
+test("前缀哈希忽略图片载荷与 DSH 图片卸载占位文本，但保留文本与工具结果", () => {
+  const base = [
+    { role: "user", content: "看图" },
+    { role: "assistant", content: "", toolCalls: [{ id: "c1", name: "read_image", arguments: "{}" }] },
+    { role: "tool", toolCallId: "c1", content: "Read image s_ch7.jpg" },
+    { role: "user", content: [{ type: "text", text: "Attached image(s) from tool result:" }, { type: "image_url", url: "data:image/jpeg;base64,AAAA" }] },
+  ];
+  const offloaded = structuredClone(base);
+  offloaded[3].content = [
+    { type: "text", text: "Attached image(s) from tool result:" },
+    { type: "text", text: "[image omitted to fit request image limits; image img_1.]" },
+  ];
+  const resized = structuredClone(base);
+  resized[3].content = [
+    { type: "text", text: "Attached image(s) from tool result:" },
+    { type: "text", text: "Image img_1; request preview 1000x500px. normalized copy at C:/x.jpg" },
+    { type: "image_url", url: "data:image/jpeg;base64,BBBB" },
+  ];
+  assert.equal(hashMessages(base), hashMessages(offloaded), "卸载旧图不应让前缀失效");
+  assert.equal(hashMessages(base), hashMessages(resized), "降采样/换 base64 不应让前缀失效");
+  const changed = structuredClone(base);
+  changed[2].content = "Read image another.jpg";
+  assert.notEqual(hashMessages(base), hashMessages(changed), "工具结果文本变化必须让前缀失效");
+});
+
+test("续轮只清理已交付却未执行的 pending，后到的并行调用继续交付而不是被 fail", async () => {
+  const calls = { create: [], send: [], interrupt: [] };
+  const hub = new ToolBridgeHub({ batchMs: 5, waitMs: 5000 });
+  const conversations = new ConversationRegistry();
+  let jamId = "";
+  const app = makeApp(calls, (id) => {
+    jamId = id;
+    hub.hold(id, { handler: "bash", params: { command: "echo A" }, invocationId: "invA", respond: () => {} });
+  });
+  const realtime1 = { async* stream({ onSubscribed }) { onSubscribed?.(); await new Promise(() => {}); } };
+  const chat = makeChat({ app, realtime: realtime1, toolBridge: hub, nativeBridgePrimary: true, conversations });
+  const conversation = { sessionId: "s-late-call" };
+  const first = await collect(chat.stream(session, { model: "m", messages: [{ role: "user", content: "开始" }], tools: CLIENT_TOOLS }, { modelId: "m", conversation }));
+  const toolA = first.find((e) => e.type === "tool");
+  assert.ok(toolA);
+  // Capy 在第一个调用交付给客户端之后才发出第二个调用（间隔超过 batchMs）。
+  const responsesB = [];
+  const heldB = hub.hold(jamId, { handler: "bash", params: { command: "echo B" }, invocationId: "invB", respond: (envelope) => responsesB.push(envelope) });
+  assert.equal(heldB.held, true);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const messages = [
+    { role: "user", content: "开始" },
+    { role: "assistant", content: "", toolCalls: toolA.calls.map((c) => ({ id: c.id, name: c.name, arguments: c.arguments })) },
+    { role: "tool", toolCallId: toolA.calls[0].id, content: "A" },
+  ];
+  const second = await collect(chat.stream(session, { model: "m", messages, tools: CLIENT_TOOLS }, { modelId: "m", conversation }));
+  const toolB = second.find((e) => e.type === "tool");
+  assert.ok(toolB, "后到的并行调用应作为新的 tool 事件交付给 DSH");
+  assert.equal(toolB.calls[0].id, heldB.callId);
+  assert.equal(responsesB.length, 0, "未交付的调用不应被当成未执行而 fail");
+  assert.equal(hub.hasPending(jamId), true);
+  hub.settle(jamId, heldB.callId, { content: "B" });
+  assert.equal(responsesB.length, 1);
 });
 
 test("附件预处理不会上传 read_image 的合成图片消息，保留 data URL 供工具桥回传", async () => {
