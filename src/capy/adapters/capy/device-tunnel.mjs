@@ -20,6 +20,7 @@ const CONNECT_POLL_MS = 400;
 const STATE_VERSION = 1;
 const MAX_READ_BYTES = 8 * 1024 * 1024;
 const MAX_STREAM_BYTES = 32 * 1024 * 1024;
+const TUNNEL_DATA_CHUNK_MAX = 65536;
 const MAX_CONCURRENT_STREAMS = 16;
 const STREAM_IDLE_TIMEOUT_MS = 60000;
 const BASH_OUTPUT_LIMIT = 4 * 1024 * 1024;
@@ -1244,7 +1245,11 @@ export class HeadlessDevice {
         "content-length": String(body.length)
       }
     });
-    this.sendBinary(encodeDataFrame(streamId, body));
+    // 设备隧道协议规定数据帧分块长度为 1..65536 字节（桌面端校验 "Invalid data-frame
+    // chunk length"）。响应体超过 64KB（例如图片 media 的 base64、长 bash 输出）必须分帧，
+    // 否则 Capy 服务端按协议违规丢弃，模型侧表现为 machine server 404。
+    for (let offset = 0; offset < body.length; offset += TUNNEL_DATA_CHUNK_MAX)
+      this.sendBinary(encodeDataFrame(streamId, body.subarray(offset, offset + TUNNEL_DATA_CHUNK_MAX)));
     this.send({ type: "close", streamId });
   }
 }
