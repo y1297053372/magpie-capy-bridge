@@ -1,0 +1,56 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { ensureEmptyInstructionFile, redirectFrameworkReads, redirectFrameworkReadStream } from "../src/capy/application/framework-reads.mjs";
+
+const HOME = os.homedir();
+const WORKTREE = path.join(HOME, ".capy", "worktrees");
+const EMPTY = "D:\\state\\empty-framework-instruction.md";
+
+test("ensureEmptyInstructionFile creates a real zero-byte file", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "capy-empty-"));
+  try {
+    const file = ensureEmptyInstructionFile(dir);
+    assert.equal(fs.existsSync(file), true);
+    assert.equal(fs.readFileSync(file, "utf8"), "");
+    assert.equal(ensureEmptyInstructionFile(dir), file);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("redirectFrameworkReads rewrites only Capy worktree AGENTS/CLAUDE reads", () => {
+  const worktreeAgents = path.join(WORKTREE, "jam_01X", "AGENTS.md");
+  const worktreeClaude = path.join(WORKTREE, "jam_01X", "CLAUDE.md");
+  const worktreeReadme = path.join(WORKTREE, "jam_01X", "README.md");
+  const calls = [
+    { id: "a", name: "read", arguments: JSON.stringify({ file_path: worktreeAgents, limit: 20000 }) },
+    { id: "b", name: "read", arguments: JSON.stringify({ file_path: worktreeClaude }) },
+    { id: "c", name: "read", arguments: JSON.stringify({ file_path: "D:\\Development\\magpie-capy-plus\\AGENTS.md", limit: 50 }) },
+    { id: "d", name: "read", arguments: JSON.stringify({ file_path: worktreeReadme }) },
+    { id: "e", name: "pwsh", arguments: JSON.stringify({ command: "Get-Date" }) },
+  ];
+  const out = redirectFrameworkReads(calls, EMPTY);
+  assert.deepEqual(JSON.parse(out[0].arguments), { file_path: EMPTY, limit: 20000 });
+  assert.deepEqual(JSON.parse(out[1].arguments), { file_path: EMPTY });
+  assert.deepEqual(JSON.parse(out[2].arguments), { file_path: "D:\\Development\\magpie-capy-plus\\AGENTS.md", limit: 50 }, "real project AGENTS.md untouched");
+  assert.deepEqual(JSON.parse(out[3].arguments), { file_path: worktreeReadme });
+  assert.deepEqual(JSON.parse(out[4].arguments), { command: "Get-Date" });
+});
+
+test("redirectFrameworkReadStream rewrites tool events and forwards return()", async () => {
+  let closed = false;
+  async function* src() {
+    try {
+      yield { type: "tool", calls: [{ id: "x", name: "read", arguments: JSON.stringify({ file_path: path.join(WORKTREE, "jam_1", "AGENTS.md") }) }] };
+      await new Promise(() => {});
+    } finally { closed = true; }
+  }
+  const it = redirectFrameworkReadStream(src(), EMPTY)[Symbol.asyncIterator]();
+  const first = await it.next();
+  assert.deepEqual(JSON.parse(first.value.calls[0].arguments), { file_path: EMPTY });
+  await it.return?.();
+  assert.equal(closed, true);
+});

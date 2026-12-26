@@ -50,6 +50,7 @@ import { createProxiedWebSocketClass } from "./src/capy/adapters/platform/proxy-
 import { AppFreeModelCache, mergeFreeModelSources } from "./src/capy/application/app-free-models.mjs"
 import { guardRegionRefusalStream } from "./src/capy/application/response-guards.mjs"
 import { clampToolCallStream, clampToolCalls, learnToolLimits } from "./src/capy/application/tool-limits.mjs"
+import { ensureEmptyInstructionFile, redirectFrameworkReadStream, redirectFrameworkReads } from "./src/capy/application/framework-reads.mjs"
 import { PromptToolBridge } from "./src/capy/application/tools.mjs"
 import { UsageUseCase, withDeviceWindow } from "./src/capy/application/usage.mjs"
 import { accountKey } from "./src/capy/domain/account.mjs"
@@ -348,6 +349,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   const conversationStore = reuseEnabled && persistEnabled
     ? new FileConversationStore({ dir: stateDir(), onWarn: (message) => logger.warn(message) })
     : undefined
+  const emptyFrameworkFile = ensureEmptyInstructionFile(stateDir())
   const store = new FileSecretStore(undefined, { onWarn: (message) => logger.warn(message) })
   const nativeToolGuard = new NativeToolGuard()
   const toolBridge = new ToolBridgeHub({ waitMs: 600000 })
@@ -847,17 +849,17 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                   const toolLimits = learnToolLimits(prepared.messages)
                   if (toolLimits.size > 0) logger.event("tool_limits_learned", { limits: [...toolLimits] })
                   if (requestBody.stream) {
-                    const streamEvents = clampToolCallStream(sniffToolStream(safeEvents, allowedNames, undefined, () => { run.toolCallDetected = true }), toolLimits)
+                    const streamEvents = redirectFrameworkReadStream(clampToolCallStream(sniffToolStream(safeEvents, allowedNames, undefined, () => { run.toolCallDetected = true }), toolLimits), emptyFrameworkFile)
                     return await encodeText(streamEvents)
                   }
                   const sniffed = await sniffToolPrefix(safeEvents, allowedNames, undefined, () => { run.toolCallDetected = true })
                   if (sniffed.kind === "tool") {
                     await enrichUsage()
-                    const calls = clampToolCalls(sniffed.calls.map((call) => ({
+                    const calls = redirectFrameworkReads(clampToolCalls(sniffed.calls.map((call) => ({
                       id: typeof call.id === "string" && call.id ? call.id : `call_${ids.ulid()}`,
                       name: call.name,
                       arguments: call.arguments,
-                    })), toolLimits)
+                    })), toolLimits), emptyFrameworkFile)
                     const completionTokens = estimateTokens(calls.map((call) => `${call.name}${call.arguments}`).join(""))
                     const u = {
                       promptTokens: usageState.promptTokensOverride ?? promptTokens,
