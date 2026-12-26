@@ -1223,6 +1223,7 @@ export class HeadlessDevice {
             version: "1.0.0"
           }))
         });
+        new ConsoleLogger("capy").event("mcp_sync_bridged", { serverKeys: requested.map((server) => String(server?.serverKey ?? "")), tools: tools.map((tool) => tool.name) });
         const syncInvocationId = typeof record.invocationId === "string" ? record.invocationId : "";
         if (syncInvocationId)
           this.toolBridge?.recordInvocationResult?.(syncInvocationId, envelope);
