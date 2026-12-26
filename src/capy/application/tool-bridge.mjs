@@ -302,8 +302,19 @@ function buildArguments(handler, params, tool, options = {}) {
     if (powerShell)
       command = wrapPosixForPowerShell(command, { root: cwdKey ? "" : effectiveRoot });
     const out = { [pickKey(properties, ARG_KEYS.command, "command")]: command };
+    // DSH 的 pwsh 工具把 description 列为必填（required: ["description","command"]）。
+    // 透传 Capy 提供的 description；缺失时按命令首行合成一个非空描述，避免桥在参数校验阶段拒绝。
+    if (properties && Object.hasOwn(properties, "description")) {
+      const given = typeof args.description === "string" ? args.description.trim() : "";
+      const firstLine = String(args.command ?? args.cmd ?? args.script ?? "").trim().split(/\r?\n/u)[0].replace(/\s+/gu, " ").slice(0, 72);
+      out.description = given || (firstLine ? `Run shell command: ${firstLine}` : "Run shell command on the client");
+    }
     if ((args.timeoutSeconds !== undefined || args.timeout !== undefined) && declared(ARG_KEYS.timeout)) {
-      const timeout = args.timeout ?? (Number(args.timeoutSeconds) > 0 ? Number(args.timeoutSeconds) * 1000 : undefined);
+      let timeout;
+      if (Number(args.timeoutSeconds) > 0)
+        timeout = Number(args.timeoutSeconds) * 1000;
+      else if (typeof args.timeout === "number" && Number.isFinite(args.timeout))
+        timeout = args.timeout <= 3600 ? args.timeout * 1000 : args.timeout;
       if (timeout !== undefined)
         out[pickKey(properties, ARG_KEYS.timeout, "timeout")] = timeout;
     }
@@ -336,7 +347,7 @@ function buildArguments(handler, params, tool, options = {}) {
     return out;
   }
   if (kind === "patch") {
-    return { [pickKey(properties, ARG_KEYS.patch, "patch")]: String(args.patchText ?? args.patch ?? args.diff ?? "") };
+    return { [pickKey(properties, ARG_KEYS.patch, "patch")]: String(args.patchText ?? args.patch ?? args.diff ?? args.input ?? "") };
   }
   return args;
 }

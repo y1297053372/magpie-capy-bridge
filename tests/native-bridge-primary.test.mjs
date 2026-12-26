@@ -19,7 +19,7 @@ const session = {
 
 const CLIENT_TOOLS = [
   { type: "function", function: { name: "read", parameters: { type: "object", properties: { file_path: { type: "string" }, offset: { type: "number" }, limit: { type: "number" } }, required: ["file_path"] } } },
-  { type: "function", function: { name: "pwsh", parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] } } },
+  { type: "function", function: { name: "pwsh", parameters: { type: "object", properties: { description: { type: "string" }, command: { type: "string" }, timeoutMs: { type: "number" }, workdir: { type: "string" } }, required: ["description", "command"] } } },
   { type: "function", function: { name: "edit", parameters: { type: "object", properties: { file_path: { type: "string" }, old_string: { type: "string" }, new_string: { type: "string" } }, required: ["file_path"] } } },
 ];
 
@@ -129,6 +129,7 @@ test("主轨：设备隧道 hold 映射为客户端工具，settle 回传原生�
   assert.match(mapped.command, /Get-Date/, "POSIX bash 命令应被保留并包进 bash -c");
   assert.match(mapped.command, /-c/);
   assert.equal(mapped.timeout, undefined, "客户端 pwsh schema 未声明 timeout 时不透传多余参数");
+  assert.ok(typeof mapped.description === "string" && mapped.description.length > 0, "DSH pwsh 必填 description 必须被满足");
   assert.equal(toolEvent.calls[0].id, heldCallId);
   // DSH 回传结果 -> settle 整形为 Capy 原生 bash 形状
   const settled = hub.settle(calls.create[0].input.jamId, heldCallId, { content: "2026-12-26 18:00:00" });
@@ -206,6 +207,20 @@ test("主轨映射：pwsh/powershell/shell 与 edit 参数别名可被正确承�
   const editTool = tools.find((tool) => tool.name === "edit");
   const built = buildClientCall("edit", { path: "a.txt", old_text: "x", new_text: "y" }, editTool);
   assert.deepEqual(JSON.parse(built.call.arguments), { file_path: "a.txt", old_string: "x", new_string: "y" });
+});
+
+test("主轨：pwsh 必填 description 透传/缺失合成，timeoutSeconds 换算毫秒", () => {
+  const tools = parseClientTools(CLIENT_TOOLS);
+  const pwsh = tools.find((tool) => tool.name === "pwsh");
+  const withDesc = JSON.parse(buildClientCall("bash", { command: "echo hi", description: "Print greeting", timeoutSeconds: 30 }, pwsh).call.arguments);
+  assert.equal(withDesc.description, "Print greeting");
+  assert.equal(withDesc.timeoutMs, 30000);
+  const noDesc = JSON.parse(buildClientCall("bash", { command: "Get-Date" }, pwsh).call.arguments);
+  assert.match(noDesc.description, /Get-Date/);
+  const seconds = JSON.parse(buildClientCall("bash", { command: "Get-Date", timeout: 30 }, pwsh).call.arguments);
+  assert.equal(seconds.timeoutMs, 30000, "Capy bash 的 timeout（秒）应换算为毫秒");
+  const millis = JSON.parse(buildClientCall("bash", { command: "Get-Date", timeout: 30000 }, pwsh).call.arguments);
+  assert.equal(millis.timeoutMs, 30000);
 });
 
 test("主轨：held_tool 回传后复用同一 jam 并 settle 结果，最终输出答案", async () => {
