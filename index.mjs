@@ -365,7 +365,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   const emptyFrameworkFile = ensureEmptyInstructionFile(stateDir())
   const store = new FileSecretStore(undefined, { onWarn: (message) => logger.warn(message) })
   const nativeToolGuard = new NativeToolGuard()
-  const toolBridge = new ToolBridgeHub({ waitMs: 600000 })
+  const toolBridge = new ToolBridgeHub({ waitMs: 600000, stateDir: stateDir() })
   const lastSessionByOrg = new Map()
   const conversations = new ConversationRegistry({
     ttlMs: Number(process.env.MAGPIE_CAPY_THREAD_TTL_MS) || undefined,

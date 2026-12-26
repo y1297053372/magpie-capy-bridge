@@ -602,6 +602,7 @@ export function shapeClientResult(handler, params, content, isError = false) {
 
 export class ToolBridgeHub {
   contexts = new Map();
+  persistedClientTools = [];
   pendingByCall = new Map();
   pendingByInvocation = new Map();
   resultsByInvocation = new Map();
@@ -613,6 +614,16 @@ export class ToolBridgeHub {
     this.batchMs = Math.max(1, options.batchMs ?? 100);
     this.waitMs = Math.max(1000, options.waitMs ?? 300000);
     this.now = options.now ?? (() => Date.now());
+    // 客户端工具表落盘：插件重载后、或 Capy 在设置页“测试连接”时还没有活跃 jam 上下文，
+    // mcp_sync 仍能拿到最近一次 DSH 请求声明的工具表，而不是回报空列表。
+    if (options.stateDir) {
+      this.clientToolsFile = path.join(options.stateDir, "client-tools.json");
+      try {
+        const saved = JSON.parse(fs.readFileSync(this.clientToolsFile, "utf8"));
+        if (Array.isArray(saved?.tools))
+          this.persistedClientTools = saved.tools.filter((tool) => tool && typeof tool.name === "string");
+      } catch {}
+    }
   }
   register(jamId, context = {}) {
     if (!jamId)
@@ -622,7 +633,7 @@ export class ToolBridgeHub {
       jamId,
       clientTools: Array.isArray(context.clientTools) && context.clientTools.length > 0
         ? context.clientTools
-        : existing?.clientTools ?? [],
+        : existing?.clientTools ?? this.persistedClientTools,
       toolChoice: context.toolChoice !== undefined ? context.toolChoice : existing?.toolChoice,
       parallel: context.parallel !== undefined ? context.parallel : existing?.parallel ?? true,
       onHeld: context.onHeld ?? existing?.onHeld,
@@ -637,6 +648,15 @@ export class ToolBridgeHub {
     };
     this.contexts.set(jamId, merged);
     const session = this.sessions.get(jamId);
+    if (Array.isArray(context.clientTools) && context.clientTools.length > 0) {
+      this.persistedClientTools = context.clientTools;
+      if (this.clientToolsFile) {
+        try {
+          fs.mkdirSync(path.dirname(this.clientToolsFile), { recursive: true });
+          fs.writeFileSync(this.clientToolsFile, JSON.stringify({ tools: context.clientTools, updatedAt: this.now() }));
+        } catch {}
+      }
+    }
     if (session && !session.closed)
       this.flushPendingEvents(merged, session);
     return merged;
@@ -652,7 +672,7 @@ export class ToolBridgeHub {
       if (Array.isArray(tools) && tools.length > 0)
         return tools;
     }
-    return [];
+    return this.persistedClientTools;
   }
   hasPending(jamId) {
     const context = this.contexts.get(jamId);

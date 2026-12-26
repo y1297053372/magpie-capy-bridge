@@ -781,3 +781,19 @@ test("mcpToolsOf：把 DSH 客户端工具表投影成 MCP tools/list 形状（n
   assert.equal(tools[1].description, "mcp__github__get_me", "空描述回退为工具名")
   assert.equal(tools[1].inputSchema.type, "object")
 })
+
+test("ToolBridgeHub 持久化客户端工具表：重载后 latestClientTools 仍可用于 mcp_sync", () => {
+  const dir = mkdtempSync(join(tmpdir(), "capybridge-tools-"))
+  try {
+    const first = new ToolBridgeHub({ stateDir: dir })
+    first.register("jam_1", { clientTools: parseClientTools([{ type: "function", function: { name: "todo_write", description: "Record todos", parameters: { type: "object", properties: {} } } }]) })
+    assert.equal(first.latestClientTools()[0].name, "todo_write")
+    const second = new ToolBridgeHub({ stateDir: dir })
+    assert.deepEqual(second.latestClientTools().map((tool) => tool.name), ["todo_write"], "插件重载后仍能回放最近客户端工具表")
+    assert.deepEqual(second.contextOf("jam_new")?.clientTools ?? [], [])
+    const merged = second.register("jam_new", {})
+    assert.equal(merged.clientTools[0].name, "todo_write", "新 jam 未显式给工具表时继承持久化工具表")
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
