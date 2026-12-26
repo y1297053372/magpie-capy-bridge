@@ -1,10 +1,10 @@
 # 实现细节与逆向结论
 
-本文记录 `magpie-capy-desktop` 的协议对齐依据、Capy 桌面端 0.13.1 的逆向结论，以及安全边界。README 只保留用户需要知道的内容。
+本文记录本项目（基于 `magpie-capy-desktop` 演进）的协议对齐依据、Capy 桌面端 0.14.0 的逆向结论，以及安全边界。README 只保留用户需要知道的内容。
 
 ## 1. 逆向对象与范围
 
-- 本机 Capy 桌面端版本：`0.13.1`，Electron `45.3.3`，Chromium `156.0.8078.100`。
+- 对齐的 Capy 桌面端版本：`0.14.0`（`latest.yml` 自动探测；旧版逆向基线为 0.13.1），Electron `45.3.3`，Chromium `156.0.8078.100`。
 - 主进程：`resources/app.asar` 解包后的 `out/main/main.js`；渲染层：`resources/renderer/assets/index-*.js`、`jams-*.js`、`palette-*.js`、`store.worker-*.js` 等。
 - 逆向只读取安装包与公开协议字段，不读取或输出本机 `%APPDATA%\Capy` 下的任何凭据值。
 - 本插件不拿本机已登录账号做真实对话或建线程；真实联调需要单独确认。
@@ -19,7 +19,7 @@
 | `x-capy-client-id` | `localStorage["capy-web:client-id"]`，由 `crypto.randomUUID().replaceAll("-", "")` 生成并持久化，32 位十六进制 | 每账号生成并持久化 32 位十六进制；旧记录用 `sha256(uid:orgId:clientJwt)` 前 32 位稳定回退 |
 | `x-capy-client-timezone` | `Intl.DateTimeFormat().resolvedOptions().timeZone` | 使用运行时 IANA 时区，回退 `UTC` |
 | `x-capy-client-surface` | `desktop`（`window.capyDesktop` 存在时） | 固定 `desktop` |
-| `user-agent` | Electron 默认 UA：`Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Capy/0.13.1 Chrome/156.0.8078.100 Electron/45.3.3 Safari/537.36` | 同左；下载页版本探测失败时回退 `0.13.1` |
+| `user-agent` | Electron 默认 UA：`Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Capy/0.14.0 Chrome/156.0.8078.100 Electron/45.3.3 Safari/537.36` | 同左；下载页版本探测失败时回退 `0.13.1` |
 | `origin` | `capy://app` | `capy://app` |
 | `sec-ch-ua` | Chromium 156 的 GREASE 品牌 + `Chromium` 156 | `"Not:A-Brand";v="8", "Chromium";v="156"` |
 | `sec-fetch-*` | `empty` / `cors` / `cross-site` | 同左 |
@@ -87,7 +87,7 @@
 
 ## 3. createJam 载荷
 
-当前 0.13.1 渲染层构造器（`palette-*.js` 中的 `N0`）只写入有值字段，缺失字段为 `undefined`，JSON 序列化时省略，不是显式 `null`。
+0.14.0 渲染层构造器（`palette-*.js` 中的 `N0`）只写入有值字段，缺失字段为 `undefined`，JSON 序列化时省略，不是显式 `null`。
 
 本插件发送：
 
@@ -121,8 +121,8 @@
 - 同一目录出现在多个设备时，优先本机主机名对应的设备、已连接的外部设备（如桌面端），最后才是无头设备；匹配到的设备离线时退回无头设备。
 - 匹配成功返回 `{ projectId, deviceId, workspace: { kind: "linked", root } }`；匹配不到返回空，退回无项目线程。
 - 固定环境变量任意一个存在时，自动解析整体关闭，按固定值发送。
-- `clientKey` 当前桌面端默认等于 `requestId`；旧版抓包（0.9.2）曾使用独立 UUID，本插件以 0.13.1 代码为准。
-- `deviceGrant`：桌面端在创建 device jam 前会尝试签 `thread-grant`，但生产版 0.13.1 只对 staging tunnel host 配置了 device trust pin；生产 tunnel host 没有 pin，device trust 关闭，渲染层 signer 返回 `undefined`，`lV` 直接返回，因此生产桌面端实际不发送 `deviceGrant`。本插件不实现该字段。
+- `clientKey` 当前桌面端默认等于 `requestId`；旧版抓包（0.9.2）曾使用独立 UUID，本插件以 0.14.0 代码为准。
+- `deviceGrant`：桌面端在创建 device jam 前会尝试签 `thread-grant`，但生产版 0.14.0 只对 staging tunnel host 配置了 device trust pin；生产 tunnel host 没有 pin，device trust 关闭，渲染层 signer 返回 `undefined`，`lV` 直接返回，因此生产桌面端实际不发送 `deviceGrant`。本插件不实现该字段。
 - `promptVariant`：桌面端 UI 有 `Default` / `Minimal` 两档，默认 `default`；实验 `prompt_variants` 未开启时桌面端完全不发该字段。本插件默认不发 `promptVariant`；设置 `MAGPIE_CAPY_PROMPT_VARIANT=minimal` 才显式尝试 `minimal`，遇 403 自动回退为不带 variant 并记住该账号。
 
 ## 4. 无头设备隧道
@@ -149,7 +149,7 @@
     }
   ],
   "worktreeBase": "...",
-  "clientVersion": "desktop 0.13.1",
+  "clientVersion": "desktop 0.14.0",
   "hardware": {
     "formFactor": "desktop",
     "vendor": "ASUS",
@@ -172,7 +172,7 @@
 - `installId` 为 `inst_` + 32 位十六进制 UUID（桌面端 `inst_${randomUUID().replaceAll("-", "")}`），随设备凭据持久化；旧状态文件缺失时生成并回写。
 - `hardware` 使用本机 CPU 型号、核心数、内存、OS 名称/版本；Windows 下在连接前用 PowerShell/CIM 探测（4 秒超时、进程内缓存）并映射桌面端字段：`formFactor`（cloud/server/laptop/desktop）、`vendor`、`model`、`modelIdentifier`（Lenovo 将 `version` 映射为 `model`、`Win32_ComputerSystem.Model` 映射为 `modelIdentifier`）；探测失败或非 Windows 回退 Node 基础字段，无效值省略，不伪造。`drive`/`driveEngineVersion`/`driveProtocolVersion` 在 Windows 桌面端因 drive 仅支持 Linux 而省略，本插件同样省略；`trust` 在生产版无 pin 时省略。
 - 设备 token 在 Windows 用 DPAPI 加密保存为 `tokenCiphertext`；其他平台明文保存但目录 0700、文件 0600。状态目录可用 `MAGPIE_CAPY_STATE_DIR` 覆盖。
-- 机器工具：默认 `full`（文件类 `worktree_ensure`、`worktree_list`、`read`、`file_read`、`write`、`edit`、`file_write` 加 `bash`）；`MAGPIE_CAPY_MACHINE_TOOLS=files` 只允许文件类，`off` 全部拒绝。`bash` 使用环境变量白名单、不加载 profile、超时杀进程组，审计只记录命令摘要、耗时与退出码，不记录 stdout/stderr。拒绝消息会带上当前模式与允许的文件工具列表，并明确要求模型不要重试（`files` 下 `bash` 返回「不要重试 bash；请改用文件工具，或告知用户设置 `MAGPIE_CAPY_MACHINE_TOOLS=full` 并重启」），避免模型反复重试被禁用的工具。
+- 机器工具：默认 `files`（文件类 `worktree_ensure`、`worktree_list`、`read`、`file_read`、`write`、`edit`、`file_write`）；`MAGPIE_CAPY_MACHINE_TOOLS=full` 才额外允许 `bash`，`off` 全部拒绝。`bash` 使用环境变量白名单、不加载 profile、超时杀进程组，审计只记录命令摘要、耗时与退出码，不记录 stdout/stderr。拒绝消息会带上当前模式与允许的文件工具列表，并明确要求模型不要重试（`files` 下 `bash` 返回「不要重试 bash；请改用文件工具，或告知用户设置 `MAGPIE_CAPY_MACHINE_TOOLS=full` 并重启」），避免模型反复重试被禁用的工具。
 - 工具桥主轨（0.4.2 起默认 `MAGPIE_CAPY_NATIVE_TOOL_BRIDGE=1`）：不再把客户端工具表以 JSON 信封注入提示词；Capy 正常使用自己的原生工具，设备隧道 `POST /v1/invocations` 的 `bash`/`shell`/`read`/`write`/`edit`/`apply_patch`/`file_read`/`file_write`/`mcp_call` 由 `ToolBridgeHub.hold()` 映射成客户端工具调用并经 `JamSession` 以 `held_tool` 事件交给客户端；客户端回传的 `role: tool` 结果经 `settle()` + `shapeClientResult()` 整形回 Capy 原生结果信封（`bash` → `{kind:"bash",stdout,stderr,exitCode,...}`，`read` → `{kind:"read",content,offset,totalLines,...}`）。参数按客户端工具 schema 映射：`bash`/`shell` 在客户端只有 PowerShell 工具（如 Windows 上的 DSH `pwsh`）时自动包进 Git Bash（`C:\Program Files\Git\bin\bash.exe` 优先）执行，`cwd` → `workdir`、`timeout` → `timeoutMs`，客户端未声明则不传；`read.limit` 夹到 1e4；`read`/`write`/`edit` 的相对路径按 Capy worktree 根解析；OpenAI 兼容客户端回传结果无 `isError` 字段时从文本推断（`[exit code: N]`、`Error:` 前缀）。realtime 上 `execute` 及可桥接原生工具的 `native_tool` 事件仅作通知、不计数不熔断；`message_user` 仍是唯一允许原生调用的 Capy 工具。realtime 不可用或 `MAGPIE_CAPY_NATIVE_TOOL_BRIDGE=0` 时回退旧 JSON 信封模式。Capy 服务端 Agent 启动时会自动扫描其临时 worktree 的 `AGENTS.md`/`CLAUDE.md`，插件在 `/v1/invocations` 入口直接短路为事实性说明 `This Capy worktree has no instruction file; project instructions are provided by the client in the conversation.`（真实项目指令仍由客户端在 SYSTEM 块派发）；客户端侧仍保留把这类路径改写到 0 字节空文件的兜底。
 - 旧 JSON 信封模式（回退，`MAGPIE_CAPY_NATIVE_TOOL_BRIDGE=0` 或 realtime 不可用）：Capy `createJam` 没有原生 `tools` 字段；插件把请求里的 `tools` 定义拼进提示词，明确要求模型只使用这些工具、不直接调用 Capy 内置工具（`execute`/`read`/`write`/`edit`/`bash` 等，即使客户端工具同名也走 JSON 信封；`message_user` 是唯一允许原生调用的 Capy 工具），需要工具时返回 `{"tool_calls":[...]}`；插件解析后转成 OpenAI `tool_calls` 交给 opencode/magpie 执行，权限、MCP、子代理与技能管理仍走客户端。提示词明确禁止把 `message_user` 放进该 JSON 信封（`message_user` 是 Capy 原生工具，应原生调用）；流式路径在嗅探前会清洗正文后的 `message_user` 信封：若正文已输出则丢弃信封，若只有信封则还原其中的 `state: "final"` 文本，避免 JSON 混进最终回答。请求侧在 `chat.stream` 之前对 assistant 消息的文本 content 做同样清洗（`sanitizeMessageUserMessages` / `stripMessageUserEnvelopes`）：正文 + 信封删信封，只有信封还原 final 文本，只取第一个 final 信封；不改 user/system/tool、`toolCalls` 与非文本 part。Capy 内置工具由 Capy 服务端定义，插件无法从 API 禁用；可用 `MAGPIE_CAPY_PROMPT_VARIANT=minimal` 或 `MAGPIE_CAPY_MACHINE_TOOLS=off` 降低其可用性。工具桥请求期间，`NativeToolGuard` 按 jam id 标记当前线程，无头设备隧道拒绝该线程未声明的原生机器工具（`worktree_ensure`/`worktree_list` 仍放行以免影响工作区初始化），并返回带客户端工具列表的拒绝消息。0.3.0 起设备工具调用走 hold/settle：设备隧道收到 `POST /v1/invocations` 时按 `x-capy-thread` 找到 jam，`ToolBridgeHub.hold` 把 `bash`/`read`/`write`/`edit`/`apply_patch`/`file_read`/`file_write`/`mcp_call` 映射成客户端工具调用（精确名、别名、关键词、`execute` 兜底；参数按客户端 schema 映射），挂起设备调用并通过 `JamSession` 的 `held_tool` 事件返回 `tool` 事件；下一轮客户端回传 `role: tool` 后，`settle` 把结果按 Capy 设备 handler 的真实 schema 整形并回填，同一个 jam 继续执行，不再 `interrupt` 线程或丢弃复用绑定。`tool_choice=none`、指定工具不匹配、`parallel_tool_calls=false` 的第二个调用、缺少必需参数或客户端未声明可承接工具时返回明确的失败结果；等待超时自动失败 pending、保留线程映射并 `interrupt`（重试复用同一 jam）。`execute` 仍是云端工具，其内部 `tools.capy.bash` 等设备调用会被 hold 并映射到客户端声明的 `execute` 代码（`tools.capy.*` 改写为客户端 `tools.*`）；非设备工具（如 `wait`/`websearch`）保留延迟回退转换并遵守 `tool_choice`。`GET /v1/invocations/<id>` 长轮询与 `POST /v1/invocations/<id>/cancel` 已接入；`call.id` 在 Chat Completions、Responses 流式/非流式与 `sniffToolPrefix` 路径中保留。非流式路径的 `sniffToolPrefix` 也直接识别 `tool` 事件并返回 `{ kind: "tool", calls }`，因此 `stream: false` 的 `/chat/completions` 与 `/responses` 同样能返回 `tool_calls` / `function_call`。
 - 路径约束：拒绝 NUL、Windows UNC/设备路径、盘符相对路径、符号链接逃逸；`worktree_ensure` 的 root 必须位于 worktree base 内；配置或镜像了 linked 工作区时，`worktree_ensure` 按请求 root 精确匹配 linked 根目录（或 linked 根目录内、且不在 worktree base 内的路径），否则仍按 worktree base 处理；`ChatUseCase` 在 `createJam` 前按 jam id 绑定 linked 根目录，机器工具优先使用该 jam 的根目录；`JamRootRegistry` 按 jam id 记录 root，TTL 30 分钟、容量 64。
@@ -187,7 +187,7 @@
   - `delta.type === "run-end"`：`done`/`idle` 正常结束；`failed` 触发 `jamFailure` 读取线程详情与事件。
   - `delta.type === "turn-end"`：`settled` 在 `settleMs`（默认 1500ms）后结束；`aborted` 报错。
 - 心跳：15 秒 `ping`，10 秒内未收到 `pong` 判定不可用；JWT 过期前 5 秒通过 `refreshToken` 续期并重发 `auth`。
-- 回退：realtime 在产出文本前失败（连接失败、认证失败、提前关闭、心跳超时）或未产出文本就 `done` 时回退公共 API SSE；已产出文本后断开直接报错并中断线程，不重复输出。连接失败后退避 60 秒。
+- 回退：realtime 在产出文本前失败（连接失败、认证失败、提前关闭、心跳超时）或未产出文本就 `done` 时回退公共 API SSE；已产出文本后断开直接报错并中断线程，不重复输出。连接失败后退避 8 秒（固定退避，待后续改为分类退避）。
 - 流式与首字延迟：带工具嗅探时 `reasoning` 事件立即产出，不再等正文或工具判定；非工具 JSON 文本在首键不是 `tool_calls` 时立即透传；工具调用在 reasoning 之后以 `tool` 事件进入同一 SSE 流（Chat Completions 发 `tool_calls`，Responses 发 `function_call` 输出项）。整轮只有 `reasoning`、随后收到 `empty reply`（或 `done`/`failed`）时，把已累计的思考文本作为 `delta`（带 `fallback: true`）回落输出，工具嗅探与 `message_user` 清洗不会把它误判成工具信封；已有正文或工具调用时不触发；错误回落时线程标记 `needsProbe`，下次复用前先探测。收到 `native_tool` 时不触发思考回落：设备工具由 hold/settle 工具桥挂起并转成客户端 `tool` 事件，同一 jam 续轮；`execute` 忽略外层调用、由其内部设备调用触发 hold；非设备工具延迟 150ms 回退转换并遵守 `tool_choice`，连续 5 次原生工具调用则中止当前轮次并报错，保留线程映射并标记 `needsProbe`，重试复用同一线程。SSE 响应带 `cache-control: no-cache, no-transform` 与 `x-accel-buffering: no`。新建线程时 realtime 连接与 `getJam` 检查并行启动；登录/模型列表时后台预热模型目录。取消路径：请求中止或响应流取消时调用 `chat.cancel` / `interruptJam`；`chat.stream` 收尾使用独立的 5 秒超时信号，不复用已中止的 `run.signal`；线程创建后若 `run.signal.aborted` 为真会立即 `interrupt` 并抛出 `AbortError`；`onThread` 记住取消标记，覆盖 `createJam` 返回前已取消的竞态。
 - 开关：`MAGPIE_CAPY_REALTIME=0` 或构造参数 `realtime: false` 可关闭 realtime，直接走公共 SSE。
 
@@ -239,7 +239,7 @@
 
 ## 7. 错误映射
 
-内部错误种类可以包含 `insufficient_quota`、`region_unsupported`、`device_pair_failed`、`not_found` 等语义名；输出到 OpenAI 错误体时映射到 `ERROR-CODES.md` 词表：
+内部错误种类可以包含 `insufficient_quota`、`region_unsupported`、`device_pair_failed`、`not_found` 等语义名；输出到 OpenAI 错误体时映射到统一错误词表：
 
 | 上游/内部 | 输出 status | 输出 code |
 |---|---|---|

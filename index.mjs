@@ -1,6 +1,6 @@
 // Capy AI provider plugin for magpie
 //
-// 反代 Capy AI 客户端：对齐 Capy 桌面端 0.13.1 的请求头与 createJam 载荷，
+// 反代 Capy AI 客户端：对齐 Capy 桌面端 0.14.0 的请求头与 createJam 载荷，
 // 通过无头设备隧道把 magpie 的 OpenAI 兼容请求转成 Capy 原生线程与 SSE。
 // 协议实现参考 baiz329/magpie-capy-server（MIT），详见 NOTICE.md 与 docs/internals.md。
 
@@ -81,14 +81,21 @@ import {
 } from "./src/capy/protocol/responses.mjs"
 
 const PROVIDER = "capy"
-const PROVIDER_NAME = "Capy Desktop 助手"
+const PROVIDER_NAME = "豚桥 CapyBridge 社区版"
 const BASE = "https://api.capy.ai/api/v1"
 const SDK = "@ai-sdk/openai-compatible"
 const REFRESH_LEAD_MS = 24 * 3600_000
 const MAX_CONCURRENCY = 2
-const MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024
+// DSH 每轮都会重发完整历史（含 read_image 回传的 base64 图片），2MiB 会误杀正常长会话。
+// 默认放宽到 64MiB，可用 MAGPIE_CAPY_MAX_REQUEST_MB 调整；超限仍快速 413。
+const REQUEST_BODY_LIMIT_MB = (() => {
+  const raw = Number(process.env.MAGPIE_CAPY_MAX_REQUEST_MB)
+  return Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : 64
+})()
+const MAX_REQUEST_BODY_BYTES = REQUEST_BODY_LIMIT_MB * 1024 * 1024
+const REQUEST_BODY_LIMIT_TEXT = `${REQUEST_BODY_LIMIT_MB}MB`
 const SESSION_HEADER = "x-capy-session"
-const ICON = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjggMTI4Ij48ZGVmcz48bGluZWFyR3JhZGllbnQgaWQ9ImciIHgxPSIwIiB5MT0iMCIgeDI9IjEiIHkyPSIxIj48c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiNmNTllMGIiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiNlYTU4MGMiLz48L2xpbmVhckdyYWRpZW50PjwvZGVmcz48cmVjdCB3aWR0aD0iMTI4IiBoZWlnaHQ9IjEyOCIgcng9IjI4IiBmaWxsPSIjMTExODI3Ii8+PGNpcmNsZSBjeD0iNjQiIGN5PSI2NCIgcj0iNDIiIGZpbGw9InVybCgjZykiLz48dGV4dCB4PSI2NCIgeT0iODIiIGZvbnQtc2l6ZT0iNTQiIGZvbnQtZmFtaWx5PSJzeXN0ZW0tdWksc2Fucy1zZXJpZiIgZm9udC13ZWlnaHQ9IjgwMCIgZmlsbD0iI2ZmZmZmZiIgdGV4dC1hbmNob3I9Im1pZGRsZSI+QzwvdGV4dD48L3N2Zz4="
+const ICON = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjggMTI4Ij48ZGVmcz48bGluZWFyR3JhZGllbnQgaWQ9ImJnIiB4MT0iMCIgeTE9IjAiIHgyPSIxIiB5Mj0iMSI+PHN0b3Agb2Zmc2V0PSIwIiBzdG9wLWNvbG9yPSIjMTcyNTU0Ii8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjMEY3NjZFIi8+PC9saW5lYXJHcmFkaWVudD48L2RlZnM+PHJlY3Qgd2lkdGg9IjEyOCIgaGVpZ2h0PSIxMjgiIHJ4PSIyOCIgZmlsbD0idXJsKCNiZykiLz48cGF0aCBkPSJNMTggODBDMzQgNTAgOTQgNTAgMTEwIDgwIiBmaWxsPSJub25lIiBzdHJva2U9IiNGOEZBRkMiIHN0cm9rZS13aWR0aD0iOCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIi8+PHBhdGggZD0iTTE2IDgwSDExMiIgc3Ryb2tlPSIjOTlGNkU0IiBzdHJva2Utd2lkdGg9IjYiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIvPjxwYXRoIGQ9Ik00MCA4MFY5OE02NCA4MFY5OE04OCA4MFY5OCIgc3Ryb2tlPSIjRjhGQUZDIiBzdHJva2Utd2lkdGg9IjYiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIvPjxjaXJjbGUgY3g9Ijk2IiBjeT0iMzQiIHI9IjE3IiBmaWxsPSIjRjU5RTBCIi8+PHBhdGggZD0iTTk2IDI1VjQzTTg3IDM0SDEwNSIgc3Ryb2tlPSIjMTcyNTU0IiBzdHJva2Utd2lkdGg9IjUiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIvPjwvc3ZnPg=="
 const MODELS = STATIC_CATALOG
 const UNSUPPORTED_PARAMS = [
   "temperature", "top_p", "max_tokens", "max_completion_tokens",
@@ -140,7 +147,7 @@ function staticModels(providerId = PROVIDER, toolsEnabled = true) {
 
 function assertBodySize(bytes) {
   if (bytes > MAX_REQUEST_BODY_BYTES) {
-    throw new CapyError("invalid_request", "请求体超过 2MB 上限", { status: 413 })
+    throw new CapyError("invalid_request", `请求体超过 ${REQUEST_BODY_LIMIT_TEXT} 上限`, { status: 413 })
   }
 }
 
@@ -169,7 +176,7 @@ async function readBodyText(input, init) {
     total += value.byteLength
     if (total > MAX_REQUEST_BODY_BYTES) {
       await reader.cancel().catch(() => undefined)
-      throw new CapyError("invalid_request", "请求体超过 2MB 上限", { status: 413 })
+      throw new CapyError("invalid_request", `请求体超过 ${REQUEST_BODY_LIMIT_TEXT} 上限`, { status: 413 })
     }
     chunks.push(value)
   }
@@ -312,7 +319,9 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
     maxRedirects: 3,
     timeoutMs: 15_000,
     allowPorts: [80, 443],
-    skipDnsCheck: true,
+    // 只有走代理（由代理侧解析 DNS）时才跳过本地 DNS 校验；直连必须校验解析结果，
+    // 否则指向 127.0.0.1/内网的域名可被当作附件读取。
+    skipDnsCheck: Boolean(proxyUrl),
     onBlock: (reason) => logger.warn("attachment fetch blocked", { reason }),
   })
 
@@ -426,9 +435,8 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
     timer.unref?.()
   }
 
-  async function modelsFor(session) {
-    if (session?.orgId) lastSessionByOrg.set(session.orgId, session)
-    const dynamicFree = await appFreeCache.load(`${accountKey(session)}:${session.orgId ?? ""}`, async (sig) => {
+  async function dynamicFreeModelsFor(session, signal = prewarmAbort.signal) {
+    return appFreeCache.load(`${accountKey(session)}:${session.orgId ?? ""}`, async (sig) => {
       const jwt = await chat.sessionJwt(session, sig)
       const [modelsR, routeR] = await Promise.allSettled([
         app.listAppModels(jwt, session.orgId, sig, session.clientId),
@@ -440,20 +448,31 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
         routeR.status === "fulfilled" ? routeR.value : null,
         [],
       )
-    }, prewarmAbort.signal).catch(() => [])
+    }, signal).catch(() => [])
+  }
+
+  // 列表、推理档校验、实际请求路由必须共用同一份合并目录（live + 动态免费模型），
+  // 否则动态发现的模型会“列表可见、选中 404”，动态推理档也会被静默丢弃。
+  function mergeDynamicFree(models, dynamicFree) {
+    const byId = new Map(models.map((m) => [m.id, m]))
+    for (const f of dynamicFree) {
+      const prev = byId.get(f.id) ?? {}
+      byId.set(f.id, describeModel({
+        ...prev,
+        ...f,
+        free: true,
+        reasoningModes: f.reasoningModes?.length ? f.reasoningModes : (prev.reasoningModes ?? ["low", "high", "max"]),
+      }, { toolsEnabled }))
+    }
+    return [...byId.values()]
+  }
+
+  async function modelsFor(session) {
+    if (session?.orgId) lastSessionByOrg.set(session.orgId, session)
+    const dynamicFree = await dynamicFreeModelsFor(session)
     try {
       const snapshot = await catalog.load(session.accessToken)
-      const byId = new Map(snapshot.models.map((m) => [m.id, m]))
-      for (const f of dynamicFree) {
-        const prev = byId.get(f.id) ?? {}
-        byId.set(f.id, describeModel({
-          ...prev,
-          ...f,
-          free: true,
-          reasoningModes: f.reasoningModes?.length ? f.reasoningModes : (prev.reasoningModes ?? ["low", "high", "max"]),
-        }, { toolsEnabled }))
-      }
-      return modelMap([...byId.values()], providerId, toolsEnabled)
+      return modelMap(mergeDynamicFree(snapshot.models, dynamicFree), providerId, toolsEnabled)
     } catch (error) {
       if (isAuthError(error)) throw error
       if (dynamicFree.length > 0) {
@@ -720,8 +739,10 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
               const messages = sanitizeMessageUserMessages(requestBody.messages)
               const promptTokens = estimateTokensOfMessages(messages)
               const snapshot = await catalog.load(session.accessToken, signal)
-              const modelId = resolveModelId(requestBody.model, snapshot.models)
-              const model = snapshot.models.find((item) => item.id === modelId)
+              const dynamicFree = await dynamicFreeModelsFor(session, signal ?? prewarmAbort.signal)
+              const mergedModels = mergeDynamicFree(snapshot.models, dynamicFree)
+              const modelId = resolveModelId(requestBody.model, mergedModels)
+              const model = mergedModels.find((item) => item.id === modelId)
               const reasoningMode = reasoningModeOf(requestBody, model)
               const prepared = await collectAttachments(messages, {
                 fetchImpl,

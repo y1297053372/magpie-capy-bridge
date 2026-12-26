@@ -99,7 +99,7 @@ test("config() 未登录也声明了模型，且 modalities / 五个 input 布�
   const cfg = {}
   await plugin.config(cfg)
   const provider = cfg.provider?.[_internal.PROVIDER]
-  assert.equal(provider.name, "Capy Desktop 助手")
+  assert.equal(provider.name, "豚桥 CapyBridge 社区版")
   assert.equal(provider.api, _internal.BASE)
   const models = provider?.models
   assert.ok(models && Object.keys(models).length > 0, "config.models 不能为空（铁律 1）")
@@ -179,7 +179,7 @@ test("loader.fetch：无效登录态返回 401；不支持的端点返回 501；
 
   const tooLarge = await valid.fetch("https://api.capy.ai/api/v1/chat/completions", {
     method: "POST",
-    body: "x".repeat(2 * 1024 * 1024 + 1),
+    body: "x".repeat(64 * 1024 * 1024 + 1),
   })
   assert.equal(tooLarge.status, 413)
   assert.equal((await tooLarge.json()).error.code, "invalid_request")

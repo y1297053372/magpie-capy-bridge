@@ -8,7 +8,7 @@ import { CapyError, accountSuspendedError, isAccountSuspended } from "../../doma
 import { detectGitRepo, isPathInside, normalizePathForMatch, normalizeWorkspace } from "../../domain/workspace.mjs";
 import { dpapiProtect, dpapiUnprotect } from "../platform/dpapi.mjs";
 import { ulid } from "../platform/ulid.mjs";
-import { FALLBACK_DESKTOP_VERSION, UA } from "./client-version.mjs";
+import { desktopUserAgent, FALLBACK_DESKTOP_VERSION } from "./client-version.mjs";
 import { CONTRACT_VERSION, DEVICE_TUNNEL } from "./endpoints.mjs";
 import { machineCapabilityOf, refusalFor, shouldWarnFull } from "./machine-capability.mjs";
 import { JamRootRegistry, confine, jamIdOf, resolveMachineRoot } from "./machine-path.mjs";
@@ -491,7 +491,7 @@ function bashEnv(source) {
   };
 }
 function summarizeCommand(command) {
-  const text = command.replace(/\s+/gu, " ").trim();
+  const text = redact(command.replace(/\s+/gu, " ").trim());
   return text.length > AUDIT_COMMAND_LIMIT ? `${text.slice(0, AUDIT_COMMAND_LIMIT)}…` : text;
 }
 function killProcessGroup(child, detached) {
@@ -923,12 +923,14 @@ export class HeadlessDevice {
       this.ws = null;
     }
     const hardware = this.hardware ?? await probeHardware();
+    // 同一条隧道连接里，握手 UA 与 hello.clientVersion 必须来自同一版本快照。
+    const ver = this.versionProbe?.cachedVersion?.() || FALLBACK_DESKTOP_VERSION;
     let ws;
     try {
       ws = new this.WebSocketImpl(DEVICE_TUNNEL, {
         headers: {
           authorization: `Bearer ${this.credential.token}`,
-          "user-agent": UA,
+          "user-agent": desktopUserAgent(ver),
           "x-capy-device-sso-refusal": "1"
         }
       });
@@ -964,7 +966,6 @@ export class HeadlessDevice {
     ws.addEventListener("open", () => {
       if (this.ws !== ws)
         return;
-      const ver = this.versionProbe?.cachedVersion?.() || FALLBACK_DESKTOP_VERSION;
       this.send({
         type: "hello",
         contractVersion: CONTRACT_VERSION,

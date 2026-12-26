@@ -27,7 +27,7 @@ export class LoginUseCase {
     if (!orgId) {
       throw new CapyError("invalid_request", orgs.length > 1 ? "这个 Capy 账号有多个组织，请先选一个组织再登录（暂不支持在登录时选择组织）" : "这个 Capy 账号没有组织（org），请先在 Capy 里完成初始化");
     }
-    const key = await this.options.app.mintApiKey(jwt, orgId, this.options.apiKeyName ?? "magpie-plugin", signal, clientId);
+    const key = await this.options.app.mintApiKey(jwt, orgId, this.options.apiKeyName ?? "CapyBridge", signal, clientId);
     const uid = String(me.id || credential.userId).trim();
     const accountId = accountNameOf(me) || credential.accountId || uid;
     return {

@@ -843,16 +843,17 @@ export class ChatUseCase {
               nativeToolCount += 1;
               run.needsProbe = true;
               if (toolBridgeActive) {
-                if (isBridgeableHandler(event.name) || event.name === "execute") {
-                  if (nativeToolCount > NATIVE_TOOL_LIMIT) {
-                    if (!await interruptThread())
-                      guardSticky = true;
-                    this.options.logger?.event?.("native_tool_guard_triggered", { tool: event.name });
-                    yield { type: "error", error: new CapyError("upstream_unavailable", `模型连续调用 Capy 内置工具（${event.name}），已中止线程；请重试`) };
-                    return;
-                  }
-                  continue;
+                // 所有被计数的 native_tool（含主轨下未桥接的名字）都必须在超过上限时熔断；
+                // 之前只在可桥接分支检查，导致主轨下未桥接工具可无限重试/30s 挂起。
+                if (nativeToolCount > NATIVE_TOOL_LIMIT) {
+                  if (!await interruptThread())
+                    guardSticky = true;
+                  this.options.logger?.event?.("native_tool_guard_triggered", { tool: event.name });
+                  yield { type: "error", error: new CapyError("upstream_unavailable", `模型连续调用 Capy 内置工具（${event.name}），已中止线程；请重试`) };
+                  return;
                 }
+                if (isBridgeableHandler(event.name) || event.name === "execute")
+                  continue;
                 if (nativeBridgePrimary)
                   continue;
                 const timer = setTimeout(() => {
@@ -1107,8 +1108,11 @@ export class ChatUseCase {
       } catch (error) {
         if (error instanceof CapyError && (error.status === 404 || error.status === 410 || error.detail === "missing" || /NotFound|missing/iu.test(String(error.detail ?? ""))))
           return "missing";
-        if (attempt < 9) {
-          await new Promise((resolve) => setTimeout(resolve, 200));
+        // 限流/鉴权失败必须原样上抛（带 retryAfter），不能在探测循环里被吞成 busy 再放大重试。
+        if (error instanceof CapyError && (error.status === 429 || error.status === 401 || error.status === 403 || error.code === "rate_limited" || error.retryAfterMs != null))
+          throw error;
+        if (attempt < 2) {
+          await new Promise((resolve) => setTimeout(resolve, 250 * 2 ** attempt + Math.floor(Math.random() * 100)));
           continue;
         }
         return "busy";

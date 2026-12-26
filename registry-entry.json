@@ -1,6 +1,6 @@
 {
   "package": "magpie-capy-plus",
-  "name": "Capy Desktop 助手",
+  "name": "豚桥 CapyBridge 社区版",
   "providers": ["capy"],
   "summary": {
     "en": "Community-enhanced Capy provider for magpie: Capy 1214-ads, dynamic free-model discovery, desktop 0.14.0 alignment, real context usage, multi-turn tool fixes, and same-proxy WebSockets.",

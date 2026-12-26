@@ -45,10 +45,16 @@ export function extractRoutingFreeIds(body) {
 
 export function mergeFreeModelSources(appModels, routingBody, staticExtras = []) {
   const map = new Map();
+  // appModels 明确判定为收费/不可用/byok 的模型，routing 与静态兜底都不能再把它“洗白”成免费。
+  const rejected = new Set();
   const appList = Array.isArray(appModels) ? appModels : (Array.isArray(appModels?.items) ? appModels.items : Array.isArray(appModels?.models) ? appModels.models : []);
   for (const m of appList) {
-    if (!isZeroCostFirstParty(m))
+    if (!isZeroCostFirstParty(m)) {
+      const rejectedId = String(m?.id ?? "").trim();
+      if (rejectedId)
+        rejected.add(rejectedId);
       continue;
+    }
     const id = String(m.id ?? "").trim();
     if (!id)
       continue;
@@ -64,11 +70,11 @@ export function mergeFreeModelSources(appModels, routingBody, staticExtras = [])
     });
   }
   for (const item of extractRoutingFreeIds(routingBody)) {
-    if (!map.has(item.id))
+    if (!map.has(item.id) && !rejected.has(item.id))
       map.set(item.id, item);
   }
   for (const extra of staticExtras) {
-    if (!map.has(extra.id))
+    if (!map.has(extra.id) && !rejected.has(extra.id))
       map.set(extra.id, extra);
   }
   return [...map.values()];

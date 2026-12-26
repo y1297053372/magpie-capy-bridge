@@ -34,6 +34,7 @@ export function parseChatRequest(body) {
     ...reasoningEffort ? { reasoningEffort } : {},
     ...Array.isArray(body.tools) ? { tools: body.tools.map(parseTool) } : {},
     ...body.tool_choice === undefined ? {} : { toolChoice: body.tool_choice },
+    ...body.parallel_tool_calls === undefined ? {} : { parallelToolCalls: body.parallel_tool_calls !== false },
     ...conversationId ? { conversationId } : {}
   };
 }

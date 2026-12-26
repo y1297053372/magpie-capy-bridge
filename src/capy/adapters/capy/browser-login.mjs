@@ -281,7 +281,7 @@ async function chromiumLogin(options = {}) {
   }
   const signal = options.signal ?? new AbortController().signal;
   const timeoutMs = Math.max(1e4, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
-  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-capy-desktop-"));
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "capybridge-login-"));
   let child = null;
   try {
     let port = 0;

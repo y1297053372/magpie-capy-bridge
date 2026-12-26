@@ -220,6 +220,7 @@ export function parseResponsesRequest(body) {
     ...reasoningEffort ? { reasoningEffort } : {},
     ...tools ? { tools } : {},
     ...toolChoice !== undefined ? { toolChoice } : {},
+    ...body.parallel_tool_calls === undefined ? {} : { parallelToolCalls: body.parallel_tool_calls !== false },
     ...typeof body.previous_response_id === "string" && body.previous_response_id
       ? { previousResponseId: body.previous_response_id }
       : {},

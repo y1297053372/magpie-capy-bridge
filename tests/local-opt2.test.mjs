@@ -98,3 +98,23 @@ test("sniffToolStream native tool branch preserves ids and closes upstream befor
   assert.equal(onToolCalled, 1);
   assert.equal((await s.next()).done, true);
 });
+
+test("免费判定：app 明确报非零价/byok 的 -ads 模型，routing 与静态兜底不得再标成免费", () => {
+  const paid = { id: "deepseek/deepseek-v4.1-flash-1214-ads", name: "1214 paid", auth: "capy", ads: true, pricing: { input: 0.1, output: 0.2, cacheRead: 0 } };
+  const byok = { id: "zai/glm-5.3-flash-ads", name: "glm byok", auth: "capy", byok: true, pricing: { input: 0, output: 0 } };
+  const routing = { credentials: [{ ticks: [{ models: [{ entryId: paid.id, ticked: true, ads: true }, { entryId: byok.id, ticked: true, ads: true }] }] }] };
+  const merged = mergeFreeModelSources([paid, byok], routing, [{ id: paid.id, name: "static", free: true }, { id: "other/model-ads", name: "other", free: true }]);
+  assert.equal(merged.some((m) => m.id === paid.id), false, "app 明确收费的模型不能被 routing/静态兜底洗白");
+  assert.equal(merged.some((m) => m.id === byok.id), false, "byok 模型不能标免费");
+  assert.equal(merged.some((m) => m.id === "other/model-ads"), true, "app 未提及的模型仍允许 routing 发现");
+});
+
+test("限流：Retry-After 超过等待上限时原样返回 429，不截断后提前重试", async () => {
+  const { parseRetryAfterMs } = await import("../src/capy/adapters/platform/http.mjs");
+  assert.equal(parseRetryAfterMs("120"), 120000, "不再截断到 30 秒");
+  let calls = 0;
+  const fetchImpl = async () => { calls += 1; return new Response("slow down", { status: 429, headers: { "retry-after": "120" } }); };
+  const res = await fetchWith429Retry(fetchImpl, "https://api.capy.ai/app/x", {}, { sleep: async () => { throw new Error("不应等待重试"); } });
+  assert.equal(res.status, 429);
+  assert.equal(calls, 1, "超过等待上限的 Retry-After 不应触发客户端提前重发");
+});
