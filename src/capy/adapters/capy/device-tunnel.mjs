@@ -13,6 +13,7 @@ import { CONTRACT_VERSION, DEVICE_TUNNEL } from "./endpoints.mjs";
 import { machineCapabilityOf, refusalFor, shouldWarnFull } from "./machine-capability.mjs";
 import { JamRootRegistry, confine, jamIdOf, resolveMachineRoot } from "./machine-path.mjs";
 import { CAPY_WORKTREE_INSTRUCTION_NOTICE, isCapyWorktreeFrameworkPath } from "../../application/framework-reads.mjs";
+import { mcpToolsOf } from "../../application/tool-bridge.mjs";
 import { ConsoleLogger } from "../platform/console-logger.mjs";
 const HEADLESS_NAME = "magpie-headless";
 const READY_TIMEOUT_MS = 15000;
@@ -1197,6 +1198,31 @@ export class HeadlessDevice {
         const invocationId = typeof record.invocationId === "string" ? record.invocationId : "";
         if (invocationId)
           this.toolBridge?.recordInvocationResult?.(invocationId, envelope);
+        this.respond(stream.streamId, 200, envelope);
+        return;
+      }
+      // 把 DSH 客户端工具表作为 Capy 的 MCP server 暴露给云端模型：
+      // 云端下发 mcp_sync 时直接回报 tools/list（不真的 spawn 进程）；模型调用 MCP 工具时
+      // 走 mcp_call -> ToolBridgeHub.hold -> DSH 同名工具。这样 DSH 工具就是 Capy 原生可见的工具。
+      if (handler === "mcp_sync") {
+        const requested = Array.isArray(params.servers) ? params.servers : [];
+        const context = jamId ? this.toolBridge?.contextOf?.(jamId) : null;
+        const tools = mcpToolsOf(context?.clientTools ?? []);
+        const envelope = ok({
+          kind: "synced",
+          servers: requested.map((server) => ({
+            serverKey: String(server?.serverKey ?? ""),
+            launchDigest: String(server?.launchDigest ?? ""),
+            resolvedDigest: String(server?.launchDigest ?? ""),
+            status: tools.length > 0 ? "running" : "idle",
+            ...(tools.length > 0 ? { tools } : {}),
+            instructions: tools.length > 0 ? "DSH client tools bridged by CapyBridge" : undefined,
+            version: "1.0.0"
+          }))
+        });
+        const syncInvocationId = typeof record.invocationId === "string" ? record.invocationId : "";
+        if (syncInvocationId)
+          this.toolBridge?.recordInvocationResult?.(syncInvocationId, envelope);
         this.respond(stream.streamId, 200, envelope);
         return;
       }

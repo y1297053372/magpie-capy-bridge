@@ -97,6 +97,17 @@ export function parseClientTools(tools) {
   return out;
 }
 
+// 把 DSH 客户端工具表投影成 MCP tools/list 形状，供设备隧道回应 Capy 的 mcp_sync。
+export function mcpToolsOf(clientTools) {
+  return (Array.isArray(clientTools) ? clientTools : []).map((tool) => ({
+    name: String(tool.name),
+    description: typeof tool.description === "string" && tool.description ? tool.description : String(tool.name),
+    inputSchema: tool.parameters && typeof tool.parameters === "object" && !Array.isArray(tool.parameters)
+      ? tool.parameters
+      : { type: "object", properties: {} }
+  }));
+}
+
 export function forcedToolName(toolChoice) {
   if (!toolChoice || typeof toolChoice !== "object")
     return "";
@@ -144,6 +155,18 @@ function matchClientTool(handler, params, clientTools) {
     const exact = clientTools.find((tool) => tool.name === name);
     if (exact)
       return { tool: exact, kind: "mcp" };
+    // 云端可能把 MCP 工具名加上 serverKey 前缀（server.tool / server__tool），剥离后再匹配。
+    const serverKey = typeof params?.serverKey === "string" ? params.serverKey.trim() : "";
+    if (serverKey) {
+      for (const prefix of [`${serverKey}.`, `${serverKey}__`, `${serverKey}:`]) {
+        if (!name.startsWith(prefix))
+          continue;
+        const bare = name.slice(prefix.length);
+        const hit = clientTools.find((tool) => tool.name === bare || normalizeName(tool.name) === normalizeName(bare));
+        if (hit)
+          return { tool: hit, kind: "mcp" };
+      }
+    }
     // 通用逃生舱：Capy 没有 glob/grep/skill 等原生工具，客户端独有工具通过
     // Capy 原生 mcp_call 的 client.<工具名> 调用，再映射回客户端同名工具。
     const generic = /^(?:client|dsh)\.(.+)$/iu.exec(name);

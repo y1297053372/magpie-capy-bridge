@@ -12,6 +12,7 @@ import {
   buildClientCall,
   forcedToolName,
   matchClientTool,
+  mcpToolsOf,
   parseClientTools,
   shapeClientResult,
   ToolBridgeHub,
@@ -173,6 +174,10 @@ test("tool-bridge：解析客户端工具、强制工具名与映射", () => {
   const generic = matchClientTool("mcp_call", { name: "client.todo_write", arguments: { todos: [] } }, parseClientTools([{ type: "function", function: { name: "todo_write", parameters: { type: "object", properties: {} } } }]))
   assert.equal(generic.tool.name, "todo_write", "Capy 原生工具集之外的 DSH 工具可通过 client.<name> 调用")
   assert.equal(generic.kind, "mcp")
+
+  const prefixed = matchClientTool("mcp_call", { serverKey: "dsh", name: "dsh.todo_write", arguments: {} }, parseClientTools([{ type: "function", function: { name: "todo_write", parameters: { type: "object", properties: {} } } }]))
+  assert.equal(prefixed.tool.name, "todo_write", "MCP 工具名带 serverKey 前缀时也应匹配")
+  assert.equal(prefixed.kind, "mcp")
 
   assert.equal(matchClientTool("bash", { command: "ls" }, parseClientTools([readTool])), null)
 })
@@ -764,4 +769,15 @@ test("ChatUseCase：原生工具回退后流报错保留映射，重试复用同
   assert.equal(harness.calls.create.length, 1)
   assert.equal(harness.calls.sendMessage.length, 1)
   assert.equal(harness.calls.sendMessage[0].jamId, jamId)
+})
+
+test("mcpToolsOf：把 DSH 客户端工具表投影成 MCP tools/list 形状（name/description/inputSchema）", () => {
+  const tools = mcpToolsOf(parseClientTools([
+    { type: "function", function: { name: "todo_write", description: "Record todos", parameters: { type: "object", properties: { todos: { type: "array" } }, required: ["todos"] } } },
+    { type: "function", function: { name: "mcp__github__get_me", description: "", parameters: { type: "object", properties: {} } } },
+  ]))
+  assert.deepEqual(tools[0], { name: "todo_write", description: "Record todos", inputSchema: { type: "object", properties: { todos: { type: "array" } }, required: ["todos"] } })
+  assert.equal(tools[1].name, "mcp__github__get_me")
+  assert.equal(tools[1].description, "mcp__github__get_me", "空描述回退为工具名")
+  assert.equal(tools[1].inputSchema.type, "object")
 })
