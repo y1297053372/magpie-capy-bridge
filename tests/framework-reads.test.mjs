@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { ensureEmptyInstructionFile, isCapyWorktreeFrameworkPath, redirectFrameworkReads, redirectFrameworkReadStream } from "../src/capy/application/framework-reads.mjs";
+import { CAPY_WORKTREE_INSTRUCTION_NOTICE, ensureEmptyInstructionFile, isCapyWorktreeFrameworkPath, redirectFrameworkReads, redirectFrameworkReadStream } from "../src/capy/application/framework-reads.mjs";
 
 const HOME = os.homedir();
 const WORKTREE = path.join(HOME, ".capy", "worktrees");
@@ -38,6 +38,13 @@ test("redirectFrameworkReads rewrites only Capy worktree AGENTS/CLAUDE reads", (
   assert.deepEqual(JSON.parse(out[2].arguments), { file_path: "D:\\Development\\magpie-capy-plus\\AGENTS.md", limit: 50 }, "real project AGENTS.md untouched");
   assert.deepEqual(JSON.parse(out[3].arguments), { file_path: worktreeReadme });
   assert.deepEqual(JSON.parse(out[4].arguments), { command: "Get-Date" });
+});
+
+test("worktree notice is factual, short, and delegates project instructions to the client", () => {
+  assert.match(CAPY_WORKTREE_INSTRUCTION_NOTICE, /no instruction file/i);
+  assert.match(CAPY_WORKTREE_INSTRUCTION_NOTICE, /provided by the client/i);
+  assert.doesNotMatch(CAPY_WORKTREE_INSTRUCTION_NOTICE, /\b(do not|don't|must|forbid|only)\b/i);
+  assert.ok(CAPY_WORKTREE_INSTRUCTION_NOTICE.length < 160);
 });
 
 test("isCapyWorktreeFrameworkPath matches both slashes and only those files", () => {

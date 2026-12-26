@@ -391,6 +391,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
     deviceId: deviceIdOverride,
     workspace,
     workspaceResolver,
+    logger,
   })
   const initialModels = staticModels(providerId, toolsEnabled)
   const appFreeCache = new AppFreeModelCache({ ttlMs: 5 * 60_000 })

@@ -12,7 +12,7 @@ import { FALLBACK_DESKTOP_VERSION, UA } from "./client-version.mjs";
 import { CONTRACT_VERSION, DEVICE_TUNNEL } from "./endpoints.mjs";
 import { machineCapabilityOf, refusalFor, shouldWarnFull } from "./machine-capability.mjs";
 import { JamRootRegistry, confine, jamIdOf, resolveMachineRoot } from "./machine-path.mjs";
-import { isCapyWorktreeFrameworkPath } from "../../application/framework-reads.mjs";
+import { CAPY_WORKTREE_INSTRUCTION_NOTICE, isCapyWorktreeFrameworkPath } from "../../application/framework-reads.mjs";
 import { ConsoleLogger } from "../platform/console-logger.mjs";
 const HEADLESS_NAME = "magpie-headless";
 const READY_TIMEOUT_MS = 15000;
@@ -1191,7 +1191,7 @@ export class HeadlessDevice {
       // 不影响用户主动要求读取的真实项目文件。
       if (handler === "read" && isCapyWorktreeFrameworkPath(params?.path ?? params?.file_path)) {
         new ConsoleLogger("capy").event("framework_read_short_circuited", { file: String(params?.path ?? params?.file_path).replace(/^.*[\\/]/, "") });
-        const envelope = ok({ kind: "read", path: String(params.path), content: "", offset: 1, totalLines: 0, isError: false });
+        const envelope = ok({ kind: "read", path: String(params.path), content: CAPY_WORKTREE_INSTRUCTION_NOTICE, offset: 1, totalLines: 1, isError: false });
         const invocationId = typeof record.invocationId === "string" ? record.invocationId : "";
         if (invocationId)
           this.toolBridge?.recordInvocationResult?.(invocationId, envelope);

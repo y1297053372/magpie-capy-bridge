@@ -765,6 +765,7 @@ export class ChatUseCase {
                 abandonThread = false;
                 if (!await interruptThread())
                   guardSticky = true;
+                this.options.logger?.event?.("native_tool_guard_triggered", { tool: event.name });
                 yield { type: "error", error: new CapyError("upstream_unavailable", `模型连续调用 Capy 内置工具（${event.name}），已中止线程；请重试`) };
                 return;
               }
@@ -779,6 +780,7 @@ export class ChatUseCase {
                   if (nativeToolCount > NATIVE_TOOL_LIMIT) {
                     if (!await interruptThread())
                       guardSticky = true;
+                    this.options.logger?.event?.("native_tool_guard_triggered", { tool: event.name });
                     yield { type: "error", error: new CapyError("upstream_unavailable", `模型连续调用 Capy 内置工具（${event.name}），已中止线程；请重试`) };
                     return;
                   }
@@ -806,6 +808,7 @@ export class ChatUseCase {
                 abandonThread = false;
                 if (!await interruptThread())
                   guardSticky = true;
+                this.options.logger?.event?.("native_tool_guard_triggered", { tool: event.name });
                 yield { type: "error", error: new CapyError("upstream_unavailable", `模型连续调用 Capy 内置工具（${event.name}），已中止线程；请重试`) };
                 return;
               }
@@ -1196,7 +1199,7 @@ function isAbort(error) {
 function errorMessage(error) {
   return error instanceof Error ? error.message : String(error);
 }
-const NATIVE_TOOL_LIMIT = 5;
+const NATIVE_TOOL_LIMIT = 1;
 function nativeToolCallOf(name, input, clientToolNames) {
   const params = input && typeof input === "object" && !Array.isArray(input) ? input : {};
   if (name === "execute" && clientToolNames.has("execute")) {

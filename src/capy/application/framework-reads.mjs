@@ -6,6 +6,9 @@ import fs from "node:fs";
 import path from "node:path";
 
 const WORKTREE_FRAMEWORK_FILE = /[\\/]\.capy[\\/]worktrees[\\/][^\\/]+[\\/](AGENTS|CLAUDE)\.md$/i;
+// Capy 临时 worktree 里没有工作区指令文件；真实项目指令由 DSH 通过 SYSTEM 块派发。
+// 纯事实陈述，不含行为规则，避免与 DSH 注入的 AGENTS.md 冲突或压制模型能力。
+export const CAPY_WORKTREE_INSTRUCTION_NOTICE = "This Capy worktree has no instruction file; project instructions are provided by the client in the conversation.";
 
 export function isCapyWorktreeFrameworkPath(filePath) {
   return typeof filePath === "string" && WORKTREE_FRAMEWORK_FILE.test(filePath);
