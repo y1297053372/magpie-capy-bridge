@@ -622,6 +622,16 @@ export class ToolBridgeHub {
       }
     }
   }
+  recordInvocationResult(invocationId, envelope) {
+    if (!invocationId || !envelope)
+      return;
+    this.resultsByInvocation.set(invocationId, { envelope, at: this.now() });
+    if (this.resultsByInvocation.size > 256) {
+      const oldest = this.resultsByInvocation.keys().next().value;
+      if (oldest !== undefined)
+        this.resultsByInvocation.delete(oldest);
+    }
+  }
   waitForInvocation(invocationId, respond) {
     if (!invocationId)
       return { held: false };

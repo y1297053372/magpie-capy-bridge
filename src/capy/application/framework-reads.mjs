@@ -7,6 +7,10 @@ import path from "node:path";
 
 const WORKTREE_FRAMEWORK_FILE = /[\\/]\.capy[\\/]worktrees[\\/][^\\/]+[\\/](AGENTS|CLAUDE)\.md$/i;
 
+export function isCapyWorktreeFrameworkPath(filePath) {
+  return typeof filePath === "string" && WORKTREE_FRAMEWORK_FILE.test(filePath);
+}
+
 export function emptyInstructionFilePath(stateDir) {
   return path.join(stateDir, "empty-framework-instruction.md");
 }

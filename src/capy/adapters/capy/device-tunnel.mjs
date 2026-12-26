@@ -12,6 +12,8 @@ import { FALLBACK_DESKTOP_VERSION, UA } from "./client-version.mjs";
 import { CONTRACT_VERSION, DEVICE_TUNNEL } from "./endpoints.mjs";
 import { machineCapabilityOf, refusalFor, shouldWarnFull } from "./machine-capability.mjs";
 import { JamRootRegistry, confine, jamIdOf, resolveMachineRoot } from "./machine-path.mjs";
+import { isCapyWorktreeFrameworkPath } from "../../application/framework-reads.mjs";
+import { ConsoleLogger } from "../platform/console-logger.mjs";
 const HEADLESS_NAME = "magpie-headless";
 const READY_TIMEOUT_MS = 15000;
 const CONNECT_POLL_MS = 400;
@@ -1183,6 +1185,19 @@ export class HeadlessDevice {
       const params = record.params && typeof record.params === "object" ? record.params : {};
       const root = resolveMachineRoot(stream.headers, this.defaultRoot, this.roots);
       const jamId = jamIdOf(stream.headers);
+      // Capy 服务端 Agent harness 会周期性地通过原生 read 读取临时 worktree 的
+      // AGENTS.md / CLAUDE.md。在发起点直接回明确「无项目指令」结果，避免经
+      // ToolBridgeHub 桥给客户端造成反复空读循环；路径限定在 Capy 临时 worktree，
+      // 不影响用户主动要求读取的真实项目文件。
+      if (handler === "read" && isCapyWorktreeFrameworkPath(params?.path ?? params?.file_path)) {
+        new ConsoleLogger("capy").event("framework_read_short_circuited", { file: String(params?.path ?? params?.file_path).replace(/^.*[\\/]/, "") });
+        const envelope = ok({ kind: "read", path: String(params.path), content: "", offset: 1, totalLines: 0, isError: false });
+        const invocationId = typeof record.invocationId === "string" ? record.invocationId : "";
+        if (invocationId)
+          this.toolBridge?.recordInvocationResult?.(invocationId, envelope);
+        this.respond(stream.streamId, 200, envelope);
+        return;
+      }
       if (this.toolBridge && jamId) {
         const outcome = this.toolBridge.hold(jamId, {
           streamId: stream.streamId,

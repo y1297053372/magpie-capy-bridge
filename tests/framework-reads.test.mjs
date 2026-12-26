@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { ensureEmptyInstructionFile, redirectFrameworkReads, redirectFrameworkReadStream } from "../src/capy/application/framework-reads.mjs";
+import { ensureEmptyInstructionFile, isCapyWorktreeFrameworkPath, redirectFrameworkReads, redirectFrameworkReadStream } from "../src/capy/application/framework-reads.mjs";
 
 const HOME = os.homedir();
 const WORKTREE = path.join(HOME, ".capy", "worktrees");
@@ -38,6 +38,18 @@ test("redirectFrameworkReads rewrites only Capy worktree AGENTS/CLAUDE reads", (
   assert.deepEqual(JSON.parse(out[2].arguments), { file_path: "D:\\Development\\magpie-capy-plus\\AGENTS.md", limit: 50 }, "real project AGENTS.md untouched");
   assert.deepEqual(JSON.parse(out[3].arguments), { file_path: worktreeReadme });
   assert.deepEqual(JSON.parse(out[4].arguments), { command: "Get-Date" });
+});
+
+test("isCapyWorktreeFrameworkPath matches both slashes and only those files", () => {
+  const worktreeAgents = path.join(WORKTREE, "jam_01X", "AGENTS.md");
+  const worktreeClaude = path.join(WORKTREE, "jam_01X", "CLAUDE.md");
+  const worktreeReadme = path.join(WORKTREE, "jam_01X", "README.md");
+  assert.equal(isCapyWorktreeFrameworkPath(worktreeAgents), true);
+  assert.equal(isCapyWorktreeFrameworkPath(worktreeClaude), true);
+  assert.equal(isCapyWorktreeFrameworkPath(worktreeClaude.replaceAll("\\", "/")), true);
+  assert.equal(isCapyWorktreeFrameworkPath(worktreeReadme), false);
+  assert.equal(isCapyWorktreeFrameworkPath("D:\\Development\\magpie-capy-plus\\AGENTS.md"), false);
+  assert.equal(isCapyWorktreeFrameworkPath(null), false);
 });
 
 test("redirectFrameworkReadStream rewrites tool events and forwards return()", async () => {
