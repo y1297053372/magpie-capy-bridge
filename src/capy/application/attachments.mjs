@@ -174,6 +174,16 @@ async function resolvePart(fetchImpl, part, index, signal, limits) {
   }
   throw new CapyError("invalid_request", "附件内容不是 data URL / http(s) URL / base64");
 }
+// DSH 的 read_image 工具结果会在 role:tool 文本之后追加一条合成的 user 消息，
+// 内容为 "Attached image(s) from tool result:" + image_url(data:...)。这张图属于
+// 工具结果回传，应交给工具桥 settle 成 Capy 的 media 结果，而不是当成用户上传附件。
+function isToolImageEcho(message) {
+  if (message?.role !== "user" || !Array.isArray(message.content))
+    return false;
+  const firstText = message.content.find((part) => part?.type === "text" || part?.type === "input_text")?.text ?? "";
+  return /^Attached image\(s\) from tool result:\s*$/u.test(String(firstText).trim());
+}
+
 export async function collectAttachments(messages, options) {
   const limits = limitsOf(options.limits);
   const directFetch = options.directFetch ?? options.fetchImpl;
@@ -181,7 +191,7 @@ export async function collectAttachments(messages, options) {
   const attachments = [];
   let totalBytes = 0;
   for (const message of messages) {
-    if (typeof message.content === "string") {
+    if (typeof message.content === "string" || isToolImageEcho(message)) {
       cleaned.push(message);
       continue;
     }

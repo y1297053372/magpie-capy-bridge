@@ -3,6 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { ChatUseCase } from "../src/capy/application/chat.mjs";
 import { ConversationRegistry } from "../src/capy/application/conversation.mjs";
+import { collectAttachments } from "../src/capy/application/attachments.mjs";
 import path from "node:path";
 import { ToolBridgeHub, buildClientCall, matchClientTool, parseClientTools, wrapPosixForPowerShell, inferToolError, shapeClientResult } from "../src/capy/application/tool-bridge.mjs";
 import { PromptToolBridge } from "../src/capy/application/tools.mjs";
@@ -19,6 +20,7 @@ const session = {
 
 const CLIENT_TOOLS = [
   { type: "function", function: { name: "read", parameters: { type: "object", properties: { file_path: { type: "string" }, offset: { type: "number" }, limit: { type: "number" } }, required: ["file_path"] } } },
+  { type: "function", function: { name: "read_image", parameters: { type: "object", properties: { file_path: { type: "string" } }, required: ["file_path"] } } },
   { type: "function", function: { name: "pwsh", parameters: { type: "object", properties: { description: { type: "string" }, command: { type: "string" }, timeoutMs: { type: "number" }, workdir: { type: "string" } }, required: ["description", "command"] } } },
   { type: "function", function: { name: "edit", parameters: { type: "object", properties: { file_path: { type: "string" }, old_string: { type: "string" }, new_string: { type: "string" } }, required: ["file_path"] } } },
 ];
@@ -283,4 +285,82 @@ test("主轨：held_tool 回传后复用同一 jam 并 settle 结果，最终输
   assert.ok(calls.send.length === 0, "续轮不应重新 sendMessage");
   assert.ok(second.some((e) => e.type === "delta" && e.text.includes("最终答案")));
   assert.equal(hub.hasPending(jamA), false, "工具结果应已 settle 掉挂起调用");
+});
+
+test("主轨：Capy 原生 read 图片映射为 DSH read_image，并回传 Capy media 结果", async () => {
+  const calls = { create: [], send: [], interrupt: [] };
+  const hub = new ToolBridgeHub({ batchMs: 5, waitMs: 2000 });
+  const responses = [];
+  let heldCallId = "";
+  const app = makeApp(calls, (jamId) => {
+    const out = hub.hold(jamId, { handler: "read", params: { path: "D:\\pics\\p248.png", offset: 1, limit: 2000 }, invocationId: "inv_img", respond: (envelope) => responses.push(envelope) });
+    assert.equal(out.held, true);
+    heldCallId = out.callId;
+  });
+  const chat = makeChat({ app, realtime: idleRealtime(), toolBridge: hub, nativeBridgePrimary: true });
+  const events = await collect(chat.stream(session, { model: "m", messages: [{ role: "user", content: "看图" }], tools: CLIENT_TOOLS }, { modelId: "m" }));
+  const toolEvent = events.find((e) => e.type === "tool");
+  assert.ok(toolEvent);
+  assert.equal(toolEvent.calls[0].name, "read_image");
+  assert.deepEqual(JSON.parse(toolEvent.calls[0].arguments), { file_path: "D:\\pics\\p248.png" });
+  assert.equal(hub.settle(calls.create[0].input.jamId, heldCallId, { content: "Read image D:\\pics\\p248.png", images: [{ mediaType: "image/png", data: "iVBORw0KGgo=" }] }), true);
+  assert.equal(responses.length, 1);
+  assert.equal(responses[0].result.kind, "media");
+  assert.equal(responses[0].result.mediaKind, "image");
+  assert.equal(responses[0].result.name, "p248.png");
+  assert.equal(responses[0].result.mediaType, "image/png");
+  assert.equal(responses[0].result.bytes, "iVBORw0KGgo=");
+  assert.equal(responses[0].result.isError, false);
+});
+
+test("主轨：DSH read_image 回传的合成图片消息随工具结果 settle 成 media", async () => {
+  const calls = { create: [], send: [], interrupt: [] };
+  const hub = new ToolBridgeHub({ batchMs: 5, waitMs: 5000 });
+  const conversations = new ConversationRegistry();
+  const responses = [];
+  let subscriptions = 0;
+  const realtime = {
+    async* stream({ onSubscribed }) {
+      subscriptions += 1;
+      onSubscribed?.();
+      if (subscriptions === 1) {
+        await new Promise(() => {});
+        return;
+      }
+      yield { type: "delta", text: "看到了" };
+      yield { type: "done" };
+    },
+  };
+  const app = makeApp(calls, (jamId) => {
+    hub.hold(jamId, { handler: "read", params: { path: "D:\\pics\\page_1.png" }, invocationId: "inv_img2", respond: (envelope) => responses.push(envelope) });
+  });
+  const chat = makeChat({ app, realtime, toolBridge: hub, nativeBridgePrimary: true, conversations });
+  const conversation = { sessionId: "s-img" };
+  const first = await collect(chat.stream(session, { model: "m", messages: [{ role: "user", content: "看图" }], tools: CLIENT_TOOLS }, { modelId: "m", conversation }));
+  const toolEvent = first.find((e) => e.type === "tool");
+  assert.ok(toolEvent);
+  assert.equal(toolEvent.calls[0].name, "read_image");
+  const messages = [
+    { role: "user", content: "看图" },
+    { role: "assistant", toolCalls: toolEvent.calls.map((c) => ({ id: c.id, name: c.name, arguments: c.arguments })) },
+    { role: "tool", toolCallId: toolEvent.calls[0].id, content: "Read image D:\\pics\\page_1.png (100x100)" },
+    { role: "user", content: [{ type: "text", text: "Attached image(s) from tool result:" }, { type: "image_url", url: "data:image/png;base64,QUJD" }] },
+  ];
+  const second = await collect(chat.stream(session, { model: "m", messages, tools: CLIENT_TOOLS }, { modelId: "m", conversation }));
+  assert.equal(calls.create.length, 1, "应复用同一 jam");
+  assert.equal(responses.length, 1);
+  assert.equal(responses[0].result.kind, "media");
+  assert.equal(responses[0].result.bytes, "QUJD");
+  assert.equal(responses[0].result.mediaType, "image/png");
+  assert.ok(second.some((e) => e.type === "delta" && e.text.includes("看到了")));
+});
+
+test("附件预处理不会上传 read_image 的合成图片消息，保留 data URL 供工具桥回传", async () => {
+  const messages = [
+    { role: "tool", toolCallId: "c1", content: "text" },
+    { role: "user", content: [{ type: "text", text: "Attached image(s) from tool result:" }, { type: "image_url", url: "data:image/png;base64,QUJD" }] },
+  ];
+  const prepared = await collectAttachments(messages, { directFetch: async () => { throw new Error("should not fetch"); } });
+  assert.equal(prepared.attachments.length, 0);
+  assert.equal(prepared.messages[1].content[1].url, "data:image/png;base64,QUJD");
 });

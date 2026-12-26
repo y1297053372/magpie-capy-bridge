@@ -184,6 +184,21 @@ function matchClientTool(handler, params, clientTools) {
   return execute ? { tool: execute, kind: "execute" } : null;
 }
 
+const IMAGE_PATH = /\.(?:png|jpe?g|webp|gif)$/iu;
+const IMAGE_TOOL_NAMES = new Set(["read_image", "readimage", "image_read", "view_image"]);
+
+// Capy 原生 read 支持图片（桌面端返回 kind:"media"），而 DSH 的 read 只读文本、
+// 图片必须走 read_image。命中图片扩展名且客户端声明了 read_image 时改走图片工具。
+function matchImageTool(params, clientTools) {
+  const raw = params?.path ?? params?.file_path;
+  if (typeof raw !== "string" || !IMAGE_PATH.test(raw))
+    return null;
+  if (!Array.isArray(clientTools) || clientTools.length === 0)
+    return null;
+  const tool = clientTools.find((item) => IMAGE_TOOL_NAMES.has(normalizeName(item.name)));
+  return tool ? { tool, kind: "image" } : null;
+}
+
 export function rewriteCapyTools(code) {
   return String(code ?? "")
     .replaceAll("tools.capy.bash", "tools.shell")
@@ -302,7 +317,7 @@ function mapClientPath(value, root) {
 
 function buildArguments(handler, params, tool, options = {}) {
   const args = params && typeof params === "object" && !Array.isArray(params) ? params : {};
-  const kind = toolKindOf(handler);
+  const kind = options.kind ?? toolKindOf(handler);
   if (kind === "mcp")
     return args.arguments && typeof args.arguments === "object" && !Array.isArray(args.arguments) ? args.arguments : {};
   if (tool.name === "execute") {
@@ -310,6 +325,9 @@ function buildArguments(handler, params, tool, options = {}) {
     return code ? { code } : null;
   }
   const properties = propertiesOf(tool);
+  if (kind === "image") {
+    return { [pickKey(properties, ARG_KEYS.path, "file_path")]: mapClientPath(args.path ?? args.file_path ?? "", options.root) };
+  }
   if (kind === "run") {
     let command = String(args.command ?? args.cmd ?? args.script ?? "");
     const requestedCwd = args.cwd ?? args.workdir;
@@ -642,7 +660,8 @@ export class ToolBridgeHub {
     const params = invocation?.params && typeof invocation.params === "object" && !Array.isArray(invocation.params) ? invocation.params : {};
     if (!BRIDGEABLE.has(handler))
       return { held: false };
-    const mapped = matchClientTool(handler, params, context.clientTools);
+    const mapped = (handler === "read" || handler === "file_read" ? matchImageTool(params, context.clientTools) : null)
+      ?? matchClientTool(handler, params, context.clientTools);
     if (!mapped) {
       if (context.clientTools.length > 0) {
         const names = context.clientTools.map((tool) => tool.name).join(", ");
@@ -661,7 +680,7 @@ export class ToolBridgeHub {
       return { held: false, refusal: failureResult(`本轮 tool_choice 指定了 ${forced}，不能调用 ${mapped.tool.name}。`) };
     if (context.parallel === false && context.pending.size > 0)
       return { held: false, refusal: failureResult("parallel_tool_calls=false，本轮只发一个调用。") };
-    const built = buildClientCall(handler, params, mapped.tool, { root: typeof invocation?.root === "string" ? invocation.root : "" });
+    const built = buildClientCall(handler, params, mapped.tool, { root: typeof invocation?.root === "string" ? invocation.root : "", kind: mapped.kind });
     if (built.error)
       return { held: false, refusal: failureResult(built.error) };
     const callId = `call_${randomUUID().replaceAll("-", "").slice(0, 24)}`;
@@ -673,6 +692,8 @@ export class ToolBridgeHub {
       streamId: invocation?.streamId,
       handler,
       params,
+      image: mapped.kind === "image",
+      originalPath: String(params?.path ?? params?.file_path ?? ""),
       call,
       respond: invocation?.respond,
       waiters: [],
@@ -756,6 +777,22 @@ export class ToolBridgeHub {
     const pending = this.pendingByCall.get(toolCallId);
     if (!pending || pending.jamId !== jamId)
       return false;
+    if (pending.image) {
+      const images = Array.isArray(result?.images)
+        ? result.images.filter((img) => img && typeof img.data === "string" && img.data)
+        : [];
+      if (images.length > 0 && result?.isError !== true) {
+        const img = images[0];
+        const mediaType = typeof img.mediaType === "string" && img.mediaType ? img.mediaType : "image/png";
+        const ext = mediaType === "image/jpeg" ? ".jpg" : mediaType === "image/webp" ? ".webp" : mediaType === "image/gif" ? ".gif" : ".png";
+        const base = path.basename(String(pending.originalPath || "image")).replace(/\.[^.]+$/u, "") || "image";
+        // Capy 桌面端 read 对图片返回 kind:"media"；bytes 按 schema codec 为 base64 字符串。
+        this.finish(pending, { kind: "media", mediaKind: "image", name: `${base}${ext}`, mediaType, bytes: img.data, isError: false });
+        return true;
+      }
+      this.finish(pending, failureResult(String(result?.content ?? "") || "读取图片失败"));
+      return true;
+    }
     this.finish(pending, shapeClientResult(pending.handler, pending.params, result?.content ?? "", inferToolError(result?.content ?? "", result?.isError === true)));
     return true;
   }

@@ -139,6 +139,29 @@ export class ChatUseCase {
         return [];
       return (messages ?? []).filter((message) => message.role === "tool" && typeof message.toolCallId === "string" && pending.has(message.toolCallId));
     };
+    // DSH 的 read_image 工具结果：role:tool 文本之后跟一条合成的 user 消息
+    // "Attached image(s) from tool result:" + image_url(data:...)。把它识别出来并交回工具桥。
+    const isToolImageEcho = (message) => {
+      if (message?.role !== "user" || !Array.isArray(message.content))
+        return false;
+      const firstText = message.content.find((part) => part?.type === "text" || part?.type === "input_text")?.text ?? "";
+      return /^Attached image\(s\) from tool result:\s*$/u.test(String(firstText).trim());
+    };
+    const toolImagesOf = (messages) => {
+      const out = [];
+      for (const message of messages ?? []) {
+        if (message?.role !== "user" || !Array.isArray(message.content))
+          continue;
+        for (const part of message.content) {
+          if (part?.type !== "image_url" && part?.type !== "input_image" && part?.type !== "image")
+            continue;
+          const match = /^data:(image\/[a-z0-9.+-]+);base64,([\s\S]+)$/iu.exec(typeof part.url === "string" ? part.url : "");
+          if (match)
+            out.push({ mediaType: match[1], data: match[2] });
+        }
+      }
+      return out;
+    };
     const reuseAllowed = Boolean(
       this.options.conversations
       && this.options.reuseEnabled !== false
@@ -628,19 +651,23 @@ export class ChatUseCase {
       if (continuation) {
         await toolBridgeSession.waitSubscribed();
         const newUserText = deltaMessages
-          .filter((message) => message.role === "user")
+          .filter((message) => message.role === "user" && !isToolImageEcho(message))
           .map((message) => textOfContent(message.content).trim())
           .filter(Boolean)
           .join("\n\n");
+        const pendingImages = toolImagesOf(deltaMessages);
         const settled = new Set();
         matchedToolResults.forEach((message, index) => {
           const content = textOfContent(message.content);
           const suffix = index === matchedToolResults.length - 1 && newUserText
             ? `\n\nThe user added a message meanwhile:\n${newUserText}`
             : "";
+          const pending = toolBridgeHub.findByCallId?.(message.toolCallId);
+          const images = pending?.image && pendingImages.length > 0 ? [pendingImages.shift()] : [];
           toolBridgeHub.settle(thread.id, message.toolCallId, {
             content: `${content}${suffix}`,
             isError: message.isError === true,
+            ...images.length > 0 ? { images } : {},
           });
           settled.add(message.toolCallId);
         });
