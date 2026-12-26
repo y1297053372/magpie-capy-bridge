@@ -49,6 +49,7 @@ import { sanitizeMessageUserMessages, sanitizeMessageUserStream, sniffToolPrefix
 import { createProxiedWebSocketClass } from "./src/capy/adapters/platform/proxy-websocket.mjs"
 import { AppFreeModelCache, mergeFreeModelSources } from "./src/capy/application/app-free-models.mjs"
 import { guardRegionRefusalStream } from "./src/capy/application/response-guards.mjs"
+import { clampToolCallStream, clampToolCalls, learnToolLimits } from "./src/capy/application/tool-limits.mjs"
 import { PromptToolBridge } from "./src/capy/application/tools.mjs"
 import { UsageUseCase, withDeviceWindow } from "./src/capy/application/usage.mjs"
 import { accountKey } from "./src/capy/domain/account.mjs"
@@ -831,18 +832,20 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                   }, output.reasoning)
                 }
                 if (wantsTools) {
+                  const toolLimits = learnToolLimits(prepared.messages)
+                  if (toolLimits.size > 0) logger.event("tool_limits_learned", { limits: [...toolLimits] })
                   if (requestBody.stream) {
-                    const streamEvents = sniffToolStream(safeEvents, allowedNames, undefined, () => { run.toolCallDetected = true })
+                    const streamEvents = clampToolCallStream(sniffToolStream(safeEvents, allowedNames, undefined, () => { run.toolCallDetected = true }), toolLimits)
                     return await encodeText(streamEvents)
                   }
                   const sniffed = await sniffToolPrefix(safeEvents, allowedNames, undefined, () => { run.toolCallDetected = true })
                   if (sniffed.kind === "tool") {
                     await enrichUsage()
-                    const calls = sniffed.calls.map((call) => ({
+                    const calls = clampToolCalls(sniffed.calls.map((call) => ({
                       id: typeof call.id === "string" && call.id ? call.id : `call_${ids.ulid()}`,
                       name: call.name,
                       arguments: call.arguments,
-                    }))
+                    })), toolLimits)
                     const completionTokens = estimateTokens(calls.map((call) => `${call.name}${call.arguments}`).join(""))
                     const u = {
                       promptTokens: usageState.promptTokensOverride ?? promptTokens,
