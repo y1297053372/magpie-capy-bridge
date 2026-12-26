@@ -1207,7 +1207,10 @@ export class HeadlessDevice {
       if (handler === "mcp_sync") {
         const requested = Array.isArray(params.servers) ? params.servers : [];
         const context = jamId ? this.toolBridge?.contextOf?.(jamId) : null;
-        const tools = mcpToolsOf(context?.clientTools ?? []);
+        // 只把 Capy 原生工具集之外的 DSH 工具暴露成 MCP 工具，避免与原生 read/bash/write/edit 重复。
+        const nativeNames = new Set(["read", "write", "edit", "apply_patch", "pwsh", "powershell", "bash", "shell", "read_image", "readimage", "execute"]);
+        const extraTools = (context?.clientTools ?? []).filter((tool) => !nativeNames.has(String(tool.name).toLowerCase().replace(/[^a-z0-9]+/gu, "_").replace(/^_+|_+$/gu, "")));
+        const tools = mcpToolsOf(extraTools);
         const envelope = ok({
           kind: "synced",
           servers: requested.map((server) => ({
