@@ -3,12 +3,12 @@ import { CAPY_APP_ORIGIN, CAPY_REALTIME } from "./endpoints.mjs";
 import { UA } from "./client-version.mjs";
 
 const JAM_ONLY_TABLES = ["ledger", "machine", "machine_backing", "mobile_session"];
-const CONNECT_TIMEOUT_MS = 5000;
+const CONNECT_TIMEOUT_MS = 12000;
 const PING_INTERVAL_MS = 15000;
 const PONG_TIMEOUT_MS = 10000;
 const SETTLE_MS = 1500;
 const AUTH_RENEW_FALLBACK_MS = 45000;
-const UNAVAILABLE_BACKOFF_MS = 60000;
+const UNAVAILABLE_BACKOFF_MS = 8000;
 
 export class RealtimeUnavailableError extends Error {
   constructor(message, options = {}) {

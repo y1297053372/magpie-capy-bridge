@@ -280,6 +280,26 @@ function resolveAgainstRoot(value, root) {
   return path.resolve(root, raw);
 }
 
+// Capy 服务端会把过长的工具输出转存到 `<worktree>/~/.capy/tool-outputs/<jam>:<call>.log`。
+// 这个 POSIX 风格文件名里的冒号在 Windows 上非法（mkdir EINVAL）。只对 Capy 自己的
+// tool-outputs 目录做文件名清洗，并把 read/write/edit 映射到同一路径，保证读写一致。
+function sanitizeCapySpoolPath(filePath) {
+  if (process.platform !== "win32" || typeof filePath !== "string")
+    return filePath;
+  if (!/[\\/]\.capy[\\/]tool-outputs[\\/]/iu.test(filePath))
+    return filePath;
+  const cut = Math.max(filePath.lastIndexOf("\\"), filePath.lastIndexOf("/"));
+  if (cut < 0)
+    return filePath;
+  const dir = filePath.slice(0, cut + 1);
+  const base = filePath.slice(cut + 1).replaceAll(":", "_");
+  return dir + base;
+}
+
+function mapClientPath(value, root) {
+  return sanitizeCapySpoolPath(resolveAgainstRoot(String(value ?? ""), root));
+}
+
 function buildArguments(handler, params, tool, options = {}) {
   const args = params && typeof params === "object" && !Array.isArray(params) ? params : {};
   const kind = toolKindOf(handler);
@@ -323,7 +343,7 @@ function buildArguments(handler, params, tool, options = {}) {
     return out;
   }
   if (kind === "read") {
-    const out = { [pickKey(properties, ARG_KEYS.path, "path")]: resolveAgainstRoot(String(args.path ?? args.file_path ?? ""), options.root) };
+    const out = { [pickKey(properties, ARG_KEYS.path, "path")]: mapClientPath(args.path ?? args.file_path ?? "", options.root) };
     if (typeof args.offset === "number")
       out[pickKey(properties, ARG_KEYS.offset, "offset")] = args.offset;
     if (typeof args.limit === "number")
@@ -332,13 +352,13 @@ function buildArguments(handler, params, tool, options = {}) {
   }
   if (kind === "write") {
     return {
-      [pickKey(properties, ARG_KEYS.path, "path")]: resolveAgainstRoot(String(args.path ?? args.file_path ?? ""), options.root),
+      [pickKey(properties, ARG_KEYS.path, "path")]: mapClientPath(args.path ?? args.file_path ?? "", options.root),
       [pickKey(properties, ARG_KEYS.content, "content")]: String(args.content ?? "")
     };
   }
   if (kind === "edit") {
     const out = {
-      [pickKey(properties, ARG_KEYS.path, "path")]: resolveAgainstRoot(String(args.path ?? args.file_path ?? ""), options.root),
+      [pickKey(properties, ARG_KEYS.path, "path")]: mapClientPath(args.path ?? args.file_path ?? "", options.root),
       [pickKey(properties, ARG_KEYS.old, "old_string")]: String(args.oldString ?? args.old_string ?? args.old_text ?? args.oldText ?? ""),
       [pickKey(properties, ARG_KEYS.new, "new_string")]: String(args.newString ?? args.new_string ?? args.new_text ?? args.newText ?? "")
     };

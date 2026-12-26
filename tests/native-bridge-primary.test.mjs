@@ -223,6 +223,30 @@ test("主轨：pwsh 必填 description 透传/缺失合成，timeoutSeconds 换�
   assert.equal(millis.timeoutMs, 30000);
 });
 
+test("主轨：Capy 内部 tool-outputs 路径在 Windows 上清洗非法冒号，读写一致", () => {
+  const tools = parseClientTools([{ type: "function", function: { name: "write", parameters: { type: "object", properties: { file_path: { type: "string" }, content: { type: "string" } }, required: ["file_path", "content"] } } }]);
+  const raw = "C:\\Users\\x\\.capy\\worktrees\\jam_1\\~\\.capy\\tool-outputs\\jam_1:call_2.log";
+  const built = buildClientCall("write", { path: raw, content: "log" }, tools[0], { root: "C:\\Users\\x\\.capy\\worktrees\\jam_1" });
+  const args = JSON.parse(built.call.arguments);
+  if (process.platform === "win32")
+    assert.equal(args.file_path, raw.replace("jam_1:call_2.log", "jam_1_call_2.log"));
+  else
+    assert.equal(args.file_path, raw);
+  assert.equal(args.content, "log");
+});
+
+test("主轨：DSH 原生桥在实时通道暂不可用时返回可重试错误，而不是回退 JSON 信封", async () => {
+  const calls = { create: [], send: [], interrupt: [] };
+  const hub = new ToolBridgeHub({ batchMs: 5, waitMs: 1000 });
+  const realtime = { isAvailable: () => false, async* stream() { yield { type: "done" }; } };
+  const chat = makeChat({ app: makeApp(calls), realtime, toolBridge: hub, nativeBridgePrimary: true });
+  await assert.rejects(
+    () => collect(chat.stream(session, { model: "m", messages: [{ role: "user", content: "hi" }], tools: CLIENT_TOOLS }, { modelId: "m" })),
+    (error) => error?.kind === "upstream_unavailable" && /实时通道暂时不可用/.test(error.message)
+  );
+  assert.equal(calls.create.length, 0);
+});
+
 test("主轨：held_tool 回传后复用同一 jam 并 settle 结果，最终输出答案", async () => {
   const calls = { create: [], send: [], interrupt: [] };
   const hub = new ToolBridgeHub({ batchMs: 5, waitMs: 5000 });

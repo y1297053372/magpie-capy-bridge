@@ -110,17 +110,21 @@ export class ChatUseCase {
     const realtimeAvailable = Boolean(realtimeClient)
       && (typeof realtimeClient.isAvailable !== "function" || realtimeClient.isAvailable());
     const toolBridgeHub = this.options.toolBridge;
+    const clientTools = parseClientTools(request.tools ?? []);
+    const clientToolNames = new Set(clientTools.map((tool) => tool.name));
+    const toolBridge = clientToolNames.size > 0;
     // 原生工具桥作为主轨：Capy 使用自己的原生工具，由设备隧道 -> ToolBridgeHub.hold()
     // 映射成客户端工具调用；不再把客户端工具表以 JSON 信封提示词注入，避免两套工具协议竞争。
-    // realtime 不可用时 hold() 无法接住事件，自动退回 JSON 信封模式。
-    const nativeBridgePrimary = this.options.nativeBridgePrimary !== false && Boolean(toolBridgeHub) && realtimeAvailable;
+    const nativeBridgeWanted = this.options.nativeBridgePrimary !== false && Boolean(toolBridgeHub) && toolBridge;
+    // DSH 专用打磨：realtime 暂时不可用时不再静默切换到旧 JSON 信封模式（会把已有原生工具
+    // 历史的线程带偏、输出混杂信封）；返回可重试错误，等实时通道恢复后继续原生桥主轨。
+    if (nativeBridgeWanted && realtimeClient && !realtimeAvailable)
+      throw new CapyError("upstream_unavailable", "Capy 实时通道暂时不可用，请稍后重试");
+    const nativeBridgePrimary = nativeBridgeWanted && realtimeAvailable;
     const toolInstruction = !nativeBridgePrimary && this.options.toolsEnabled
       ? this.options.tools.instruction(request.tools ?? [], request.toolChoice, request.parallelToolCalls !== false)
       : "";
-    const clientTools = parseClientTools(request.tools ?? []);
     const toolHash = toolInstruction ? hashMessages([{ role: "system", content: toolInstruction }]) : "";
-    const clientToolNames = new Set(clientTools.map((tool) => tool.name));
-    const toolBridge = clientToolNames.size > 0;
     const nativeToolGuard = this.options.nativeToolGuard;
     const nativeToolBlockReason = !toolBridge
       ? ""
