@@ -150,11 +150,17 @@ function encodeReasoningDelta(meta, text) {
 function usageOf(usage) {
   const promptTokens = Math.max(0, usage?.promptTokensOverride ?? usage?.promptTokens ?? 0);
   const completionTokens = Math.max(0, usage?.completionTokensOverride ?? usage?.completionTokens ?? 0);
+  const promptDetails = {};
+  if (Number.isFinite(usage?.cachedTokens))
+    promptDetails.cached_tokens = Math.max(0, usage.cachedTokens);
+  if (Number.isFinite(usage?.cacheWriteTokens))
+    promptDetails.cache_write_tokens = Math.max(0, usage.cacheWriteTokens);
   return {
     prompt_tokens: promptTokens,
     completion_tokens: completionTokens,
     total_tokens: promptTokens + completionTokens,
-    ...Number.isFinite(usage?.cachedTokens) ? { prompt_tokens_details: { cached_tokens: Math.max(0, usage.cachedTokens) } } : {}
+    ...Object.keys(promptDetails).length > 0 ? { prompt_tokens_details: promptDetails } : {},
+    ...Number.isFinite(usage?.reasoningTokens) ? { completion_tokens_details: { reasoning_tokens: Math.max(0, usage.reasoningTokens) } } : {}
   };
 }
 function encodeUsageChunk(meta, usage) {
@@ -216,7 +222,7 @@ export function encodeToolCallStream(meta, calls, usage) {
     }
   });
 }
-export function encodeCompletion(id, model, created, text, usage, reasoning = "") {
+export function encodeCompletion(id, model, created, text, usage, reasoning = "", finishReason = "stop") {
   return new Response(JSON.stringify({
     id,
     object: "chat.completion",
@@ -229,7 +235,7 @@ export function encodeCompletion(id, model, created, text, usage, reasoning = ""
         content: text,
         ...reasoning ? { reasoning_content: reasoning } : {}
       },
-      finish_reason: "stop"
+      finish_reason: finishReason === "length" ? "length" : "stop"
     }],
     usage: usageOf(usage)
   }), { status: 200, headers: { "content-type": "application/json; charset=utf-8" } });
@@ -276,6 +282,7 @@ export function encodeChatStream(events, meta, usage, onCancel) {
   let emitted = false;
   let text = "";
   let toolText = "";
+  let finishReason = "stop";
   const closeUpstream = async () => {
     try {
       await iterator.return?.(undefined);
@@ -299,7 +306,7 @@ export function encodeChatStream(events, meta, usage, onCancel) {
       const finish = async () => {
         if (closed)
           return;
-        push(encodeChunk(meta, {}, "stop"));
+        push(encodeChunk(meta, {}, finishReason));
         if (usage) {
           push(encodeUsageChunk(meta, {
             ...usage,
@@ -395,6 +402,8 @@ export function encodeChatStream(events, meta, usage, onCancel) {
           return;
         }
         if (event.type === "done") {
+          if (event.finishReason === "length")
+            finishReason = "length";
           await finish();
           return;
         }

@@ -187,7 +187,7 @@
   - `delta.type === "run-end"`：`done`/`idle` 正常结束；`failed` 触发 `jamFailure` 读取线程详情与事件。
   - `delta.type === "turn-end"`：`settled` 在 `settleMs`（默认 1500ms）后结束；`aborted` 报错。
 - 心跳：15 秒 `ping`，10 秒内未收到 `pong` 判定不可用；JWT 过期前 5 秒通过 `refreshToken` 续期并重发 `auth`。
-- 回退：realtime 在产出文本前失败（连接失败、认证失败、提前关闭、心跳超时）或未产出文本就 `done` 时回退公共 API SSE；已产出文本后断开直接报错并中断线程，不重复输出。连接失败后退避 8 秒（固定退避，待后续改为分类退避）。
+- 回退：realtime 在产出文本前失败（连接失败、认证失败、提前关闭、心跳超时）或未产出文本就 `done` 时回退公共 API SSE；已产出文本后断开直接报错并中断线程，不重复输出。连续失败按指数退避：8s → 16s → 32s … 封顶 5 分钟；成功收到 `subscribed`/`pong`/有效数据即清零，下一次失败重新从 8s 起算。
 - 流式与首字延迟：带工具嗅探时 `reasoning` 事件立即产出，不再等正文或工具判定；非工具 JSON 文本在首键不是 `tool_calls` 时立即透传；工具调用在 reasoning 之后以 `tool` 事件进入同一 SSE 流（Chat Completions 发 `tool_calls`，Responses 发 `function_call` 输出项）。整轮只有 `reasoning`、随后收到 `empty reply`（或 `done`/`failed`）时，把已累计的思考文本作为 `delta`（带 `fallback: true`）回落输出，工具嗅探与 `message_user` 清洗不会把它误判成工具信封；已有正文或工具调用时不触发；错误回落时线程标记 `needsProbe`，下次复用前先探测。收到 `native_tool` 时不触发思考回落：设备工具由 hold/settle 工具桥挂起并转成客户端 `tool` 事件，同一 jam 续轮；`execute` 忽略外层调用、由其内部设备调用触发 hold；非设备工具延迟 150ms 回退转换并遵守 `tool_choice`，连续 5 次原生工具调用则中止当前轮次并报错，保留线程映射并标记 `needsProbe`，重试复用同一线程。SSE 响应带 `cache-control: no-cache, no-transform` 与 `x-accel-buffering: no`。新建线程时 realtime 连接与 `getJam` 检查并行启动；登录/模型列表时后台预热模型目录。取消路径：请求中止或响应流取消时调用 `chat.cancel` / `interruptJam`；`chat.stream` 收尾使用独立的 5 秒超时信号，不复用已中止的 `run.signal`；线程创建后若 `run.signal.aborted` 为真会立即 `interrupt` 并抛出 `AbortError`；`onThread` 记住取消标记，覆盖 `createJam` 返回前已取消的竞态。
 - 开关：`MAGPIE_CAPY_REALTIME=0` 或构造参数 `realtime: false` 可关闭 realtime，直接走公共 SSE。
 
@@ -231,11 +231,24 @@
 
 ## 6. 模型与额度
 
-- 静态快照 62 条，另加两条免费广告模型 `zai/glm-5.3-flash-ads`、`deepseek/deepseek-v4.1-flash-ads`。
-- 免费模型只按厂商声明：`particle/particle-1`、`zai/glm-5.3-flash-ads`、`deepseek/deepseek-v4.1-flash-ads`；不从 rate 反推。
-- `provider.models` 每条模型写全 `capabilities.input` 五个布尔、`capabilities.output` 五个布尔、`toolcall`、`attachment`、`reasoning`、`temperature: false`、`interleaved: false`、`modalities`、`variants`；`free` 仅在 true 时写；`limit` 不猜上下文。
+- 模型目录完全来自实时接口，不内置任何静态模型表：公共 `GET /api/v1/models`（返回 `billing`：`Free`/`Capy API`、`reasoningModes`）+ 登录后 `GET /app/models?orgId=`（返回 `efforts`、`limits.context/output`、`pricing`、`ads`、`byok`、`unavailable` 等）并合并 `/orgs/{org}/models/routing` 的免费 `-ads` 发现；同一 id 取并集（推理档并集、上限优先取 app 的 `limits`、`free`/`ads` 取并集），app 独有模型追加到末尾。
+- 免费判定只按实时数据：公共目录 `billing === "Free"`，或 app 明确一方零消耗（`auth=capy`、非 `byok`、非不可用、`pricing` 非空且各项为 0）；app 明确收费/byok 的模型不会被 routing 再标免费；不再有硬编码免费名单。
+- 最近一次成功获取并合并的目录快照写入 `stateDir()/model-catalog.json`，只用于未登录时 `config().models` 的初始声明与实时接口临时不可用时的兜底；全新状态目录在首次登录拉取前模型表为空。`CatalogUseCase` 对同账号并发请求做 inflight 去重，内存缓存 10 分钟；app 目录缓存 5 分钟。
+- 多模态能力：实时接口不提供图片/PDF 能力字段，只有经过实测验证的图片输入模型在 `VERIFIED_INPUT_CAPABILITIES` 中标注，其余模型按纯文本处理不虚报；上下文/输出上限来自实时 `limits`，未知则不填（`limit.context` 回落 128000）。
+- `provider.models` 每条模型写全 `capabilities.input` 五个布尔、`capabilities.output` 五个布尔、`toolcall`、`attachment`、`reasoning`、`temperature: false`、`interleaved: false`、`modalities`、`variants`；`free` 仅在 true 时写。
 - 额度窗口：余额（无限/可用/已用尽/未知）、Token（附加）、无头设备（附加）。`resetsAt` 统一转 ISO；`aside` 窗口不写 `amount`/`limit`。
 - 签到：Capy 无每日签到，`checkin` 返回 `outcome: "inactive"`。
+
+### 请求参数处理（0.4.2）
+
+- `max_tokens` / `max_completion_tokens`（Responses 为 `max_output_tokens`）转为本地近似输出上限：按 `estimateTokens` 口径截断文本，chat 返回 `finish_reason: "length"`，Responses 返回 `status: "incomplete"` 与 `incomplete_details.reason: "max_output_tokens"`；工具调用与推理事件不参与文本截断。
+- `stop` 为本地文本停止序列：跨分片匹配，命中即截断并 `finish_reason: "stop"`；最多 16 个、单个不超过 256 字符。
+- `response_format`（Responses 为 `text.format`）的 `json_object` / `json_schema` 转为提示词约束，schema 原样注入；`text` 类型无操作。
+- `n>1`、`logprobs` / `top_logprobs`、`logit_bias`、`seed`、非默认的 `temperature` / `top_p` / `presence_penalty` / `frequency_penalty` 明确返回 400 `invalid_request`，不再静默丢弃；默认值与 `user` 接受为无操作。
+- 主轨 `tool_choice`：`required` 与指定工具名会向提示词追加简短约束，并在流结束校验——只返回文本时以 `invalid_request` 错误收尾；`none` 禁止调用；指定工具名时 `ToolBridgeHub.hold()` 拒绝其他桥接工具。
+- 附件投递：`collectAttachments` 为每个附件记录 `messageIndex` 与内容 `sha256`；上传按「同账号 + 内容指纹」做 30 分钟 / 256 条 LRU 去重，相同内容复用 `fileId` 不再重复上传。新线程首条消息带上全部附件，复用线程只把本轮新增消息（delta）里的附件挂到 `sendMessage`，历史图片保留在 Capy 线程上下文中不再重复挂载。
+- 工具路径：`apply_patch` 补丁内 `*** Add File` / `*** Update File` / `*** Delete File` / `*** Move to` 的相对路径按 Capy worktree 根解析为绝对路径，绝对路径原样保留。
+- usage：realtime `step-finish`/`finish` 的 usage 额外解析 `cacheWriteTokens`（兼容 `cacheWriteInputTokens`、`cache_creation_input_tokens`、`cache_write_tokens`、`cacheWrite` 等命名）并累计 `reasoningTokens`；Chat Completions 输出 `prompt_tokens_details.cache_write_tokens` 与 `completion_tokens_details.reasoning_tokens`，Responses 输出 `input_tokens_details.cached_tokens` / `cache_write_tokens` 与 `output_tokens_details.reasoning_tokens`。
 
 ## 7. 错误映射
 

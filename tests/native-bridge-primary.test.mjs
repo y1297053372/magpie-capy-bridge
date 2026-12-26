@@ -474,3 +474,107 @@ test("主轨：DSH 独有工具与 MCP 工具都通过 JSON 信封回退提示�
   assert.match(prompt, /记录待办并查 GitHub 用户/);
   assert.doesNotMatch(prompt, /可用工具：read；/, "原生已桥接工具不应重复列进额外工具表");
 });
+
+test("主轨 tool_choice：required 时提示词带强制指令；只回文本则以错误收尾而不是 done", async () => {
+  const calls = { create: [], send: [], interrupt: [] };
+  const hub = new ToolBridgeHub({ batchMs: 5, waitMs: 1000 });
+  const realtime = {
+    async* stream() {
+      yield { type: "delta", text: "只想聊天" };
+      yield { type: "done" };
+    },
+  };
+  const chat = makeChat({ app: makeApp(calls), realtime, toolBridge: hub, nativeBridgePrimary: true });
+  const events = await collect(chat.stream(session, { model: "m", messages: [{ role: "user", content: "hi" }], tools: CLIENT_TOOLS, toolChoice: "required" }, { modelId: "m" }));
+  const prompt = calls.create[0].input.message;
+  assert.match(prompt, /tool_choice=required/);
+  assert.doesNotMatch(prompt, /TOOL BRIDGE MODE/);
+  const last = events[events.length - 1];
+  assert.equal(last.type, "error");
+  assert.match(last.error.message, /tool_choice=required/);
+  assert.equal(events.some((e) => e.type === "done"), false);
+});
+
+test("主轨 tool_choice：指定工具名时提示词点名该工具；只回文本则报错", async () => {
+  const calls = { create: [], send: [], interrupt: [] };
+  const hub = new ToolBridgeHub({ batchMs: 5, waitMs: 1000 });
+  const realtime = {
+    async* stream() {
+      yield { type: "delta", text: "ok" };
+      yield { type: "done" };
+    },
+  };
+  const chat = makeChat({ app: makeApp(calls), realtime, toolBridge: hub, nativeBridgePrimary: true });
+  const events = await collect(chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi" }],
+    tools: CLIENT_TOOLS,
+    toolChoice: { type: "function", function: { name: "pwsh" } },
+  }, { modelId: "m" }));
+  assert.match(calls.create[0].input.message, /"pwsh"/);
+  const last = events[events.length - 1];
+  assert.equal(last.type, "error");
+  assert.match(last.error.message, /"pwsh"/);
+});
+
+test("主轨 tool_choice：required 下模型真的调用了桥接工具则正常产出 tool 事件", async () => {
+  const calls = { create: [], send: [], interrupt: [] };
+  const hub = new ToolBridgeHub({ batchMs: 5, waitMs: 1000 });
+  let held = null;
+  const app = makeApp(calls, (jamId) => {
+    held = hub.hold(jamId, { invocationId: "inv_req", handler: "bash", params: { command: "ls" } });
+  });
+  const realtime = {
+    async* stream() {
+      yield { type: "delta", text: "先看目录" };
+      yield { type: "done" };
+    },
+  };
+  const chat = makeChat({ app, realtime, toolBridge: hub, nativeBridgePrimary: true });
+  const events = await collect(chat.stream(session, { model: "m", messages: [{ role: "user", content: "hi" }], tools: CLIENT_TOOLS, toolChoice: "required" }, { modelId: "m" }));
+  assert.equal(held.held, true);
+  assert.equal(events.some((e) => e.type === "tool"), true);
+  assert.equal(events.some((e) => e.type === "error"), false);
+});
+
+test("主轨 tool_choice：指定工具名时 hold 拒绝其他工具", async () => {
+  const calls = { create: [], send: [], interrupt: [] };
+  const hub = new ToolBridgeHub({ batchMs: 5, waitMs: 1000 });
+  let held = null;
+  const app = makeApp(calls, (jamId) => {
+    held = hub.hold(jamId, { invocationId: "inv_wrong", handler: "bash", params: { command: "ls" } });
+  });
+  const realtime = {
+    async* stream() {
+      yield { type: "delta", text: "ok" };
+      yield { type: "done" };
+    },
+  };
+  const chat = makeChat({ app, realtime, toolBridge: hub, nativeBridgePrimary: true });
+  const events = await collect(chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi" }],
+    tools: CLIENT_TOOLS,
+    toolChoice: { type: "function", function: { name: "edit" } },
+  }, { modelId: "m" }));
+  assert.equal(held.held, false);
+  assert.match(held.refusal.message, /tool_choice 指定了 edit/);
+  assert.equal(events.some((e) => e.type === "tool"), false);
+  assert.equal(events[events.length - 1].type, "error");
+});
+
+test("主轨 tool_choice：none 时提示词禁止调用工具，正常文本回答不受影响", async () => {
+  const calls = { create: [], send: [], interrupt: [] };
+  const hub = new ToolBridgeHub({ batchMs: 5, waitMs: 1000 });
+  const realtime = {
+    async* stream() {
+      yield { type: "delta", text: "直接回答" };
+      yield { type: "done" };
+    },
+  };
+  const chat = makeChat({ app: makeApp(calls), realtime, toolBridge: hub, nativeBridgePrimary: true });
+  const events = await collect(chat.stream(session, { model: "m", messages: [{ role: "user", content: "hi" }], tools: CLIENT_TOOLS, toolChoice: "none" }, { modelId: "m" }));
+  assert.match(calls.create[0].input.message, /tool_choice=none/);
+  assert.deepEqual(events.map((e) => e.type), ["delta", "done"]);
+});
+

@@ -6,11 +6,12 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 
 import {
   buildClientCall,
   forcedToolName,
+  rewritePatchPaths,
   matchClientTool,
   mcpToolsOf,
   parseClientTools,
@@ -805,3 +806,33 @@ test("ToolBridgeHub 持久化客户端工具表：重载后 latestClientTools �
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test("apply_patch 相对路径按 Capy worktree 根解析；绝对路径原样保留；Move to 同步改写", () => {
+  const root = process.platform === "win32" ? "C:\\work\\repo" : "/work/repo";
+  const patchText = [
+    "*** Begin Patch",
+    "*** Update File: src/a.js",
+    "@@",
+    "-old",
+    "+new",
+    "*** Add File: docs/b.md",
+    "+hello",
+    "*** Delete File: " + (process.platform === "win32" ? "C:\\work\\repo\\tmp\\c.txt" : "/work/repo/tmp/c.txt"),
+    "*** Update File: old/name.txt",
+    "*** Move to: new/name.txt",
+    "*** End Patch",
+  ].join("\n");
+  const patch = buildClientCall("apply_patch", { patch: patchText }, parseClientTools([patchTool])[0], { root });
+  const out = JSON.parse(patch.call.arguments).patch;
+  assert.match(out, new RegExp("\\*\\*\\* Update File: " + resolve(root, "src/a.js").replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")));
+  assert.match(out, /\*\*\* Add File: .*docs[\\/]b\.md/u);
+  assert.match(out, /\*\*\* Move to: .*new[\\/]name\.txt/u);
+  assert.match(out, /\*\*\* Delete File: .*tmp[\\/]c\.txt/u);
+  assert.equal(out.includes("*** Update File: src/a.js"), false, "相对路径不应原样留给客户端 cwd 解析");
+});
+
+test("apply_patch 无 root 时保持补丁文本不变", () => {
+  const patchText = "*** Begin Patch\n*** Update File: src/a.js\n@@\n+x\n*** End Patch";
+  const patch = buildClientCall("apply_patch", { patchText }, parseClientTools([patchTool])[0], {});
+  assert.equal(JSON.parse(patch.call.arguments).patch, patchText);
+});

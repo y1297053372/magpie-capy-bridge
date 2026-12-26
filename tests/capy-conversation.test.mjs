@@ -1107,3 +1107,60 @@ test("ChatUseCase：原生工具后流报错保留映射，重试复用同一线
   assert.equal(calls.send.length, 1);
   assert.equal(calls.send[0].jamId, "jam_1");
 });
+
+test("附件按消息归属投递：新建线程发送全部附件，复用线程只发送本轮新增消息的附件", async () => {
+  const { app, calls } = makeApp();
+  const realtime = makeRealtime();
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  const { chat } = makeChat({ app, realtime, conversations });
+  const oldFile = { fileId: "f_old", name: "old.png", mediaType: "image/png", sizeBytes: 4 };
+  const newFile = { fileId: "f_new", name: "new.png", mediaType: "image/png", sizeBytes: 5 };
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi [图片: old.png]" }],
+  }, {
+    modelId: "m",
+    conversation: { sessionId: "s1" },
+    fileEntries: [{ messageIndex: 0, file: oldFile }],
+  }));
+  assert.equal(calls.create.length, 1);
+  assert.deepEqual(calls.create[0].input.files, [oldFile], "新线程首条消息要带上全部附件");
+
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [
+      { role: "user", content: "hi [图片: old.png]" },
+      { role: "assistant", content: "ok" },
+      { role: "user", content: "again [图片: new.png]" },
+    ],
+  }, {
+    modelId: "m",
+    conversation: { sessionId: "s1" },
+    fileEntries: [{ messageIndex: 0, file: oldFile }, { messageIndex: 2, file: newFile }],
+  }));
+  assert.equal(calls.create.length, 1);
+  assert.equal(calls.send.length, 1);
+  assert.deepEqual(calls.send[0].input.files, [newFile], "复用线程只应投递本轮新增消息的附件");
+});
+
+test("附件按消息归属投递：复用线程本轮没有新附件时不传 files", async () => {
+  const { app, calls } = makeApp();
+  const realtime = makeRealtime();
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  const { chat } = makeChat({ app, realtime, conversations });
+  const oldFile = { fileId: "f_old", name: "old.png", mediaType: "image/png", sizeBytes: 4 };
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi [图片: old.png]" }],
+  }, { modelId: "m", conversation: { sessionId: "s1" }, fileEntries: [{ messageIndex: 0, file: oldFile }] }));
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [
+      { role: "user", content: "hi [图片: old.png]" },
+      { role: "assistant", content: "ok" },
+      { role: "user", content: "just text" },
+    ],
+  }, { modelId: "m", conversation: { sessionId: "s1" }, fileEntries: [{ messageIndex: 0, file: oldFile }] }));
+  assert.equal(calls.send.length, 1);
+  assert.equal(calls.send[0].input.files, undefined);
+});

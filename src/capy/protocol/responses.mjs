@@ -234,15 +234,21 @@ function responsesUsage(usage) {
   const input = Math.max(0, usage?.promptTokensOverride ?? usage?.promptTokens ?? 0);
   const output = Math.max(0, usage?.completionTokensOverride ?? usage?.completionTokens ?? 0);
   const reasoning = Math.max(0, usage?.reasoningTokens ?? 0);
+  const inputDetails = {};
+  if (Number.isFinite(usage?.cachedTokens))
+    inputDetails.cached_tokens = Math.max(0, usage.cachedTokens);
+  if (Number.isFinite(usage?.cacheWriteTokens))
+    inputDetails.cache_write_tokens = Math.max(0, usage.cacheWriteTokens);
   return {
     input_tokens: input,
     output_tokens: output,
     total_tokens: input + output,
     output_tokens_details: { reasoning_tokens: reasoning },
+    ...Object.keys(inputDetails).length > 0 ? { input_tokens_details: inputDetails } : {},
   };
 }
 
-function responseBody(meta, status, output, usage, error) {
+function responseBody(meta, status, output, usage, error, extra) {
   return {
     id: meta.id,
     object: "response",
@@ -252,6 +258,7 @@ function responseBody(meta, status, output, usage, error) {
     output,
     ...usage ? { usage } : {},
     ...error ? { error } : {},
+    ...extra ? extra : {},
   };
 }
 
@@ -285,7 +292,7 @@ function functionCallItem(id, call, status = "completed", argumentsText = call.a
   };
 }
 
-export function encodeResponsesCompletion({ id, model, createdAt, text = "", reasoning = "", calls = [], usage }) {
+export function encodeResponsesCompletion({ id, model, createdAt, text = "", reasoning = "", calls = [], usage, finishReason = "stop" }) {
   const output = [];
   if (reasoning)
     output.push(reasoningItem(`rs_${id}`, reasoning));
@@ -293,7 +300,8 @@ export function encodeResponsesCompletion({ id, model, createdAt, text = "", rea
   calls.forEach((call, index) => {
     output.push(functionCallItem(`fc_${id}_${index}`, call));
   });
-  return new Response(JSON.stringify(responseBody({ id, model, created: createdAt }, "completed", output, responsesUsage(usage))), {
+  const incomplete = finishReason === "length";
+  return new Response(JSON.stringify(responseBody({ id, model, created: createdAt }, incomplete ? "incomplete" : "completed", output, responsesUsage(usage), undefined, incomplete ? { incomplete_details: { reason: "max_output_tokens" } } : undefined)), {
     status: 200,
     headers: { "content-type": "application/json; charset=utf-8" },
   });
@@ -381,7 +389,7 @@ export function encodeResponsesStream(events, meta, usage, onCancel) {
           part: { type: "output_text", text: "", annotations: [] },
         });
       };
-      const finish = async () => {
+      const finish = async (finishReason = "stop") => {
         if (closed)
           return;
         sendCreated();
@@ -437,13 +445,14 @@ export function encodeResponsesStream(events, meta, usage, onCancel) {
         const textTokens = usage?.estimateCompletionTokens ? usage.estimateCompletionTokens(text + toolText) : 0;
         const reasoningTokens = usage?.estimateCompletionTokens ? usage.estimateCompletionTokens(reasoningText) : 0;
         const completionTokens = usage?.completionTokensOverride ?? usage?.completionTokens ?? textTokens + reasoningTokens;
-        push("response.completed", {
-          type: "response.completed",
-          response: responseBody(meta, "completed", output.filter(Boolean), responsesUsage({
+        const incomplete = finishReason === "length";
+        push(incomplete ? "response.incomplete" : "response.completed", {
+          type: incomplete ? "response.incomplete" : "response.completed",
+          response: responseBody(meta, incomplete ? "incomplete" : "completed", output.filter(Boolean), responsesUsage({
             ...usage,
             completionTokens,
             reasoningTokens: usage?.reasoningTokens ?? reasoningTokens,
-          })),
+          }), undefined, incomplete ? { incomplete_details: { reason: "max_output_tokens" } } : undefined),
         });
         closed = true;
         controller.close();
@@ -566,7 +575,7 @@ export function encodeResponsesStream(events, meta, usage, onCancel) {
           return;
         }
         if (event.type === "done") {
-          await finish();
+          await finish(event.finishReason);
           return;
         }
       }

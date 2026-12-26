@@ -21,6 +21,15 @@
 - DSH 独有工具（glob/grep/todo/skill/web_search 等）优先走已注册的 `dsh__*` 原生 MCP 工具；仅当 MCP 尚未注册/不可用时才退回客户端工具 JSON 信封；未桥接原生工具仍会触发熔断。
 - MCP 原生化第一步：设备隧道实现 `mcp_sync`，把 DSH 客户端工具表投影成 MCP `tools/list`（name/description/inputSchema）回报给 Capy；`mcp_call` 兼容 `serverKey` 前缀命名并映射回 DSH 同名工具，DSH 工具可像 Capy 原生 MCP 工具一样被模型调用（需在 Capy 项目 MCP 设置中登记一个 server 条目触发云端下发）。
 - 模型能力改为按已验证元数据声明：1214 声明图片与 1M 上下文、PDF 不再虚报；未知模型默认 128K 上下文、不假装多模态。
+- 模型目录改为完全实时获取：删除 62 条静态模型快照与硬编码免费/能力表，公共 /api/v1/models（billing/reasoningModes）与登录后的 /app/models（efforts/limits/pricing/ads）合并并叠加 routing 免费发现；免费只按实时 illing === "Free" 或 app 一方零消耗定价判定，app 明确收费/byok 的模型不再被洗白；最近一次成功目录落盘 model-catalog.json 仅作未登录初始声明与接口临时不可用兜底；仅保留两个实测支持图片的模型能力标记，其余按纯文本。
+- 主轨 	ool_choice：equired 与指定工具名向提示词追加简短约束，并在流结束时校验（只返回文本则以 invalid_request 报错）；
+one 禁止调用；指定工具名时桥拒绝其他工具。
+- 请求参数不再静默丢弃：max_tokens/max_completion_tokens/max_output_tokens 做本地近似输出上限（inish_reason: "length" / Responses incomplete）；stop 本地跨分片截断；esponse_format 的 json_object/json_schema 转提示词约束；
+>1、logprobs、logit_bias、seed、非默认采样参数明确 400。
+- 附件不再每轮重复上传：按内容 sha256 做 30 分钟/256 条 LRU 上传去重；新线程带全部附件，复用线程只把本轮新增消息的附件挂到 sendMessage。
+- pply_patch 补丁内的相对路径按 Capy worktree 根解析为绝对路径。
+- usage 补齐 cache_write_tokens 与 easoning_tokens（Chat Completions prompt_tokens_details/completion_tokens_details，Responses input_tokens_details/output_tokens_details）。
+- 实时连接连续失败改为指数退避（8s → 16s → … 封顶 5 分钟），成功收到 subscribed/pong/数据后清零。
 
 ## 0.4.1 — 2026-12-26
 

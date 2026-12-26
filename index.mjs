@@ -7,13 +7,13 @@
 import { createRefreshLock } from "./src/refresh-lock.mjs"
 import { createUsageCache } from "./src/usage-cache.mjs"
 import { uidOf } from "./src/credential.mjs"
-import { STATIC_CATALOG } from "./src/capy/adapters/capy/static-catalog.mjs"
 import { CapyAppClient } from "./src/capy/adapters/capy/app-client.mjs"
 import { createDesktopVersionProbe, FALLBACK_DESKTOP_VERSION, UA } from "./src/capy/adapters/capy/client-version.mjs"
 import { CapyLoginSources } from "./src/capy/adapters/capy/browser-login.mjs"
 import { combineCookieInputs, resolveCookieCredential } from "./src/capy/adapters/capy/cookie-login.mjs"
 import { HeadlessDeviceRuntime, FileSecretStore, stateDir } from "./src/capy/adapters/capy/device-tunnel.mjs"
 import { FileConversationStore } from "./src/capy/adapters/capy/conversation-store.mjs"
+import { ModelSnapshotStore } from "./src/capy/adapters/capy/model-snapshot-store.mjs"
 import {
   CAPY_ORIGIN,
   CAPY_PUBLIC,
@@ -47,9 +47,10 @@ import { ToolBridgeHub } from "./src/capy/application/tool-bridge.mjs"
 import { LoginUseCase } from "./src/capy/application/login.mjs"
 import { sanitizeMessageUserMessages, sanitizeMessageUserStream, sniffToolPrefix, sniffToolStream } from "./src/capy/application/tool-sniff.mjs"
 import { createProxiedWebSocketClass } from "./src/capy/adapters/platform/proxy-websocket.mjs"
-import { AppFreeModelCache, mergeFreeModelSources } from "./src/capy/application/app-free-models.mjs"
+import { AppFreeModelCache, appModelEntries, mergeFreeModelSources } from "./src/capy/application/app-free-models.mjs"
 import { guardRegionRefusalStream } from "./src/capy/application/response-guards.mjs"
 import { clampToolCallStream, clampToolCalls, learnToolLimits } from "./src/capy/application/tool-limits.mjs"
+import { applyResponseOptions, parseResponseOptions, responseFormatDirective } from "./src/capy/application/request-options.mjs"
 import { ensureEmptyInstructionFile, redirectFrameworkReadStream, redirectFrameworkReads } from "./src/capy/application/framework-reads.mjs"
 import { PromptToolBridge } from "./src/capy/application/tools.mjs"
 import { UsageUseCase, withDeviceWindow } from "./src/capy/application/usage.mjs"
@@ -58,7 +59,6 @@ import { CapyError, isAuthError } from "./src/capy/domain/errors.mjs"
 import { normalizeWorkspace } from "./src/capy/domain/workspace.mjs"
 import {
   describeModel,
-  EXTRA_FREE_MODELS,
   freeFirst,
   mergeCatalog,
   reasoningModeOf,
@@ -96,13 +96,6 @@ const MAX_REQUEST_BODY_BYTES = REQUEST_BODY_LIMIT_MB * 1024 * 1024
 const REQUEST_BODY_LIMIT_TEXT = `${REQUEST_BODY_LIMIT_MB}MB`
 const SESSION_HEADER = "x-capy-session"
 const ICON = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjggMTI4Ij48ZGVmcz48bGluZWFyR3JhZGllbnQgaWQ9ImJnIiB4MT0iMCIgeTE9IjAiIHgyPSIxIiB5Mj0iMSI+PHN0b3Agb2Zmc2V0PSIwIiBzdG9wLWNvbG9yPSIjMTcyNTU0Ii8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjMEY3NjZFIi8+PC9saW5lYXJHcmFkaWVudD48L2RlZnM+PHJlY3Qgd2lkdGg9IjEyOCIgaGVpZ2h0PSIxMjgiIHJ4PSIyOCIgZmlsbD0idXJsKCNiZykiLz48cGF0aCBkPSJNMTggODBDMzQgNTAgOTQgNTAgMTEwIDgwIiBmaWxsPSJub25lIiBzdHJva2U9IiNGOEZBRkMiIHN0cm9rZS13aWR0aD0iOCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIi8+PHBhdGggZD0iTTE2IDgwSDExMiIgc3Ryb2tlPSIjOTlGNkU0IiBzdHJva2Utd2lkdGg9IjYiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIvPjxwYXRoIGQ9Ik00MCA4MFY5OE02NCA4MFY5OE04OCA4MFY5OCIgc3Ryb2tlPSIjRjhGQUZDIiBzdHJva2Utd2lkdGg9IjYiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIvPjxjaXJjbGUgY3g9Ijk2IiBjeT0iMzQiIHI9IjE3IiBmaWxsPSIjRjU5RTBCIi8+PHBhdGggZD0iTTk2IDI1VjQzTTg3IDM0SDEwNSIgc3Ryb2tlPSIjMTcyNTU0IiBzdHJva2Utd2lkdGg9IjUiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIvPjwvc3ZnPg=="
-const MODELS = STATIC_CATALOG
-const UNSUPPORTED_PARAMS = [
-  "temperature", "top_p", "max_tokens", "max_completion_tokens",
-  "presence_penalty", "frequency_penalty", "logit_bias", "stop",
-  "n", "seed", "response_format", "logprobs", "user",
-]
-
 function toMagpieModel(model, providerId, toolsEnabled) {
   const variants = model.reasoningModes.length > 0
     ? Object.fromEntries(model.reasoningModes.map((mode) => [mode, {}]))
@@ -141,12 +134,6 @@ function modelMap(models, providerId, toolsEnabled) {
   return Object.fromEntries(
     freeFirst(models).map((model) => [model.id, toMagpieModel(model, providerId, toolsEnabled)]),
   )
-}
-
-function staticModels(providerId = PROVIDER, toolsEnabled = true) {
-  const models = freeFirst(mergeCatalog(STATIC_CATALOG, EXTRA_FREE_MODELS))
-    .map((raw) => describeModel(raw, { toolsEnabled }))
-  return modelMap(models, providerId, toolsEnabled)
 }
 
 function assertBodySize(bytes) {
@@ -280,13 +267,15 @@ function loginErrorText(error) {
 async function collectOutput(events) {
   let text = ""
   let reasoning = ""
+  let finishReason = "stop"
   for await (const event of events) {
     if (event.type === "delta") text += event.text
     else if (event.type === "reasoning") reasoning += event.text
     else if (event.type === "final" && !text) text = event.text
     else if (event.type === "error") throw event.error
+    else if (event.type === "done" && event.finishReason === "length") finishReason = "length"
   }
-  return { text, reasoning }
+  return { text, reasoning, finishReason }
 }
 
 export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
@@ -380,7 +369,6 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   const login = new LoginUseCase({ app, sources: new CapyLoginSources(logger, { proxyUrl }) })
   const catalog = new CatalogUseCase({
     publicPort: publicApi,
-    fallback: STATIC_CATALOG,
     toolsEnabled,
     cache,
   })
@@ -409,8 +397,72 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
     workspaceResolver,
     logger,
   })
-  const initialModels = staticModels(providerId, toolsEnabled)
+  const modelSnapshot = new ModelSnapshotStore({ dir: stateDir(), onWarn: (message) => logger.warn(message) })
+  const snapshotModels = () => modelSnapshot.load()
+    .map((raw) => describeModel(raw, { toolsEnabled }))
+  const initialModels = modelMap(freeFirst(snapshotModels()), providerId, toolsEnabled)
   const appFreeCache = new AppFreeModelCache({ ttlMs: 5 * 60_000 })
+
+  // 附件上传去重：同账号 + 相同内容指纹（sha256）只上传一次，后续轮次复用已有 fileId。
+  // Capy 的 fileId 可能会过期，所以缓存有 30 分钟 TTL 与 256 条上限（LRU 淘汰）。
+  const uploadCache = new Map()
+  const UPLOAD_CACHE_TTL_MS = 30 * 60_000
+  const UPLOAD_CACHE_MAX = 256
+  function cachedUpload(key, now) {
+    const hit = uploadCache.get(key)
+    if (!hit)
+      return undefined
+    if (now - hit.at >= UPLOAD_CACHE_TTL_MS) {
+      uploadCache.delete(key)
+      return undefined
+    }
+    uploadCache.delete(key)
+    uploadCache.set(key, hit)
+    return hit.file
+  }
+  function rememberUpload(key, file, now) {
+    uploadCache.delete(key)
+    uploadCache.set(key, { at: now, file })
+    while (uploadCache.size > UPLOAD_CACHE_MAX) {
+      const oldest = uploadCache.keys().next().value
+      if (oldest === undefined)
+        break
+      uploadCache.delete(oldest)
+    }
+  }
+  // 返回 [{ messageIndex, file }]：只上传缓存里没有的附件；调用方据此按本轮消息投递。
+  async function uploadAttachments(session, attachments, signal) {
+    if (!Array.isArray(attachments) || attachments.length === 0)
+      return []
+    const now = clock.now()
+    const account = accountKey(session)
+    const slots = new Array(attachments.length)
+    const pending = []
+    for (let index = 0; index < attachments.length; index += 1) {
+      const attachment = attachments[index]
+      const key = `${account}|${attachment.sha256 ?? ""}`
+      const cached = attachment.sha256 ? cachedUpload(key, now) : undefined
+      if (cached)
+        slots[index] = cached
+      else
+        pending.push({ index, attachment, key })
+    }
+    if (pending.length > 0) {
+      const uploaded = await publicApi.uploadFiles(session.accessToken, pending.map((item) => item.attachment), signal)
+      pending.forEach((item, position) => {
+        const file = uploaded[position]
+        slots[item.index] = file
+        if (file && item.attachment.sha256)
+          rememberUpload(item.key, file, now)
+      })
+    }
+    return attachments
+      .map((attachment, index) => ({
+        messageIndex: Number.isInteger(attachment.messageIndex) ? attachment.messageIndex : 0,
+        file: slots[index],
+      }))
+      .filter((entry) => entry.file)
+  }
 
   function scheduleOwnedJamCleanup(entry) {
     const jamId = entry?.jamId
@@ -439,7 +491,9 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
     timer.unref?.()
   }
 
-  async function dynamicFreeModelsFor(session, signal = prewarmAbort.signal) {
+  // 从实时接口拉取 app 模型列表（含 efforts/limits/pricing/ads），并合并路由里的免费发现结果。
+  // 不再有任何静态模型兜底；两源都失败时返回空数组，由上层退回最近一次成功快照。
+  async function appModelsFor(session, signal = prewarmAbort.signal) {
     return appFreeCache.load(`${accountKey(session)}:${session.orgId ?? ""}`, async (sig) => {
       const jwt = await chat.sessionJwt(session, sig)
       const [modelsR, routeR] = await Promise.allSettled([
@@ -447,51 +501,56 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
         app.listModelsRouting(jwt, session.orgId, sig, session.clientId),
       ])
       if (modelsR.status === "rejected" && routeR.status === "rejected") return []
-      return mergeFreeModelSources(
-        modelsR.status === "fulfilled" ? modelsR.value : [],
-        routeR.status === "fulfilled" ? routeR.value : null,
-        [],
-      )
+      const appList = modelsR.status === "fulfilled" ? modelsR.value : []
+      const entries = appModelEntries(appList)
+      const known = new Set(entries.map((m) => m.id))
+      for (const free of mergeFreeModelSources(appList, routeR.status === "fulfilled" ? routeR.value : null, [])) {
+        if (!known.has(free.id)) {
+          entries.push(free)
+          known.add(free.id)
+        }
+      }
+      return entries
     }, signal).catch(() => [])
   }
 
-  // 列表、推理档校验、实际请求路由必须共用同一份合并目录（live + 动态免费模型），
+  // 列表、推理档校验、实际请求路由必须共用同一份合并目录（公共 /models + app /models + 路由免费发现），
   // 否则动态发现的模型会“列表可见、选中 404”，动态推理档也会被静默丢弃。
-  function mergeDynamicFree(models, dynamicFree) {
-    const byId = new Map(models.map((m) => [m.id, m]))
-    for (const f of dynamicFree) {
-      const prev = byId.get(f.id) ?? {}
-      byId.set(f.id, describeModel({
-        ...prev,
-        ...f,
-        free: true,
-        reasoningModes: f.reasoningModes?.length ? f.reasoningModes : (prev.reasoningModes ?? ["low", "high", "max"]),
-      }, { toolsEnabled }))
+  function buildCatalog(publicModels, appEntries) {
+    return freeFirst(mergeCatalog(publicModels, appEntries)
+      .map((raw) => describeModel(raw, { toolsEnabled })))
+  }
+
+  async function loadCatalogFor(session, signal = prewarmAbort.signal) {
+    const appEntries = await appModelsFor(session, signal)
+    try {
+      const snapshot = await catalog.load(session.accessToken, signal)
+      const models = buildCatalog(snapshot.models, appEntries)
+      modelSnapshot.save(models)
+      return { models }
+    } catch (error) {
+      if (isAuthError(error)) throw error
+      if (appEntries.length > 0) {
+        const models = buildCatalog([], appEntries)
+        modelSnapshot.save(models)
+        return { models }
+      }
+      const cached = snapshotModels()
+      if (cached.length > 0)
+        return { models: cached }
+      throw error
     }
-    return [...byId.values()]
   }
 
   async function modelsFor(session) {
     if (session?.orgId) lastSessionByOrg.set(session.orgId, session)
-    const dynamicFree = await dynamicFreeModelsFor(session)
-    try {
-      const snapshot = await catalog.load(session.accessToken)
-      return modelMap(mergeDynamicFree(snapshot.models, dynamicFree), providerId, toolsEnabled)
-    } catch (error) {
-      if (isAuthError(error)) throw error
-      if (dynamicFree.length > 0) {
-        const base = initialModels.map((m) => ({ id: m.id, name: m.name, reasoningModes: Object.keys(m.variants ?? {}), free: m.free === true }))
-        const byId = new Map(base.map((m) => [m.id, m]))
-        for (const f of dynamicFree) byId.set(f.id, { ...f, free: true })
-        return modelMap([...byId.values()].map((m) => describeModel(m, { toolsEnabled })), providerId, toolsEnabled)
-      }
-      return initialModels
-    }
+    const { models } = await loadCatalogFor(session)
+    return modelMap(models, providerId, toolsEnabled)
   }
 
   function prewarm(session) {
     if (prewarmAbort.signal.aborted) return
-    void catalog.load(session.accessToken, prewarmAbort.signal).catch(() => {})
+    void loadCatalogFor(session, prewarmAbort.signal).catch(() => {})
     if (!prewarmDevice || deviceIdOverride) return
     void device.ensure(session, prewarmAbort.signal).catch(() => {})
     void (async () => {
@@ -736,15 +795,14 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                 return encodeErrorResponse(new CapyError("invalid_request", "请求体不是合法 JSON"))
               }
               const requestBody = isResponses ? parseResponsesRequest(body) : parseChatRequest(body)
-              if (!isResponses && body !== null && typeof body === "object" && !Array.isArray(body)) {
-                const ignored = UNSUPPORTED_PARAMS.filter((name) => body[name] !== undefined)
-                if (ignored.length > 0) logger.warn("请求里不支持的参数已忽略", { params: ignored.join(",") })
-              }
+              // 以前会被静默丢弃的参数：能本地兑现的（max_tokens/stop/response_format）转成选项，
+              // 不能兑现的（n>1/logprobs/logit_bias/seed/非默认采样参数）明确返回 400。
+              const responseOptions = parseResponseOptions(body, { responses: isResponses })
+              const responseDirective = responseFormatDirective(responseOptions.responseFormat)
+              if (responseDirective) requestBody.responseDirective = responseDirective
               const messages = sanitizeMessageUserMessages(requestBody.messages)
               const promptTokens = estimateTokensOfMessages(messages)
-              const snapshot = await catalog.load(session.accessToken, signal)
-              const dynamicFree = await dynamicFreeModelsFor(session, signal ?? prewarmAbort.signal)
-              const mergedModels = mergeDynamicFree(snapshot.models, dynamicFree)
+              const { models: mergedModels } = await loadCatalogFor(session, signal ?? prewarmAbort.signal)
               const modelId = resolveModelId(requestBody.model, mergedModels)
               const model = mergedModels.find((item) => item.id === modelId)
               const reasoningMode = reasoningModeOf(requestBody, model)
@@ -753,9 +811,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                 directFetch: attachmentFetch,
                 ...(signal ? { signal } : {}),
               })
-              const files = prepared.attachments.length > 0
-                ? await publicApi.uploadFiles(session.accessToken, prepared.attachments, signal)
-                : []
+              const fileEntries = await uploadAttachments(session, prepared.attachments, signal)
               const conversation = conversationOf(input, init, route)
               const responseId = isResponses ? `resp_${ids.ulid()}` : ""
               const previousEntry = isResponses && requestBody.previousResponseId
@@ -776,7 +832,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                   ...(signal ? { signal } : {}),
                   modelId,
                   ...(reasoningMode ? { reasoningMode } : {}),
-                  ...(files.length > 0 ? { files } : {}),
+                  ...(fileEntries.length > 0 ? { fileEntries } : {}),
                   ...(workDir ? { workDir } : {}),
                   conversation: requestBody.conversationId
                     ? { ...conversation, conversationId: requestBody.conversationId }
@@ -811,6 +867,8 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                   const ru = run.realUsage ?? {}
                   if (Number.isFinite(ru.completionTokens)) usageState.completionTokensOverride = ru.completionTokens
                   if (Number.isFinite(ru.cachedTokens)) usageState.cachedTokens = ru.cachedTokens
+                  if (Number.isFinite(ru.cacheWriteTokens)) usageState.cacheWriteTokens = ru.cacheWriteTokens
+                  if (Number.isFinite(ru.reasoningTokens)) usageState.reasoningTokens = ru.reasoningTokens
                   let ctx = null
                   if (activeThreadId) {
                     try {
@@ -843,7 +901,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                 }
                 const safeEvents = guardRegionRefusalStream(events)
                 const encodeText = async (streamEvents) => {
-                  const wrapped = passthroughStream(streamEvents)
+                  const wrapped = passthroughStream(applyResponseOptions(streamEvents, responseOptions))
                   if (isResponses) {
                     if (requestBody.stream) {
                       return encodeResponsesStream(wrapped, meta, usageState, onCancel)
@@ -856,6 +914,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                       createdAt: meta.created,
                       text: output.text,
                       reasoning: output.reasoning,
+                      finishReason: output.finishReason,
                       usage: {
                         ...usageState,
                         promptTokens: usageState.promptTokensOverride ?? promptTokens,
@@ -872,7 +931,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                     ...usageState,
                     promptTokens: usageState.promptTokensOverride ?? promptTokens,
                     completionTokens: usageState.completionTokensOverride ?? estimateTokens(output.text),
-                  }, output.reasoning)
+                  }, output.reasoning, output.finishReason)
                 }
                 if (wantsTools) {
                   const toolLimits = learnToolLimits(prepared.messages)
@@ -993,8 +1052,6 @@ export const _internal = {
   SDK,
   ICON,
   SESSION_HEADER,
-  MODELS,
-  staticModels,
   toMagpieModel,
   clientFeatures,
   clientHeaders,

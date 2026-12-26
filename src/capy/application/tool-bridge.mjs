@@ -375,6 +375,29 @@ function mapClientPath(value, root) {
   return sanitizeCapySpoolPath(resolveAgainstRoot(String(value ?? ""), root));
 }
 
+// apply_patch 的补丁文本里 `*** Add File: / Update File: / Delete File: / Move to:` 后面的路径
+// 是相对 Capy 线程 worktree 根写的；客户端 apply_patch 按自己的 cwd 解析，所以这里统一
+// 改写成相对 root 解析后的绝对路径（已是绝对路径的原样保留）。
+export function rewritePatchPaths(patchText, root) {
+  const text = String(patchText ?? "");
+  if (!text || !root)
+    return text;
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const rewrite = (value) => {
+    const raw = value.trim();
+    return raw ? mapClientPath(raw, root) : value;
+  };
+  return text.split(/\r?\n/u).map((line) => {
+    const file = /^(\*\*\* (?:Add|Update|Delete) File:\s*)(.+)$/u.exec(line);
+    if (file)
+      return file[1] + rewrite(file[2]);
+    const move = /^(\*\*\* Move to:\s*)(.+)$/u.exec(line);
+    if (move)
+      return move[1] + rewrite(move[2]);
+    return line;
+  }).join(eol);
+}
+
 function buildArguments(handler, params, tool, options = {}) {
   const args = params && typeof params === "object" && !Array.isArray(params) ? params : {};
   const kind = options.kind ?? toolKindOf(handler);
@@ -445,7 +468,8 @@ function buildArguments(handler, params, tool, options = {}) {
     return out;
   }
   if (kind === "patch") {
-    return { [pickKey(properties, ARG_KEYS.patch, "patch")]: String(args.patchText ?? args.patch ?? args.diff ?? args.input ?? "") };
+    const patchText = String(args.patchText ?? args.patch ?? args.diff ?? args.input ?? "");
+    return { [pickKey(properties, ARG_KEYS.patch, "patch")]: rewritePatchPaths(patchText, options.root) };
   }
   return args;
 }

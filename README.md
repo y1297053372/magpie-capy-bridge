@@ -14,7 +14,7 @@
 ```text
 登录方式        本机 Capy 客户端导入（Windows DPAPI）/ 浏览器登录 / 粘贴 Cookie
 协议对齐        Capy 桌面端 0.14.0（Chrome 156.0.8078.100 / Electron 45.3.3）+ latest.yml 自动探测
-免费模型        双源动态发现（支持未来新出的 -ads 模型），显式白名单防误扣费
+模型目录        全部实时获取（公共 /models + app /models + routing 免费发现），无硬编码模型表
 机器权限        默认 files（客户端经工具桥执行命令不受影响；远端设备不可直接跑本地 bash）
 并发保护        maxConcurrency = 2（避开官方广告模型并发槽位排队）
 ```
@@ -23,7 +23,7 @@
 
 ## 功能与增强点（相对上游 0.3.18）
 
-- **支持 1214-ads 与动态免费模型发现**：上游只强塞写死的两个旧 `-ads` ID；本版在公共目录之外，同时拉取私有 `/app/models?orgId=` 与 `/app/orgs/{org}/models/routing` 合并去重，按严格一方零消耗判据（`auth=capy`、非 `byok`、非锁定/可用、`pricing` 非空且各项为 0）识别免费模型。官方以后上架新的日期版 `-ads` 免费模型时通常无需改代码；目录拉取失败时保留已知免费兜底并沿用缓存。
+- **模型目录实时获取、免费判定动态化**：不再内置静态模型快照或免费白名单。公共 `GET /api/v1/models`（`billing`、`reasoningModes`）与登录后的 `/app/models?orgId=`（`efforts`、`limits`、`pricing`、`ads` 等）合并，再叠加 `/app/orgs/{org}/models/routing` 的 `-ads` 免费发现；同一 id 取并集，app 独有模型自动追加。免费只按实时数据判定：公共目录 `billing === "Free"`，或 app 明确一方零消耗（`auth=capy`、非 `byok`、非不可用、`pricing` 非空且各项为 0）；app 明确收费/byok 的模型不会被 routing 洗白。最近一次成功获取的目录快照落盘到 `model-catalog.json`，仅用于未登录初始声明与接口临时不可用兜底。
 - **多轮工具调用与连续执行命令修复**：修复上游文本 JSON 工具信封提前结束流时生成器停在 `yield`、导致会话锁 `busy` 不释放（后续工具回填报 503「会话正在处理中」）的问题；补充 `aborted/cancelled` 等终态识别、会话锁 `onceRelease` 幂等化、原生 `tool` 事件干净关闭，以及固定 `jamId`/`requestId`/`clientKey` 的幂等重试。工具定义按名称排序稳定缓存前缀，并提示模型可将多个独立工具放进同一 `tool_calls` 数组并行调用。
 - **原生工具桥主轨（0.4.2）**：默认让 Capy 直接使用它自己的原生工具（`read`/`bash`/`write`/`edit`/`apply_patch` 等），由设备隧道 `/v1/invocations` → `ToolBridgeHub.hold()` 映射成客户端（DSH 等）工具调用，客户端结果再经 `settle()` 整形回 Capy 原生结果信封（`bash` 带 `stdout/stderr/exitCode`、`read` 带 `content/totalLines` 等）。不再把客户端工具表以 JSON 信封提示词注入，从源头消除「Capy 原生 Agent 与客户端工具协议竞争」导致的 `AGENTS.md/CLAUDE.md` 反复扫描、`read.limit` 超限与 `execute` 连续调用 503。映射时按客户端 schema 选参数：`bash` 在只有 PowerShell 工具的 Windows 宿主上自动包进 Git Bash 执行并映射 `workdir`/`timeoutMs`；`read.limit` 夹到 1e4；相对路径按 Capy worktree 根解析；从结果文本推断 `isError`/退出码。`MAGPIE_CAPY_NATIVE_TOOL_BRIDGE=0` 可回退到旧的 JSON 信封模式。Capy 原生 `read` 命中图片（`.png/.jpg/.jpeg/.webp/.gif`）且客户端声明了 `read_image` 时改走 DSH `read_image`；DSH 回传的合成 `Attached image(s) from tool result:` 图片消息不会被当作附件上传，而是还原成 Capy 的 `kind:"media"`（`mediaKind:"image"`、`bytes` base64）结果，让 Capy 模型真正看到图片内容。
 - **真实 token 与上下文窗口占用**：解析 realtime `step-finish`/`finish` 的 usage（输入取快照、输出跨步累加并去重），并在回合收尾时以短超时读取官方 `/events/context-usage` 的真实 `usedTokens` 填入 OpenAI `usage`，让客户端的长上下文压缩基于真实窗口占用，而不是增量字符串的粗略估算。

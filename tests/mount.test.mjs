@@ -13,13 +13,40 @@
 
 import test from "node:test"
 import assert from "node:assert/strict"
-import { readFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import os from "node:os"
+import path from "node:path"
 
 import * as entry from "../index.mjs"
 import { _internal } from "../index.mjs"
 import { usage, usageWindow } from "../src/quota.mjs"
 
 process.env.MAGPIE_CAPY_THREAD_PERSIST = "0"
+// 模型目录只来自实时接口；离线测试用一份「实时快照」夹具验证 config()/provider.models 的快照路径。
+const STATE_DIR = mkdtempSync(path.join(os.tmpdir(), "capy-mount-state-"))
+process.env.MAGPIE_CAPY_STATE_DIR = STATE_DIR
+mkdirSync(STATE_DIR, { recursive: true })
+writeFileSync(path.join(STATE_DIR, "model-catalog.json"), JSON.stringify({
+  version: 1,
+  savedAt: "2026-12-26T00:00:00.000Z",
+  models: [
+    {
+      id: "particle/particle-1", name: "Particle-1", vendor: "particle", free: true,
+      contextLimit: 1048576, outputLimit: 131072, reasoningModes: ["none", "low", "medium", "high"],
+      capabilities: { text: true, image: false, pdf: false, attachment: false, tools: true },
+    },
+    {
+      id: "deepseek/deepseek-v4.1-flash-1214-ads", name: "DeepSeek V4.1 Flash 1214", vendor: "deepseek", free: true, ads: true,
+      contextLimit: 1048576, outputLimit: 65536, reasoningModes: ["none", "low", "high", "max"],
+      capabilities: { text: true, image: true, pdf: false, attachment: true, tools: true },
+    },
+    {
+      id: "openai/gpt-5.4", name: "GPT-5.4", vendor: "openai", free: false,
+      contextLimit: 400000, outputLimit: 128000, reasoningModes: ["low", "medium", "high"],
+      capabilities: { text: true, image: false, pdf: false, attachment: false, tools: true },
+    },
+  ],
+}))
 
 const { CapyAuthPlugin } = entry
 
@@ -68,9 +95,9 @@ test("_internal 是对象，helper 不暴露成顶层函数导出", () => {
   assert.equal(typeof _internal, "object")
   assert.equal(typeof _internal.PROVIDER, "string")
   assert.equal(_internal.PROVIDER, "capy")
-  assert.equal(typeof _internal.staticModels, "function")
-  assert.ok(Array.isArray(_internal.MODELS))
-  assert.ok(_internal.MODELS.length >= 62)
+  assert.equal(typeof _internal.toMagpieModel, "function")
+  assert.equal(_internal.staticModels, undefined, "不再暴露静态模型表构造器")
+  assert.equal(_internal.MODELS, undefined, "不再暴露硬编码模型表")
 })
 
 test("九项钩子齐全", async () => {
@@ -187,16 +214,14 @@ test("loader.fetch：无效登录态返回 401；不支持的端点返回 501；
   assert.equal((await tooLarge.json()).error.code, "invalid_request")
 })
 
-test("provider.models：未登录返回静态模型表；条目 API 字段完整；free 只给三个已知免费模型", async () => {
+test("provider.models：未登录返回最近一次实时目录快照；条目 API 字段完整；free 来自快照的实时标记", async () => {
   const plugin = await CapyAuthPlugin({ client: {} })
   const models = await plugin.provider.models({}, { auth: null })
   assert.ok(models && Object.keys(models).length > 0)
   const freeIds = Object.values(models).filter((model) => model.free === true).map((model) => model.id).sort()
   assert.deepEqual(freeIds, [
     "deepseek/deepseek-v4.1-flash-1214-ads",
-    "deepseek/deepseek-v4.1-flash-ads",
     "particle/particle-1",
-    "zai/glm-5.3-flash-ads",
   ])
   for (const [id, model] of Object.entries(models)) {
     assert.equal(model.id, id)

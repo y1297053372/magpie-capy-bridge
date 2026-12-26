@@ -18,6 +18,23 @@ function onceRelease(fn) {
   };
 }
 
+// 原生工具桥主轨下的 tool_choice 约束：旧 JSON 信封模式的 PromptToolBridge.instruction
+// 已经自带同类文字要求，这里只为主轨补一句简短指令；真正的硬约束由流结束校验兜底。
+function toolChoiceDirective(toolChoice) {
+  const forced = forcedToolName(toolChoice);
+  if (forced)
+    return `本轮 tool_choice 指定必须调用工具 "${forced}"，不能调用其他工具，也不能只用文本回答。`;
+  if (toolChoice === "required")
+    return "本轮 tool_choice=required：必须至少调用一个工具，不能只用文本回答。";
+  if (toolChoice === "none")
+    return "本轮 tool_choice=none：禁止调用任何工具，请直接用文本回答。";
+  return "";
+}
+
+function toolChoiceRequiresCall(toolChoice) {
+  return toolChoice === "required" || Boolean(forcedToolName(toolChoice));
+}
+
 // 上一次工具调用处于 heldTool 等待回传，但对应的 role:tool 始终没回来（例如进程重启或客户端取消），
 // 内存中已无 pending 但映射仍标 heldTool，导致 threadState 长期 busy/waiting。
 // 只在「确认该映射无在途工具 pending」时才自愈，且先安全解绑映射再清理桥上下文，避免误杀在途请求。
@@ -105,6 +122,8 @@ export class ChatUseCase {
       if (u.inputTokens !== undefined) realUsage.promptTokens = u.inputTokens;
       if (u.outputTokens !== undefined) realUsage.completionTokens = (realUsage.completionTokens ?? 0) + u.outputTokens;
       if (u.cacheReadTokens !== undefined) realUsage.cachedTokens = u.cacheReadTokens;
+      if (u.cacheWriteTokens !== undefined) realUsage.cacheWriteTokens = (realUsage.cacheWriteTokens ?? 0) + u.cacheWriteTokens;
+      if (u.reasoningTokens !== undefined) realUsage.reasoningTokens = (realUsage.reasoningTokens ?? 0) + u.reasoningTokens;
     };
     const account = accountKey(session);
     const modelId = run.modelId ?? request.model;
@@ -146,6 +165,15 @@ export class ChatUseCase {
     const toolInstruction = !nativeBridgePrimary && this.options.toolsEnabled
       ? this.options.tools.instruction(request.tools ?? [], request.toolChoice, request.parallelToolCalls !== false)
       : clientToolHint;
+    // 原生主轨：tool_choice 的 required / 指定工具名 / none 由简短指令 + 流结束校验共同保证。
+    const toolChoiceHint = nativeBridgePrimary && this.options.toolsEnabled ? toolChoiceDirective(request.toolChoice) : "";
+    const responseDirective = typeof request.responseDirective === "string" ? request.responseDirective.trim() : "";
+    const promptInstruction = [toolInstruction, toolChoiceHint, responseDirective].filter(Boolean).join("\n");
+    const toolChoiceRequired = nativeBridgePrimary && this.options.toolsEnabled && toolChoiceRequiresCall(request.toolChoice);
+    const toolChoiceMiss = () => {
+      const forced = forcedToolName(request.toolChoice);
+      return new CapyError("invalid_request", forced ? `本轮 tool_choice 指定必须调用工具 "${forced}"，但模型没有返回该工具调用；请重试` : "本轮 tool_choice=required 要求调用工具，但模型只返回了文本；请重试");
+    };
     const toolHash = toolInstruction ? hashMessages([{ role: "system", content: toolInstruction }]) : "";
     const nativeToolGuard = this.options.nativeToolGuard;
     const nativeToolBlockReason = !toolBridge
@@ -494,6 +522,20 @@ export class ChatUseCase {
     };
     try {
     let prompt = "";
+    // 附件按消息归属投递：新建线程时随首条消息发送全部附件；复用线程时只发送本轮新增
+    // 消息（deltaMessages）里的附件，历史图片已经在 Capy 线程上下文里，不再重复挂到新消息。
+    // 兼容旧调用方直接传 run.files（视为全部属于本轮）。
+    const fileEntries = Array.isArray(run.fileEntries)
+      ? run.fileEntries.filter((entry) => entry && entry.file)
+      : (Array.isArray(run.files) ? run.files.map((file) => ({ messageIndex: -1, file })) : []);
+    const filesForTurn = () => {
+      if (fileEntries.length === 0)
+        return [];
+      if (!reused || !Array.isArray(deltaMessages) || deltaMessages.length === 0)
+        return fileEntries.map((entry) => entry.file);
+      const deltaStart = Math.max(0, request.messages.length - deltaMessages.length);
+      return fileEntries.filter((entry) => entry.messageIndex < 0 || entry.messageIndex >= deltaStart).map((entry) => entry.file);
+    };
     const deltaText = () => {
       const hasNonUser = deltaMessages.some((message) => message.role !== "user");
       return !hasNonUser && lastUserText(deltaMessages) ? lastUserText(deltaMessages) : buildDeltaPrompt(deltaMessages, 0);
@@ -531,9 +573,11 @@ export class ChatUseCase {
       } else {
         prompt = deltaText();
       }
+      if (toolChoiceHint)
+        prompt += `${prompt ? "\n\n" : ""}${toolChoiceHint}`;
     }
     if (!reused) {
-      prompt = buildPrompt(request.messages, { toolInstruction, nonce: this.options.ids.uuid() });
+      prompt = buildPrompt(request.messages, { toolInstruction: promptInstruction, nonce: this.options.ids.uuid() });
     }
     if (prompt.length > PROMPT_CHAR_LIMIT)
       throw new CapyError("invalid_request", `提示词超过 ${PROMPT_CHAR_LIMIT} 字符上限，请缩短对话历史后重试`);
@@ -557,7 +601,7 @@ export class ChatUseCase {
           text: prompt,
           modelId,
           ...run.reasoningMode ? { reasoningMode: run.reasoningMode } : {},
-          ...run.files && run.files.length > 0 ? { files: run.files } : {},
+          ...filesForTurn().length > 0 ? { files: filesForTurn() } : {},
           clientKey: this.options.ids.uuid(),
         }, run.signal, session.clientId);
         thread = { id: entry.jamId, primaryMachine: { kind: "device" }, reused: true };
@@ -579,7 +623,7 @@ export class ChatUseCase {
             throw new CapyError("invalid_request", "previous_response_id 对应的线程已不存在，请重发完整对话历史");
           if (run.deltaInput && run.conversation?.conversationId)
             throw new CapyError("invalid_request", "conversation 对应的线程已不存在，请重发完整对话历史");
-          prompt = buildPrompt(request.messages, { toolInstruction, nonce: this.options.ids.uuid() });
+          prompt = buildPrompt(request.messages, { toolInstruction: promptInstruction, nonce: this.options.ids.uuid() });
         } else {
           throw error;
         }
@@ -607,7 +651,7 @@ export class ChatUseCase {
             ...projectId ? { projectId } : {},
             ...workspace ? { workspace } : {},
             ...run.reasoningMode ? { reasoningMode: run.reasoningMode } : {},
-            ...run.files && run.files.length > 0 ? { files: run.files } : {},
+            ...filesForTurn().length > 0 ? { files: filesForTurn() } : {},
             ...promptVariant ? { promptVariant } : {}
           }, run.signal, session.clientId);
         } catch (error) {
@@ -773,6 +817,10 @@ export class ChatUseCase {
           return true;
         };
         const finishWithReasoning = function* (needsProbe = false) {
+          if (toolChoiceRequired) {
+            yield { type: "error", error: toolChoiceMiss() };
+            return;
+          }
           if (needsProbe)
             run.needsProbe = true;
           completedNormally = true;
@@ -933,6 +981,10 @@ export class ChatUseCase {
                 yield { type: "error", error: new CapyError("upstream_unavailable", "模型只调用了 Capy 内置工具，没有返回客户端工具调用或正文") };
                 return;
               }
+              if (toolChoiceRequired) {
+                yield { type: "error", error: toolChoiceMiss() };
+                return;
+              }
               completedNormally = true;
               finalizeThread();
               yield event;
@@ -972,6 +1024,10 @@ export class ChatUseCase {
             }
             if (nativeToolSeen && !emittedText) {
               yield { type: "error", error: new CapyError("upstream_unavailable", "模型只调用了 Capy 内置工具，没有返回客户端工具调用或正文") };
+              return;
+            }
+            if (toolChoiceRequired) {
+              yield { type: "error", error: toolChoiceMiss() };
               return;
             }
             completedNormally = true;

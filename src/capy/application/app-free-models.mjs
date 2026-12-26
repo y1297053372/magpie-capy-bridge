@@ -43,11 +43,43 @@ export function extractRoutingFreeIds(body) {
   return [...ids.values()];
 }
 
+function appModelList(appModels) {
+  return Array.isArray(appModels) ? appModels : (Array.isArray(appModels?.items) ? appModels.items : Array.isArray(appModels?.models) ? appModels.models : []);
+}
+
+// 把 Capy app /models 的原始条目投影成模型目录条目：列表、名称、推理档、上下文/输出上限、
+// 免费标记都来自实时接口；不可用/byok/非第一方的模型不进入目录。
+export function appModelEntries(appModels) {
+  const out = [];
+  for (const m of appModelList(appModels)) {
+    if (!m || typeof m !== "object")
+      continue;
+    const id = String(m.id ?? "").trim();
+    if (!id)
+      continue;
+    if (m.byok === true || m.unavailable)
+      continue;
+    if (typeof m.auth === "string" && m.auth && m.auth !== "capy")
+      continue;
+    const modes = effortList(m);
+    out.push({
+      id,
+      name: String(m.name ?? id),
+      ...(modes.length ? { reasoningModes: modes } : {}),
+      ...(typeof m.limits?.context === "number" && m.limits.context > 0 ? { contextLimit: m.limits.context } : {}),
+      ...(typeof m.limits?.output === "number" && m.limits.output > 0 ? { outputLimit: m.limits.output } : {}),
+      free: isZeroCostFirstParty(m),
+      ads: m.ads === true || id.endsWith("-ads")
+    });
+  }
+  return out;
+}
+
 export function mergeFreeModelSources(appModels, routingBody, staticExtras = []) {
   const map = new Map();
   // appModels 明确判定为收费/不可用/byok 的模型，routing 与静态兜底都不能再把它“洗白”成免费。
   const rejected = new Set();
-  const appList = Array.isArray(appModels) ? appModels : (Array.isArray(appModels?.items) ? appModels.items : Array.isArray(appModels?.models) ? appModels.models : []);
+  const appList = appModelList(appModels);
   for (const m of appList) {
     if (!isZeroCostFirstParty(m)) {
       const rejectedId = String(m?.id ?? "").trim();
