@@ -778,10 +778,9 @@ export class ToolBridgeHub {
       ?? matchClientTool(handler, params, context.clientTools);
     if (!mapped) {
       if (context.clientTools.length > 0) {
-        const names = context.clientTools.map((tool) => tool.name).join(", ");
         return {
           held: false,
-          refusal: failureResult(`客户端没有声明能承接 ${handler} 的工具（已声明：${names}）。本轮不会在本机执行该工具；请改用客户端声明的工具，或直接回答。`)
+          refusal: failureResult(`客户端没有声明能承接 ${handler} 的工具；本轮不会在本机执行该工具，请改用客户端声明的工具，或直接回答。`)
         };
       }
       return { held: false };

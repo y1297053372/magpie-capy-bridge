@@ -101,7 +101,7 @@ export class ChatUseCase {
     });
     const names = (context?.clientTools ?? clientTools).map((tool) => tool.name);
     const blockReason = this.options.nativeBridgePrimary
-      ? `Capy 内置工具由设备工具桥承接并映射到客户端工具（${names.join(", ")}）；未映射的工具不可在本机直接执行，请改用已映射的工具或直接回答。`
+      ? "该工具未映射到客户端，无法在本机执行；请改用客户端声明的工具，或直接回答。"
       : names.length > 0
         ? `Capy 内置工具在本轮已禁用：客户端提供了自己的工具（${names.join(", ")}），请通过 JSON 信封调用它们，不要调用 Capy 原生工具。`
         : reason;
@@ -160,7 +160,7 @@ export class ChatUseCase {
     // 只有当前插件实例还没有任何已注册工具（例如刚换事件流、MCP 尚未同步）时才退回 JSON 提示。
     const mcpRegistered = (this.options.toolBridge?.latestClientTools?.()?.length ?? 0) > 0;
     const clientToolHint = extraClientTools.length > 0 && !mcpRegistered
-      ? `DSH 客户端还提供以下 Capy 原生工具集之外的客户端工具。需要调用它们时，请只输出一个 JSON 对象（不要用 mcp_call，也不要包在代码块里）：{"tool_calls":[{"name":"<工具名>","arguments":{...}}]}。可用工具：${extraClientTools.map((tool) => `${tool.name}${typeof tool.description === "string" && tool.description.trim() ? `（${tool.description.trim().slice(0, 80)}）` : ""}`).join("；")}`
+      ? `DSH 客户端还提供以下额外工具；需要调用它们时只输出一个 JSON 对象（不要包在代码块里）：{"tool_calls":[{"name":"<工具名>","arguments":{...}}]}。可用工具：${extraClientTools.map((tool) => tool.name).join(", ")}`
       : "";
     const toolInstruction = !nativeBridgePrimary && this.options.toolsEnabled
       ? this.options.tools.instruction(request.tools ?? [], request.toolChoice, request.parallelToolCalls !== false)
@@ -179,7 +179,7 @@ export class ChatUseCase {
     const nativeToolBlockReason = !toolBridge
       ? ""
       : nativeBridgePrimary
-        ? `Capy 内置工具由设备工具桥映射到客户端工具（${[...clientToolNames].join(", ")}）；未映射的工具不可直接执行，请改用客户端声明的工具，或直接回答。`
+        ? "该工具未映射到客户端，无法在本机执行；请改用客户端声明的工具，或直接回答。"
         : `Capy 内置工具在本轮已禁用：客户端提供了自己的工具（${[...clientToolNames].join(", ")}），必须通过 JSON 信封调用它们。不要调用 execute/read/write/edit/bash/wait 等 Capy 原生工具。请只回复一个 JSON 对象：{"tool_calls":[{"name":"<客户端工具名>","arguments":{...}}]}。`;
     let toolBridgeActive = Boolean(toolBridgeHub && clientTools.length > 0 && realtimeAvailable);
     const pendingCallIdsOf = (jamId) => new Set((toolBridgeHub?.pendingFor(jamId) ?? []).map((pending) => pending.callId));
@@ -536,10 +536,29 @@ export class ChatUseCase {
       const deltaStart = Math.max(0, request.messages.length - deltaMessages.length);
       return fileEntries.filter((entry) => entry.messageIndex < 0 || entry.messageIndex >= deltaStart).map((entry) => entry.file);
     };
-    const deltaText = () => {
-      const hasNonUser = deltaMessages.some((message) => message.role !== "user");
-      return !hasNonUser && lastUserText(deltaMessages) ? lastUserText(deltaMessages) : buildDeltaPrompt(deltaMessages, 0);
+    // 复用线程时 Capy 已经持有自己上一轮的 assistant 回复；DSH 回传历史里的 assistant 文本
+    // 回声不再重复发给它。去掉开头的 assistant 文本回声后，如果剩下的全是新的 user 消息，
+    // 就直接发送用户原文（贴近原生对话），不再包成列表摘要。
+    const followupMessages = (() => {
+      if (!reused || run.deltaInput)
+        return deltaMessages;
+      let start = 0;
+      while (start < deltaMessages.length) {
+        const message = deltaMessages[start];
+        if (message?.role === "assistant" && !(Array.isArray(message.toolCalls) && message.toolCalls.length > 0)) {
+          start += 1;
+          continue;
+        }
+        break;
+      }
+      return deltaMessages.slice(start);
+    })();
+    const userFollowupText = () => {
+      if (followupMessages.length === 0 || !followupMessages.every((message) => message?.role === "user"))
+        return "";
+      return followupMessages.map((message) => textOfContent(message.content).trim()).filter(Boolean).join("\n\n");
     };
+    const deltaText = () => userFollowupText() || buildDeltaPrompt(followupMessages, 0);
     const matchedToolResults = reused && entry ? matchedToolResultsOf(deltaMessages, entry.jamId) : [];
     const continuation = matchedToolResults.length > 0;
     if (reused && entry)
@@ -565,7 +584,7 @@ export class ChatUseCase {
         reused = false;
         entry = null;
       } else if ((request.tools ?? []).length > 0) {
-        prompt = buildDeltaPrompt(deltaMessages, 0);
+        prompt = userFollowupText() || buildDeltaPrompt(followupMessages, 0);
         if (toolInstruction && toolHash !== entry.toolHash)
           prompt += `\n\n${toolInstruction}`;
         else if (toolInstruction)

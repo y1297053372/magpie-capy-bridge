@@ -30,6 +30,7 @@ one 禁止调用；指定工具名时桥拒绝其他工具。
 - pply_patch 补丁内的相对路径按 Capy worktree 根解析为绝对路径。
 - usage 补齐 cache_write_tokens 与 easoning_tokens（Chat Completions prompt_tokens_details/completion_tokens_details，Responses input_tokens_details/output_tokens_details）。
 - 实时连接连续失败改为指数退避（8s → 16s → … 封顶 5 分钟），成功收到 subscribed/pong/数据后清零。
+- 精简发给 Capy 的提示词：角色标签改为 [CAPY USER#8位nonce] 紧凑格式（去 UUID 重复、去 CONVERSATION 标记、去 assistant 文本里的 [调用工具] 后缀）；复用线程新用户消息直接发原文，不再附带被截断的 assistant 回声与列表包装；主轨未映射工具阻断语/hold 拒绝语不再列出全部客户端工具名，冷启动提示只留工具名。
 
 ## 0.4.1 — 2026-12-26
 

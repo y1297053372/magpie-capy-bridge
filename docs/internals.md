@@ -250,6 +250,15 @@
 - 工具路径：`apply_patch` 补丁内 `*** Add File` / `*** Update File` / `*** Delete File` / `*** Move to` 的相对路径按 Capy worktree 根解析为绝对路径，绝对路径原样保留。
 - usage：realtime `step-finish`/`finish` 的 usage 额外解析 `cacheWriteTokens`（兼容 `cacheWriteInputTokens`、`cache_creation_input_tokens`、`cache_write_tokens`、`cacheWrite` 等命名）并累计 `reasoningTokens`；Chat Completions 输出 `prompt_tokens_details.cache_write_tokens` 与 `completion_tokens_details.reasoning_tokens`，Responses 输出 `input_tokens_details.cached_tokens` / `cache_write_tokens` 与 `output_tokens_details.reasoning_tokens`。
 
+### 发给 Capy 的提示词格式（0.4.2）
+
+- 新线程 `buildPrompt`：system 原样放一个 `[CAPY SYSTEM#<8位nonce>]` 块；用户/助手/工具调用/工具结果依次用 `[CAPY USER#nonce]`、`[CAPY ASSISTANT#nonce]`、`[CAPY TOOL-CALLS#nonce]`、`[tool result: name] (call_id=...)` 标记。nonce 取请求 uuid 的前 8 位随机十六进制；内容里出现的 `[CAPY ` 与 `<<<CAPY:` 会被转义，防止伪造角色标签。
+- 不再输出 `CONVERSATION` 分隔标记；assistant 文本里不再重复附 `[调用工具: ...]` 后缀（工具调用统一在 `TOOL-CALLS` 的 JSON 里）；只有工具调用没有正文时不生成空的 `ASSISTANT` 块。
+- 复用线程：去掉 DSH 回传历史里 Capy 已经产出的 assistant 文本回声；若剩余消息全是新的 user 消息，直接发送用户原文（多条以空行分隔），不再包成 `- [user]` 列表。仍有工具结果/工具调用等消息时回退 `buildDeltaPrompt`。
+- 主轨（MCP 已注册）不再追加任何工具提示词；只有 `tool_choice` 非 auto 或 `response_format` 为 JSON 时才追加一行短约束。冷启动 MCP 未注册时的 `clientToolHint` 只列工具名不再带描述。
+- 模型可见的错误文本精简：主轨未映射原生工具的阻断语、`ToolBridgeHub.hold()` 未声明承接工具的拒绝语不再列出全部客户端工具名（原最多 134 个）。
+- 旧 JSON 信封回退模式（`MAGPIE_CAPY_NATIVE_TOOL_BRIDGE=0` 或 realtime 不可用）仍使用 `PromptToolBridge.instruction` 的长英文说明与 JSON 信封，不在主轨路径上。
+
 ## 7. 错误映射
 
 内部错误种类可以包含 `insufficient_quota`、`region_unsupported`、`device_pair_failed`、`not_found` 等语义名；输出到 OpenAI 错误体时映射到统一错误词表：

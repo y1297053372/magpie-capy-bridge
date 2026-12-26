@@ -1164,3 +1164,26 @@ test("附件按消息归属投递：复用线程本轮没有新附件时不传 f
   assert.equal(calls.send.length, 1);
   assert.equal(calls.send[0].input.files, undefined);
 });
+
+test("ChatUseCase：复用线程的新用户消息直接发原文，不再带 assistant 回声与列表包装", async () => {
+  const { app, calls } = makeApp();
+  const realtime = makeRealtime();
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  const { chat } = makeChat({ app, realtime, conversations });
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi" }],
+  }, { modelId: "m", conversation: { sessionId: "s1" } }));
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [
+      { role: "user", content: "hi" },
+      { role: "assistant", content: "上一轮很长的回答…" },
+      { role: "user", content: "again" },
+    ],
+  }, { modelId: "m", conversation: { sessionId: "s1" } }));
+  assert.equal(calls.create.length, 1);
+  assert.equal(calls.send.length, 1);
+  assert.equal(calls.send[0].input.text, "again");
+  assert.doesNotMatch(calls.send[0].input.text, /上一轮|\[user\]|发起了工具调用|CAPY/);
+});
