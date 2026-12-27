@@ -933,6 +933,57 @@ test("ChatUseCase：run.clientWorkDir 注册进工具桥上下文供 hold 使用
   }
 })
 
+test("ToolBridgeHub：clientToolsForJam 优先本 jam 上下文、其次本 jam 缓存，不串其他 jam 的工具", () => {
+  let now = 10_000
+  const hub = new ToolBridgeHub({ now: () => now, jamCacheTtlMs: 60_000 })
+  const toolsA = parseClientTools([{ type: "function", function: { name: "glob", parameters: { type: "object" } } }])
+  const toolsB = parseClientTools([{ type: "function", function: { name: "skill", parameters: { type: "object" } } }])
+  hub.register("jam_a", { clientTools: toolsA })
+  assert.equal(hub.clientToolsForJam("jam_a").source, "context")
+  hub.unregister("jam_a")
+  hub.register("jam_b", { clientTools: toolsB })
+  const infoA = hub.clientToolsForJam("jam_a")
+  assert.equal(infoA.source, "jam-cache")
+  assert.deepEqual(infoA.tools.map((t) => t.name), ["glob"], "jam_a 回退不能拿 jam_b 正在用的工具")
+  assert.equal(hub.clientToolsForJam("jam_new").tools[0].name, "skill")
+  now += 61_000
+  assert.notEqual(hub.clientToolsForJam("jam_a").source, "jam-cache", "jam 缓存过期后退回全局最近缓存")
+})
+
+test("ToolBridgeHub：自动超时只结算已到期项，其余并行调用继续挂起；全部到期才走完整超时", () => {
+  let now = 100_000
+  const hub = new ToolBridgeHub({ batchMs: 5, waitMs: 100_000, now: () => now })
+  hub.register("jam_t", { clientTools: parseClientTools([bashTool]) })
+  const results = []
+  const h1 = hub.hold("jam_t", { handler: "bash", params: { command: "first-cmd" }, respond: (env) => results.push(["first", env]) })
+  now = 150_000
+  const h2 = hub.hold("jam_t", { handler: "bash", params: { command: "second-cmd" }, respond: (env) => results.push(["second", env]) })
+  now = 200_100
+  hub.sweepToolTimeouts("jam_t")
+  assert.equal(results.length, 1)
+  assert.equal(results[0][0], "first")
+  assert.equal(results[0][1].result.isError, true)
+  assert.ok(JSON.stringify(results[0][1]).includes("first-cmd"))
+  assert.ok(JSON.stringify(results[0][1]).includes("不要盲目原样重试"))
+  assert.equal(hub.pendingFor("jam_t").length, 1, "未到期调用仍保留")
+  assert.ok(hub.contextOf("jam_t"), "部分超时不注销桥上下文")
+  assert.equal(h2.held, true)
+
+  now = 250_100
+  hub.sweepToolTimeouts("jam_t")
+  assert.equal(results.length, 2)
+  assert.equal(hub.contextOf("jam_t"), undefined, "全部超时后仍按原契约清理上下文")
+  void h1
+  hub.closeSession?.("jam_t")
+})
+
+test("shapeClientResult：load_tools 结果附可直接调用指引，普通 MCP 结果不附", () => {
+  const loader = shapeClientResult("mcp_call", { name: "mcp__github__load_tools" }, "Loaded: search_code", false)
+  assert.ok(loader.content[0].text.includes("可直接用准确的工具名经 mcp_call 调用"))
+  const normal = shapeClientResult("mcp_call", { name: "glob" }, "a.txt", false)
+  assert.equal(normal.content[0].text, "a.txt")
+})
+
 test("apply_patch 相对路径按 Capy worktree 根解析；绝对路径原样保留；Move to 同步改写", () => {
   const root = process.platform === "win32" ? "C:\\work\\repo" : "/work/repo";
   const patchText = [

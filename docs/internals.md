@@ -205,12 +205,14 @@
 ### MCP 客户端工具投影（mcp_sync / mcp_call）
 
 - 投影范围：设备隧道收到云端 `mcp_sync` 时，排除 Capy 原生桥接名称（`read`/`write`/`edit`/`apply_patch`/`pwsh`/`powershell`/`bash`/`shell`/`read_image`/`readimage`/`execute`），其余客户端工具经 `mcpToolsOf` 投影为 MCP `tools/list`（剥除 `x-mcp-header`），serverKey 原样回报，模型调用经 `mcp_call` → `ToolBridgeHub.hold` 分发回 DSH 同名工具。
-- 工具表来源与回退顺序：`contextOf(jamId)?.clientTools`（当前对话请求注册的工具表，来源记为 `context`）→ `ToolBridgeHub.recentClientTools`（最近一次 `register` 或 `unregister` 收尾时保存的最近工具表，跨 `unregister` 保留，来源记为 `recent`）→ 落盘缓存 `stateDir/client-tools.json`（来源记为 `persisted`）。日志 `mcp_sync_bridged` 记录 `toolsSource`、非 `context` 来源的 `cacheAgeSec` 与投影工具数。
+- 工具表来源与回退顺序（`ToolBridgeHub.clientToolsForJam(jamId)`）：① 该 jam 活跃上下文的 `clientTools`（来源 `context`）→ ② 该 jam 自己的最近工具表缓存 `jamToolCache`（容量 64、TTL 30 分钟、LRU，`unregister` 后仍保留 30 分钟，来源 `jam-cache`，避免并发会话互相串工具）→ ③ 全局最近上下文工具表（来源 `other-jam`）→ ④ `recentClientTools`（`recent`）→ ⑤ 落盘缓存 `stateDir/client-tools.json`（`persisted`）。日志 `mcp_sync_bridged` 记录 `toolsSource`、非 `context` 来源的 `cacheAgeSec` 与投影工具数 `count`。
+- DSH `on-demand` MCP 与桥接：`mcp_call` 按 Capy 契约 `params.name`/`params.serverKey`/`params.arguments` 匹配，因此投影名 `mcp__<server>__load_tools` 可直接映射回 DSH 装载器。`mcp_call` 命中 `load_tools` 且成功时，返回文本末尾自动追加指引：若工具列表尚未刷新，可直接经 `mcp_call` 用准确工具名调用（DSH 装载工具进入当前会话后，下一轮 `clientTools` 更新，`mcp_sync` 再同步也会带上新工具）。
 - 落盘策略：`register`/`unregister` 收到非空工具表时更新内存并防抖异步写 `client-tools.json`（默认 250ms 合并写入，串行链不重叠，不在模型请求关键路径做同步 `writeFileSync`）。
 - 结果回传：`mcp_call` 文本结果默认单条上限 120,000 字符（`MAGPIE_CAPY_MCP_RESULT_MAX_CHARS`），超出保留前 70% 与后 30% 并插入省略说明；原生 `bash` 结果整形为 `stdout/stderr/exitCode`。工具等待超时默认 10 分钟（`MAGPIE_CAPY_TOOL_WAIT_MS`），超时结算未回传调用并注销该 jam 的工具桥上下文。
 - 桥接默认根目录：客户端上下文若带 DSH 会话目录（`ChatUseCase` 注册桥上下文时传 `clientRoot`），`hold` 的 `buildClientCall` 优先以它为 `root`（影响相对路径 `read`/`write`/`edit`、相对 `cwd` 与默认 `workdir` 和 `apply_patch` 相对路径改写）；`clientRoot` 为空时回退到设备隧道传来的 `invocation.root`（Capy worktree 根）。绝对路径与显式绝对 `cwd` 原样保留。
 - `clientWorkDir` 来源（`index.mjs` 的 `clientWorkDirOf`）：优先扫描非 assistant 消息中的 DSH 规范快照行 `Current working directory: "<JSON路径>".`（JSON 解析字符串，取最后一条，忽略 assistant 文本里的同名句子）；回退到请求头 `x-magpie-work-dir`（`decodeURIComponent` + WSL `/mnt/<盘>/` 转换后，额外剥除 Magpie 正则带入的外层引号与尾点）。候选必须 `path.isAbsolute` 且 `fs.statSync().isDirectory()` 通过本地存在性校验才写入 `run.clientWorkDir`。
 - `ToolBridgeHub.failAll` 只结算仍挂起（未 `settle`）的调用，并在失败文案后统一追加 `UNRETURNED_TOOL_CAUTION`（提示相关命令可能已在客户端本地继续运行、不要盲目原样重试、先检查文件或进程），避免超时/断连后模型立即重复启动同一长任务。
+- 超时计时精度：自动计时器由 `scheduleToolTimer`/`sweepToolTimeouts` 驱动，按每个 `pending.createdAt + waitMs` 计算最近截止时间；部分到期时只 `fail` 已到期的挂起项（错误文案带工具名、命令/路径摘要与勿盲目重试提示），其余并行调用继续挂起等待，不注销桥上下文；全部到期时才走原 `handleTimeout`（失败剩余挂起 + `onTimeout` 中断远端线程 + 关闭会话桥）。显式调用 `handleTimeout(jamId)` 保持原全量语义。
 
 ### 线程复用
 
@@ -221,6 +223,17 @@
 - 回退：`sendMessage` 返回 404/410 或线程不存在（NotFound/missing，且不是模型错误）时丢弃映射；普通 Chat Completions 回退新建线程，`previous_response_id`/`conversation` 返回 400 并提示重发完整对话历史；线程忙/等待返回 503 且保留映射，线程 `failed` 复用同一线程重试。复用线程的实时流在产出前失败时不回退公共 SSE（避免回放旧事件），直接报错、保留映射并中断线程。
 - 持久化：线程条目与 `previous_response_id` 映射按账号写入状态目录的 `threads-<account>.json`（目录 0700 / 文件 0600，临时文件 + 原子替换）；启动时恢复未过期条目，过期/损坏条目跳过并告警。`MAGPIE_CAPY_THREAD_PERSIST=0` 关闭持久化。
 - 容量：默认 TTL 6 小时、最多 256 条；到期或被淘汰（`drop`/`sweep`/超容量）时 `onEvict` 延迟 15 秒复查线程仍空闲后调用 `deleteJams` 清理服务端 jam（`heldTool`/`needsProbe` 中的条目不清）。`MAGPIE_CAPY_THREAD_REUSE=0` 关闭，`MAGPIE_CAPY_THREAD_TTL_MS` 与 `MAGPIE_CAPY_THREAD_MAX` 可调。
+
+### DSH 本地 `on-demand` MCP 的不怕升级配置（可选）
+
+若希望 DSH 本地各 MCP 服务器也以 `on-demand`（只常驻 `mcp__<server>__load_tools` 装载器）运行，**不要改 `node_modules`**（升级会覆盖），也不要改 profile 里带 `# magpie` 的 insert 块（Magpie 同步会重写、且 patch 的 `config` 为整段替换会丢 `headers`）。使用 DSH 官方 home 级补丁层 `~/.dsh/cordis.patch.yml`（`dsh-app-boot` `readProfilePatches` 在 profile `cordis.patch.yml` 之后加载它，DSH 升级与 Magpie 均不修改它）：
+
+```bash
+node scripts/setup-dsh-mcp-on-demand.mjs             # 安装/同步（自动发现 profile 中 magpie-mcp-* 条目，写入标记块，幂等）
+node scripts/setup-dsh-mcp-on-demand.mjs --uninstall # 卸载
+```
+
+脚本生成 `~/.dsh/mcp-on-demand-patch.cjs`：每次在 loader 的 `!!js`（`internal/config` 阶段 `interpolate`）求值时，实时读取 profile `cordis.patch.yml` 里对应条目的原 config 并仅追加 `toolLoading: "on-demand"`，因此 Magpie 后续改 `url`/`headers`/`command` 也会自动带上。写入后重启 DSH 生效。
 
 ## 5. 登录与凭据
 

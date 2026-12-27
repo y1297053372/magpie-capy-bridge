@@ -113,6 +113,17 @@ Magpie 桌面端：**Plugins → Add a plugin → GitHub**，填入 `y1297053372
 - **传了 `max_tokens` 没有严格生效到 token 整数**：Capy 线程协议由平台控制输出预算，`max_tokens`/`max_completion_tokens`/`max_output_tokens` 由插件在本地按估算 token 截断文本并返回 `finish_reason: "length"`（Responses 为 `incomplete`）；非默认采样参数（如 `temperature`/`top_p`/`n>1`）会明确返回 400 而不是静默忽略。
 - **报 `AccountSuspended`**：说明账号已被 Capy 暂停（Clerk 登录态可能仍有效，但 App 接口返回 403），插件会退避不再反复配对。请到 capy.ai 查看提示或申诉，不建议继续反复重试。
 
+### 让 DSH 的 MCP 也按需装载（可选，不怕升级）
+
+DSH 本地 MCP 默认 `eager` 会把所有工具定义塞进上下文。想让 Magpie 托管的 MCP 在 DSH 里改为按需装载（`toolLoading: "on-demand"`，只常驻 `load_tools` 装载器）：
+
+```bash
+node scripts/setup-dsh-mcp-on-demand.mjs             # 安装/同步（在 ~/.dsh/cordis.patch.yml 写标记块，升级和 Magpie 同步都不会覆盖）
+node scripts/setup-dsh-mcp-on-demand.mjs --uninstall # 卸载并恢复默认 eager
+```
+
+执行后重启 DSH 生效。对 Capy 侧的影响：Capy 默认拿到与该 DSH 会话一致的可见工具表（MCP 服务器表现为各自的 `load_tools` 装载器）；Capy 调用装载器后工具会加载进 DSH 会话，插件在返回结果里提示模型可直接按名称经 `mcp_call` 调用，后续 `mcp_sync` 也会带上已装载的新工具。
+
 ---
 
 ## 参与贡献、反馈 Issue 与持续维护

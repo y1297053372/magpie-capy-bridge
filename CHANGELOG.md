@@ -36,6 +36,9 @@
 - 桌面版本探测修复 manifest 与下载页共用 6 秒超时导致第二个请求立即 abort 的问题（各自独立超时），最近一次探测成功的版本持久化到 `desktop-version.json`，重启后优先按上次已知版本发 UA 并后台刷新。
 - 修复桥接命令/相对路径默认落到 Capy 空 worktree 的问题：工具桥默认根目录改为优先使用客户端会话目录（从 DSH 工作目录快照 JSON 行精确提取并校验本地存在目录，`x-magpie-work-dir` 兼容 Magpie 抓入引号/尾点的清洗作为兜底；绝对路径与显式 cwd 不变）。
 - 工具桥挂起调用被失败/超时/关闭结算时（`failAll`）统一附加「命令可能已在客户端本地继续运行，不要盲目原样重试，先检查文件或进程」提示，降低幽灵重跑概率。
+- `mcp_sync` 工具表改为按 jam 隔离回退（当前 jam 上下文 → 该 jam 30 分钟缓存 → 其他活跃上下文 → 最近/落盘缓存），并发会话之间不再互相串用工具表；修正日志 `toolsSource` 与 `cacheAgeSec` 对应关系。Capy 调 `load_tools` 的返回结果会附指引：列表未刷新时可直接按准确工具名经 `mcp_call` 调用。
+- 工具桥自动超时改为按各挂起调用的截止时间分别判断：部分超时只结算到期项（错误带命令/路径摘要），其余并行工具继续等待且保留桥上下文；全部超时才走原中断逻辑。显式 `handleTimeout` 行为不变。
+- 新增 `scripts/setup-dsh-mcp-on-demand.mjs`：用 DSH 官方 home 级 `~/.dsh/cordis.patch.yml` 补丁为 Magpie MCP 配置 `on-demand`，实时继承 Magpie 最新 config、不写 `node_modules`、不怕 DSH 升级与 Magpie 同步覆盖。
 
 ## 0.4.1 — 2026-12-26
 

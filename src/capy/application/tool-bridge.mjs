@@ -650,9 +650,13 @@ export function shapeClientResult(handler, params, content, isError = false, max
     };
   }
   if (handler === "mcp_call") {
+    let outText = truncateToolText(text, maxMcpChars);
+    const targetName = String(args.name ?? "").trim();
+    if (!error && /(?:__load_tools|^load_tools)$/u.test(targetName))
+      outText += "\n\n（以上工具已加载到客户端会话。若你的工具列表尚未刷新，可直接用准确的工具名经 mcp_call 调用；下一次 mcp_sync 也会同步最新工具列表。）";
     return {
       kind: "result",
-      content: [{ type: "text", text: truncateToolText(text, maxMcpChars) }],
+      content: [{ type: "text", text: outText }],
       isError: error
     };
   }
@@ -665,6 +669,7 @@ export class ToolBridgeHub {
   persistedClientToolsAt = 0;
   recentClientTools = [];
   recentClientToolsAt = 0;
+  jamToolCache = new Map();
   persistTimer = null;
   persistChain = Promise.resolve();
   pendingByCall = new Map();
@@ -680,6 +685,8 @@ export class ToolBridgeHub {
     this.now = options.now ?? (() => Date.now());
     this.mcpResultMaxChars = Number(options.mcpResultMaxChars) > 0 ? Number(options.mcpResultMaxChars) : DEFAULT_MCP_RESULT_MAX_CHARS;
     this.persistDelayMs = Number.isFinite(Number(options.persistDelayMs)) && Number(options.persistDelayMs) >= 0 ? Number(options.persistDelayMs) : 250;
+    this.jamCacheTtlMs = Number(options.jamCacheTtlMs) > 0 ? Number(options.jamCacheTtlMs) : 30 * 60_000;
+    this.jamCacheMax = Number(options.jamCacheMax) > 0 ? Math.floor(options.jamCacheMax) : 64;
     // 客户端工具表落盘：插件重载后、或 Capy 在设置页“测试连接”时还没有活跃 jam 上下文，
     // mcp_sync 仍能拿到最近一次 DSH 请求声明的工具表，而不是回报空列表。
     if (options.stateDir) {
@@ -724,6 +731,7 @@ export class ToolBridgeHub {
       this.persistedClientToolsAt = this.now();
       this.recentClientTools = context.clientTools;
       this.recentClientToolsAt = this.now();
+      this.rememberJamTools(jamId, context.clientTools);
       this.schedulePersistClientTools();
     }
     if (session && !session.closed)
@@ -747,6 +755,36 @@ export class ToolBridgeHub {
   }
   latestClientTools() {
     return this.latestClientToolsInfo().tools;
+  }
+  rememberJamTools(jamId, tools) {
+    if (!jamId || !Array.isArray(tools) || tools.length === 0)
+      return;
+    if (this.jamToolCache.has(jamId))
+      this.jamToolCache.delete(jamId);
+    this.jamToolCache.set(jamId, { tools, at: this.now() });
+    while (this.jamToolCache.size > this.jamCacheMax) {
+      const oldest = this.jamToolCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.jamToolCache.delete(oldest);
+    }
+  }
+  // mcp_sync 专用：优先该 jam 自己的上下文工具表，其次该 jam 最近一次使用的工具表，
+  // 避免并发会话之间互相串用对方工具表；最后才退回全局最近/落盘缓存。
+  clientToolsForJam(jamId) {
+    if (jamId) {
+      const context = this.contexts.get(jamId);
+      if (context && !context.closed && Array.isArray(context.clientTools) && context.clientTools.length > 0)
+        return { tools: context.clientTools, source: "context", ageMs: 0 };
+      const cached = this.jamToolCache.get(jamId);
+      if (cached && this.now() - cached.at <= this.jamCacheTtlMs)
+        return { tools: cached.tools, source: "jam-cache", ageMs: Math.max(0, this.now() - cached.at) };
+    }
+    const fallback = this.latestClientToolsInfo();
+    return {
+      tools: fallback.tools,
+      source: fallback.source === "context" ? "other-jam" : fallback.source,
+      ageMs: fallback.ageMs,
+    };
   }
   schedulePersistClientTools() {
     if (!this.clientToolsFile)
@@ -883,13 +921,7 @@ export class ToolBridgeHub {
     if (pending.invocationId)
       this.pendingByInvocation.set(pending.invocationId, pending);
     context.roundCalls.push({ callId, call });
-    if (!context.toolTimer) {
-      context.toolTimer = setTimeout(() => {
-        context.toolTimer = null;
-        this.handleTimeout(jamId);
-      }, this.waitMs);
-      context.toolTimer.unref?.();
-    }
+    this.scheduleToolTimer(context);
     this.scheduleBatch(context);
     return { held: true, callId };
   }
@@ -902,6 +934,8 @@ export class ToolBridgeHub {
     if (context && context.pending.size === 0 && context.toolTimer) {
       clearTimeout(context.toolTimer);
       context.toolTimer = null;
+    } else if (context && context.pending.size > 0) {
+      this.scheduleToolTimer(context);
     }
     this.pendingByCall.delete(pending.callId);
     if (pending.invocationId)
@@ -1013,6 +1047,7 @@ export class ToolBridgeHub {
       this.recentClientToolsAt = this.now();
       this.persistedClientTools = context.clientTools;
       this.persistedClientToolsAt = this.now();
+      this.rememberJamTools(jamId, context.clientTools);
       this.schedulePersistClientTools();
     }
     this.contexts.delete(jamId);
@@ -1058,6 +1093,50 @@ export class ToolBridgeHub {
     } catch {}
     this.unregister(jamId, "工具调用等待超时");
     this.closeSession(jamId);
+  }
+  // 自动计时器按每个 pending 的截止时间触发：部分超时只结算到期项、其余并行调用继续等；
+  // 显式 handleTimeout(jamId) 的全量中断语义保持给调用方/测试使用。
+  scheduleToolTimer(context) {
+    if (!context || context.closed || context.pending.size === 0) {
+      if (context?.toolTimer) {
+        clearTimeout(context.toolTimer);
+        context.toolTimer = null;
+      }
+      return;
+    }
+    if (context.toolTimer)
+      clearTimeout(context.toolTimer);
+    let nextDue = Infinity;
+    for (const pending of context.pending.values())
+      nextDue = Math.min(nextDue, pending.createdAt + this.waitMs);
+    const delay = Math.max(10, nextDue - this.now());
+    context.toolTimer = setTimeout(() => {
+      context.toolTimer = null;
+      this.sweepToolTimeouts(context.jamId);
+    }, delay);
+    context.toolTimer.unref?.();
+  }
+  sweepToolTimeouts(jamId) {
+    const context = this.contexts.get(jamId);
+    if (!context || context.closed || context.pending.size === 0)
+      return;
+    const now = this.now();
+    const expired = [...context.pending.values()].filter((pending) => now - pending.createdAt >= this.waitMs);
+    if (expired.length === 0) {
+      this.scheduleToolTimer(context);
+      return;
+    }
+    if (expired.length >= context.pending.size) {
+      this.handleTimeout(jamId);
+      return;
+    }
+    for (const pending of expired) {
+      const rawSummary = String(pending.params?.command ?? pending.params?.path ?? pending.params?.file_path ?? pending.params?.name ?? "");
+      const summary = rawSummary.replace(/\s+/gu, " ").trim().slice(0, 80);
+      const detail = summary ? `（${summary}）` : "";
+      this.fail(jamId, pending.callId, `工具 ${pending.handler}${detail} 超过 ${Math.round(this.waitMs / 1000)}s 未回传结果，本次调用按超时结算。${UNRETURNED_TOOL_CAUTION}`);
+    }
+    this.scheduleToolTimer(context);
   }
 }
 
