@@ -529,15 +529,19 @@ test("PublicSseNormalizer：前缀去重、transcript 校正、dropped 清空、
 })
 
 test("buildUsage / withDeviceWindow：余额、Token、无头设备窗口，resetsAt 为 ISO", () => {
-  const unlimited = buildUsage({ tokens: { inputTokens: 1200, outputTokens: 300 } }, { unlimited: true, currency: "usd" })
+  const unlimited = buildUsage({ from: "2026-12-01T00:00:00.000Z", tokens: { inputTokens: 1200, outputTokens: 300 } }, { unlimited: true, currency: "usd" })
   assert.equal(unlimited.plan, "Unlimited")
   assert.equal(unlimited.windows[0].name, "余额")
   assert.equal(unlimited.windows[0].used, 0)
   assert.equal(unlimited.windows[0].display, "无限额度")
-  assert.equal(unlimited.windows[1].name, "Token")
+  assert.equal(unlimited.windows[1].name, "本期 Token")
   assert.equal(unlimited.windows[1].aside, true)
   assert.equal(unlimited.windows[1].amount, undefined)
   assert.equal(unlimited.windows[1].limit, undefined)
+  assert.match(unlimited.windows[1].display, /^本期（12\/01 起）输入 1\.2k \/ 输出 300 tokens$/u)
+
+  const withCache = buildUsage({ from: "2026-12-01T00:00:00.000Z", tokens: { inputTokens: 182_260_054, outputTokens: 1_100_599, cacheReadTokens: 167_153_847, cacheWriteTokens: 202_399 } }, { remainingDollars: 1 })
+  assert.match(withCache.windows[1].display, /输入 182\.3M（缓存读 167\.2M \/ 写 202\.4k） \/ 输出 1\.1M tokens$/u)
 
   const remaining = buildUsage({}, { remainingDollars: 12.5, currency: "USD", periodEnd: "2026-12-31T00:00:00Z" })
   assert.equal(remaining.windows[0].used, 0)
@@ -550,8 +554,9 @@ test("buildUsage / withDeviceWindow：余额、Token、无头设备窗口，rese
   assert.equal(exhausted.windows[0].display, "余额已用尽")
 
   const unknown = buildUsage({}, {})
-  assert.equal(unknown.windows[0].used, 100)
-  assert.equal(unknown.windows[0].display, "余额未知")
+  // 真实接口对纯免费账号返回 remainingDollars:null 等全空字段；不能显示成“余额 100%”。
+  assert.equal(unknown.windows[0].used, 0)
+  assert.equal(unknown.windows[0].display, "未返回余额（免费模型可用）")
 
   const withDevice = withDeviceWindow(remaining, { connected: true, name: "DESKTOP" })
   assert.equal(withDevice.windows.at(-1).name, "无头设备")
@@ -559,8 +564,11 @@ test("buildUsage / withDeviceWindow：余额、Token、无头设备窗口，rese
   assert.equal(withDevice.windows.at(-1).used, 0)
   assert.match(withDevice.windows.at(-1).display, /已连接 · DESKTOP/)
   const disconnected = withDeviceWindow(remaining, { connected: false, name: "" })
-  assert.equal(disconnected.windows.at(-1).used, 100)
+  assert.equal(disconnected.windows.at(-1).aside, true)
+  assert.equal(disconnected.windows.at(-1).used, 0)
   assert.match(disconnected.windows.at(-1).display, /未连接/)
+  // usage() 仍必须有一条可路由窗口（余额窗口的 used）
+  assert.ok(disconnected.windows.some((w) => w.aside !== true && w.used !== undefined))
 })
 
 test("ChatUseCase：createJam 带 clientKey=requestId 与 clientId，SSE 归一化正常结束", async () => {
