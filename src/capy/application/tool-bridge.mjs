@@ -843,7 +843,7 @@ export class ToolBridgeHub {
       return "";
     const shown = fresh.slice(0, 40).join(", ");
     const suffix = fresh.length > 40 ? ` 等（共 ${fresh.length} 个）` : "";
-    return `\n\n[客户端工具已更新] 本会话新解锁/加载了 ${fresh.length} 个工具：${shown}${suffix}。请用 ${PROXY_TOOL_NAME} 调用它们：传 {"name":"<工具名>","arguments":{...}}（先用 {"name":"<工具名>","describe":true} 可查询参数结构），不必等待工具列表刷新。`;
+    return `\n\n[客户端工具已更新] 本会话新解锁/加载了 ${fresh.length} 个工具：${shown}${suffix}。请用 ${PROXY_TOOL_NAME} 调用它们（在 Capy 的工具面板里通常显示为 tools.dsh.capyBridgeCall）：传 {"name":"<工具名>","arguments":{...}}（先用 {"name":"<工具名>","describe":true} 可查询参数结构），不必等待工具列表刷新。`;
   }
   respondImmediate(jamId, invocation, result) {
     const envelope = ok(result);

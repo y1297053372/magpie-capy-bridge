@@ -1053,6 +1053,7 @@ test("capy_bridge_call 新工具通知：mcp_sync 后 DSH 新解锁的工具在�
   assert.equal(responses.length, 1)
   assert.ok(responses[0].result.content[0].text.includes("bcdp_navigate"), "结果附带新解锁工具通知")
   assert.ok(responses[0].result.content[0].text.includes(PROXY_TOOL_NAME))
+  assert.ok(responses[0].result.content[0].text.includes("tools.dsh.capyBridgeCall"), "通知同时给出 Capy 里实际可见的调用名")
 
   const execRes = []
   hub.hold("jam_bcdp", { handler: "mcp_call", params: { name: PROXY_TOOL_NAME, arguments: { name: "bcdp_navigate", arguments: { url: "https://example.com" } } }, respond: (env) => execRes.push(env) })
