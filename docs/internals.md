@@ -267,7 +267,7 @@ node scripts/setup-dsh-mcp-on-demand.mjs --uninstall # 卸载
 - 最近一次成功获取并合并的目录快照写入 `stateDir()/model-catalog.json`，只用于未登录时 `config().models` 的初始声明与实时接口临时不可用时的兜底；全新状态目录在首次登录拉取前模型表为空。`CatalogUseCase` 对同账号并发请求做 inflight 去重，内存缓存 10 分钟；app 目录缓存 5 分钟。
 - 多模态能力：实时接口不提供图片/PDF 能力字段，只有经过实测验证的图片输入模型在 `VERIFIED_INPUT_CAPABILITIES` 中标注，其余模型按纯文本处理不虚报；上下文/输出上限来自实时 `limits`，未知则不填（`limit.context` 回落 128000）。
 - `provider.models` 每条模型写全 `capabilities.input` 五个布尔、`capabilities.output` 五个布尔、`toolcall`、`attachment`、`reasoning`、`temperature: false`、`interleaved: false`、`modalities`、`variants`；`free` 仅在 true 时写。
-- 额度窗口：余额（无限/可用/已用尽/未返回）、本期 Token（附加，显示统计起点与缓存读写）、无头设备（附加，仅状态文本）。`resetsAt` 统一转 ISO；`aside` 窗口不写 `amount`/`limit`。Capy 对纯免费/广告模型账号的 `/usage/balance` 返回 `remainingDollars:null, grantedDollars:null, usedDollars:null`：2026-12-27 起该情况显示 `used:0` + `未返回余额（免费模型可用）`（旧版显示 `used:100` + `余额未知`，Magpie 画成「余额 100%」像已耗尽），仍保留一条可路由窗口；无头设备状态不再用 `used:100` 表示未连接（旧版显示「无头设备 100% (未连接…)」），固定 `used:0` + `aside:true`，只由 display 表达「已连接 · 设备名 / 未连接」。
+- 额度窗口：余额（无限/可用/已用尽/未返回）、Token（附加，显示统计起点与缓存读写）、无头设备（附加，仅状态文本）。`resetsAt` 统一转 ISO；`aside` 窗口不写 `amount`/`limit`。Capy 对纯免费/广告模型账号的 `/usage/balance` 返回 `remainingDollars:null, grantedDollars:null, usedDollars:null`：2026-12-27 起该情况显示 `used:0` + `未返回余额 · 免费模型可用`（旧版显示 `used:100` + `余额未知`，Magpie 画成「余额 100%」像已耗尽），仍保留一条可路由窗口；无头设备状态不再用 `used:100` 表示未连接（旧版显示「无头设备 100% (未连接…)」），固定 `used:0` + `aside:true`，只由 display 表达「已连接 · 设备名 / 未连接」；Token 窗口显示为 `自 12/01 输入 183.3M（缓存读 168.2M / 写 202.4k） / 输出 1.1M tokens`。
 - 签到：Capy 无每日签到，`checkin` 返回 `outcome: "inactive"`。
 
 ### 请求参数处理（0.4.2）
