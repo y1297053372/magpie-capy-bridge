@@ -1,5 +1,7 @@
 # 实现细节与逆向结论
 
+> 对应当前版本：**v0.5.0**（CapyBridge）。
+
 本文记录本项目（基于 `magpie-capy-desktop` 演进）的协议对齐依据、Capy 桌面端 0.14.0 的逆向结论，以及安全边界。README 只保留用户需要知道的内容。
 
 ## 1. 逆向对象与范围
@@ -175,8 +177,8 @@
 - `hardware` 使用本机 CPU 型号、核心数、内存、OS 名称/版本；Windows 下在连接前用 PowerShell/CIM 探测（4 秒超时、进程内缓存）并映射桌面端字段：`formFactor`（cloud/server/laptop/desktop）、`vendor`、`model`、`modelIdentifier`（Lenovo 将 `version` 映射为 `model`、`Win32_ComputerSystem.Model` 映射为 `modelIdentifier`）；探测失败或非 Windows 回退 Node 基础字段，无效值省略，不伪造。`drive`/`driveEngineVersion`/`driveProtocolVersion` 在 Windows 桌面端因 drive 仅支持 Linux 而省略，本插件同样省略；`trust` 在生产版无 pin 时省略。
 - 设备 token 在 Windows 用 DPAPI 加密保存为 `tokenCiphertext`；其他平台明文保存但目录 0700、文件 0600。状态目录可用 `MAGPIE_CAPY_STATE_DIR` 覆盖。
 - 机器工具：默认 `files`（文件类 `worktree_ensure`、`worktree_list`、`read`、`file_read`、`write`、`edit`、`file_write`）；`MAGPIE_CAPY_MACHINE_TOOLS=full` 才额外允许 `bash`，`off` 全部拒绝。`bash` 使用环境变量白名单、不加载 profile、超时杀进程组，审计只记录命令摘要、耗时与退出码，不记录 stdout/stderr。拒绝消息会带上当前模式与允许的文件工具列表，并明确要求模型不要重试（`files` 下 `bash` 返回「不要重试 bash；请改用文件工具，或告知用户设置 `MAGPIE_CAPY_MACHINE_TOOLS=full` 并重启」），避免模型反复重试被禁用的工具。
-- 工具桥主轨（0.4.2 起默认 `MAGPIE_CAPY_NATIVE_TOOL_BRIDGE=1`）：不再把客户端工具表以 JSON 信封注入提示词；Capy 正常使用自己的原生工具，设备隧道 `POST /v1/invocations` 的 `bash`/`shell`/`read`/`write`/`edit`/`apply_patch`/`file_read`/`file_write`/`mcp_call` 由 `ToolBridgeHub.hold()` 映射成客户端工具调用并经 `JamSession` 以 `held_tool` 事件交给客户端；客户端回传的 `role: tool` 结果经 `settle()` + `shapeClientResult()` 整形回 Capy 原生结果信封（`bash` → `{kind:"bash",stdout,stderr,exitCode,...}`，`read` → `{kind:"read",content,offset,totalLines,...}`）。参数按客户端工具 schema 映射：`bash`/`shell` 在客户端只有 PowerShell 工具（如 Windows 上的 DSH `pwsh`）时自动包进 Git Bash（`C:\Program Files\Git\bin\bash.exe` 优先）执行，`cwd` → `workdir`、`timeout` → `timeoutMs`，客户端未声明则不传；`read.limit` 夹到 1e4；`read`/`write`/`edit` 的相对路径按 Capy worktree 根解析；OpenAI 兼容客户端回传结果无 `isError` 字段时从文本推断（`[exit code: N]`、`Error:` 前缀）。realtime 上 `execute` 及可桥接原生工具的 `native_tool` 事件仅作通知、不计数不熔断；`message_user` 仍是唯一允许原生调用的 Capy 工具。realtime 不可用或 `MAGPIE_CAPY_NATIVE_TOOL_BRIDGE=0` 时回退旧 JSON 信封模式。Capy 服务端 Agent 启动时会自动扫描其临时 worktree 的 `AGENTS.md`/`CLAUDE.md`，插件在 `/v1/invocations` 入口直接短路为事实性说明 `This Capy worktree has no instruction file; project instructions are provided by the client in the conversation.`（真实项目指令仍由客户端在 SYSTEM 块派发）；客户端侧仍保留把这类路径改写到 0 字节空文件的兜底。
-- 旧 JSON 信封模式（回退，`MAGPIE_CAPY_NATIVE_TOOL_BRIDGE=0` 或 realtime 不可用）：Capy `createJam` 没有原生 `tools` 字段；插件把请求里的 `tools` 定义拼进提示词，明确要求模型只使用这些工具、不直接调用 Capy 内置工具（`execute`/`read`/`write`/`edit`/`bash` 等，即使客户端工具同名也走 JSON 信封；`message_user` 是唯一允许原生调用的 Capy 工具），需要工具时返回 `{"tool_calls":[...]}`；插件解析后转成 OpenAI `tool_calls` 交给 opencode/magpie 执行，权限、MCP、子代理与技能管理仍走客户端。提示词明确禁止把 `message_user` 放进该 JSON 信封（`message_user` 是 Capy 原生工具，应原生调用）；流式路径在嗅探前会清洗正文后的 `message_user` 信封：若正文已输出则丢弃信封，若只有信封则还原其中的 `state: "final"` 文本，避免 JSON 混进最终回答。请求侧在 `chat.stream` 之前对 assistant 消息的文本 content 做同样清洗（`sanitizeMessageUserMessages` / `stripMessageUserEnvelopes`）：正文 + 信封删信封，只有信封还原 final 文本，只取第一个 final 信封；不改 user/system/tool、`toolCalls` 与非文本 part。Capy 内置工具由 Capy 服务端定义，插件无法从 API 禁用；可用 `MAGPIE_CAPY_PROMPT_VARIANT=minimal` 或 `MAGPIE_CAPY_MACHINE_TOOLS=off` 降低其可用性。工具桥请求期间，`NativeToolGuard` 按 jam id 标记当前线程，无头设备隧道拒绝该线程未声明的原生机器工具（`worktree_ensure`/`worktree_list` 仍放行以免影响工作区初始化），并返回带客户端工具列表的拒绝消息。0.3.0 起设备工具调用走 hold/settle：设备隧道收到 `POST /v1/invocations` 时按 `x-capy-thread` 找到 jam，`ToolBridgeHub.hold` 把 `bash`/`read`/`write`/`edit`/`apply_patch`/`file_read`/`file_write`/`mcp_call` 映射成客户端工具调用（精确名、别名、关键词、`execute` 兜底；参数按客户端 schema 映射），挂起设备调用并通过 `JamSession` 的 `held_tool` 事件返回 `tool` 事件；下一轮客户端回传 `role: tool` 后，`settle` 把结果按 Capy 设备 handler 的真实 schema 整形并回填，同一个 jam 继续执行，不再 `interrupt` 线程或丢弃复用绑定。`tool_choice=none`、指定工具不匹配、`parallel_tool_calls=false` 的第二个调用、缺少必需参数或客户端未声明可承接工具时返回明确的失败结果；等待超时自动失败 pending、保留线程映射并 `interrupt`（重试复用同一 jam）。`execute` 仍是云端工具，其内部 `tools.capy.bash` 等设备调用会被 hold 并映射到客户端声明的 `execute` 代码（`tools.capy.*` 改写为客户端 `tools.*`）；非设备工具（如 `wait`/`websearch`）保留延迟回退转换并遵守 `tool_choice`。`GET /v1/invocations/<id>` 长轮询与 `POST /v1/invocations/<id>/cancel` 已接入；`call.id` 在 Chat Completions、Responses 流式/非流式与 `sniffToolPrefix` 路径中保留。非流式路径的 `sniffToolPrefix` 也直接识别 `tool` 事件并返回 `{ kind: "tool", calls }`，因此 `stream: false` 的 `/chat/completions` 与 `/responses` 同样能返回 `tool_calls` / `function_call`。
+- 工具桥主轨（0.5.0 起默认 `MAGPIE_CAPY_NATIVE_TOOL_BRIDGE=1`）：不再把客户端工具表以 JSON 信封注入提示词；Capy 正常使用自己的原生工具，设备隧道 `POST /v1/invocations` 的 `bash`/`shell`/`read`/`write`/`edit`/`apply_patch`/`file_read`/`file_write`/`mcp_call` 由 `ToolBridgeHub.hold()` 映射成客户端工具调用并经 `JamSession` 以 `held_tool` 事件交给客户端；客户端回传的 `role: tool` 结果经 `settle()` + `shapeClientResult()` 整形回 Capy 原生结果信封（`bash` → `{kind:"bash",stdout,stderr,exitCode,...}`，`read` → `{kind:"read",content,offset,totalLines,...}`）。参数按客户端工具 schema 映射：`bash`/`shell` 在客户端只有 PowerShell 工具（如 Windows 上的 DSH `pwsh`）时自动包进 Git Bash（`C:\Program Files\Git\bin\bash.exe` 优先）执行，`cwd` → `workdir`、`timeout` → `timeoutMs`，客户端未声明则不传；`read.limit` 夹到 1e4；`read`/`write`/`edit` 的相对路径按 Capy worktree 根解析；OpenAI 兼容客户端回传结果无 `isError` 字段时从文本推断（`[exit code: N]`、`Error:` 前缀）。realtime 上 `execute` 及可桥接原生工具的 `native_tool` 事件仅作通知、不计数不熔断；`message_user` 仍是唯一允许原生调用的 Capy 工具。realtime 不可用或 `MAGPIE_CAPY_NATIVE_TOOL_BRIDGE=0` 时回退旧 JSON 信封模式。Capy 服务端 Agent 启动时会自动扫描其临时 worktree 的 `AGENTS.md`/`CLAUDE.md`，插件在 `/v1/invocations` 入口直接短路为事实性说明 `This Capy worktree has no instruction file; project instructions are provided by the client in the conversation.`（真实项目指令仍由客户端在 SYSTEM 块派发）；客户端侧仍保留把这类路径改写到 0 字节空文件的兜底。
+- 旧 JSON 信封模式（回退，`MAGPIE_CAPY_NATIVE_TOOL_BRIDGE=0` 或 `MAGPIE_CAPY_REALTIME=0` 整体关闭实时通道）：Capy `createJam` 没有原生 `tools` 字段；插件把请求里的 `tools` 定义拼进提示词，明确要求模型只使用这些工具、不直接调用 Capy 内置工具（`execute`/`read`/`write`/`edit`/`bash` 等，即使客户端工具同名也走 JSON 信封；`message_user` 是唯一允许原生调用的 Capy 工具），需要工具时返回 `{"tool_calls":[...]}`；插件解析后转成 OpenAI `tool_calls` 交给 opencode/magpie 执行，权限、MCP、子代理与技能管理仍走客户端。提示词明确禁止把 `message_user` 放进该 JSON 信封（`message_user` 是 Capy 原生工具，应原生调用）；流式路径在嗅探前会清洗正文后的 `message_user` 信封：若正文已输出则丢弃信封，若只有信封则还原其中的 `state: "final"` 文本，避免 JSON 混进最终回答。请求侧在 `chat.stream` 之前对 assistant 消息的文本 content 做同样清洗（`sanitizeMessageUserMessages` / `stripMessageUserEnvelopes`）：正文 + 信封删信封，只有信封还原 final 文本，只取第一个 final 信封；不改 user/system/tool、`toolCalls` 与非文本 part。Capy 内置工具由 Capy 服务端定义，插件无法从 API 禁用；可用 `MAGPIE_CAPY_PROMPT_VARIANT=minimal` 或 `MAGPIE_CAPY_MACHINE_TOOLS=off` 降低其可用性。工具桥请求期间，`NativeToolGuard` 按 jam id 标记当前线程，无头设备隧道拒绝该线程未声明的原生机器工具（`worktree_ensure`/`worktree_list` 仍放行以免影响工作区初始化），并返回带客户端工具列表的拒绝消息。0.3.0 起设备工具调用走 hold/settle：设备隧道收到 `POST /v1/invocations` 时按 `x-capy-thread` 找到 jam，`ToolBridgeHub.hold` 把 `bash`/`read`/`write`/`edit`/`apply_patch`/`file_read`/`file_write`/`mcp_call` 映射成客户端工具调用（精确名、别名、关键词、`execute` 兜底；参数按客户端 schema 映射），挂起设备调用并通过 `JamSession` 的 `held_tool` 事件返回 `tool` 事件；下一轮客户端回传 `role: tool` 后，`settle` 把结果按 Capy 设备 handler 的真实 schema 整形并回填，同一个 jam 继续执行，不再 `interrupt` 线程或丢弃复用绑定。`tool_choice=none`、指定工具不匹配、`parallel_tool_calls=false` 的第二个调用、缺少必需参数或客户端未声明可承接工具时返回明确的失败结果；等待超时自动失败 pending、保留线程映射并 `interrupt`（重试复用同一 jam）。`execute` 仍是云端工具，其内部 `tools.capy.bash` 等设备调用会被 hold 并映射到客户端声明的 `execute` 代码（`tools.capy.*` 改写为客户端 `tools.*`）；非设备工具（如 `wait`/`websearch`）保留延迟回退转换并遵守 `tool_choice`。`GET /v1/invocations/<id>` 长轮询与 `POST /v1/invocations/<id>/cancel` 已接入；`call.id` 在 Chat Completions、Responses 流式/非流式与 `sniffToolPrefix` 路径中保留。非流式路径的 `sniffToolPrefix` 也直接识别 `tool` 事件并返回 `{ kind: "tool", calls }`，因此 `stream: false` 的 `/chat/completions` 与 `/responses` 同样能返回 `tool_calls` / `function_call`。
 - 路径约束：拒绝 NUL、Windows UNC/设备路径、盘符相对路径、符号链接逃逸；`worktree_ensure` 的 root 必须位于 worktree base 内；配置或镜像了 linked 工作区时，`worktree_ensure` 按请求 root 精确匹配 linked 根目录（或 linked 根目录内、且不在 worktree base 内的路径），否则仍按 worktree base 处理；`ChatUseCase` 在 `createJam` 前按 jam id 绑定 linked 根目录，机器工具优先使用该 jam 的根目录；`JamRootRegistry` 按 jam id 记录 root，TTL 30 分钟、容量 64。
 - 账号暂停：隧道连接失败时先探测 `GET /app/me`（5 秒超时）；若返回 403 且 `_tag` 为 `capy/AccountSuspended`，关闭现有设备、不重新配对，并按账号退避 60 秒；退避期内直接返回暂停错误，不再发起隧道或配对请求。`createJam`/`getJam` 返回暂停时也会触发同一退避，且 `promptVariant` 回退不会对暂停账号重复请求。
 
@@ -270,7 +272,7 @@ node scripts/setup-dsh-mcp-on-demand.mjs --uninstall # 卸载
 - 额度窗口：余额（无限/可用/已用尽/未返回）、Token（附加，显示统计起点与缓存读写）、无头设备（附加，仅状态文本）。`resetsAt` 统一转 ISO；`aside` 窗口不写 `amount`/`limit`。Capy 对纯免费/广告模型账号的 `/usage/balance` 返回 `remainingDollars:null, grantedDollars:null, usedDollars:null`：2026-12-27 起该情况显示 `used:0` + `未返回余额 · 免费模型可用`（旧版显示 `used:100` + `余额未知`，Magpie 画成「余额 100%」像已耗尽），仍保留一条可路由窗口；无头设备状态不再用 `used:100` 表示未连接（旧版显示「无头设备 100% (未连接…)」），固定 `used:0` + `aside:true`，只由 display 表达「已连接 · 设备名 / 未连接」；Token 窗口显示为 `自 12/01 输入 183.3M（缓存读 168.2M / 写 202.4k） / 输出 1.1M tokens`。
 - 签到：Capy 无每日签到，`checkin` 返回 `outcome: "inactive"`。
 
-### 请求参数处理（0.4.2）
+### 请求参数处理（0.5.0）
 
 - `max_tokens` / `max_completion_tokens`（Responses 为 `max_output_tokens`）转为本地近似输出上限：按 `estimateTokens` 口径截断文本，chat 返回 `finish_reason: "length"`，Responses 返回 `status: "incomplete"` 与 `incomplete_details.reason: "max_output_tokens"`；工具调用与推理事件不参与文本截断。
 - `stop` 为本地文本停止序列：跨分片匹配，命中即截断并 `finish_reason: "stop"`；最多 16 个、单个不超过 256 字符。
@@ -281,14 +283,14 @@ node scripts/setup-dsh-mcp-on-demand.mjs --uninstall # 卸载
 - 工具路径：`apply_patch` 补丁内 `*** Add File` / `*** Update File` / `*** Delete File` / `*** Move to` 的相对路径按 Capy worktree 根解析为绝对路径，绝对路径原样保留。
 - usage：realtime `step-finish`/`finish` 的 usage 额外解析 `cacheWriteTokens`（兼容 `cacheWriteInputTokens`、`cache_creation_input_tokens`、`cache_write_tokens`、`cacheWrite` 等命名）并累计 `reasoningTokens`；Chat Completions 输出 `prompt_tokens_details.cache_write_tokens` 与 `completion_tokens_details.reasoning_tokens`，Responses 输出 `input_tokens_details.cached_tokens` / `cache_write_tokens` 与 `output_tokens_details.reasoning_tokens`。
 
-### 发给 Capy 的提示词格式（0.4.2）
+### 发给 Capy 的提示词格式（0.5.0）
 
 - 新线程 `buildPrompt`：system 原样放一个 `[CAPY SYSTEM#<8位nonce>]` 块；用户/助手/工具调用/工具结果依次用 `[CAPY USER#nonce]`、`[CAPY ASSISTANT#nonce]`、`[CAPY TOOL-CALLS#nonce]`、`[tool result: name] (call_id=...)` 标记。nonce 取请求 uuid 的前 8 位随机十六进制；内容里出现的 `[CAPY ` 与 `<<<CAPY:` 会被转义，防止伪造角色标签。
 - 不再输出 `CONVERSATION` 分隔标记；assistant 文本里不再重复附 `[调用工具: ...]` 后缀（工具调用统一在 `TOOL-CALLS` 的 JSON 里）；只有工具调用没有正文时不生成空的 `ASSISTANT` 块。
 - 复用线程：去掉 DSH 回传历史里 Capy 已经产出的 assistant 文本回声；若剩余消息全是新的 user 消息，直接发送用户原文（多条以空行分隔），不再包成 `- [user]` 列表。仍有工具结果/工具调用等消息时回退 `buildDeltaPrompt`。
 - 主轨（MCP 已注册）不再追加任何工具提示词；只有 `tool_choice` 非 auto 或 `response_format` 为 JSON 时才追加一行短约束。冷启动 MCP 未注册时的 `clientToolHint` 只列工具名不再带描述。
 - 模型可见的错误文本精简：主轨未映射原生工具的阻断语、`ToolBridgeHub.hold()` 未声明承接工具的拒绝语不再列出全部客户端工具名（原最多 134 个）。
-- 旧 JSON 信封回退模式（`MAGPIE_CAPY_NATIVE_TOOL_BRIDGE=0` 或 realtime 不可用）仍使用 `PromptToolBridge.instruction` 的长英文说明与 JSON 信封，不在主轨路径上。
+- 旧 JSON 信封回退模式（`MAGPIE_CAPY_NATIVE_TOOL_BRIDGE=0` 或 `MAGPIE_CAPY_REALTIME=0`）仍使用 `PromptToolBridge.instruction` 的长英文说明与 JSON 信封，不在主轨路径上。
 
 ## 7. 错误映射
 
@@ -331,18 +333,21 @@ node scripts/setup-dsh-mcp-on-demand.mjs --uninstall # 卸载
 | `MAGPIE_CAPY_DEVICE_ID` | 固定 `createJam` 的 `deviceId`（`device_...`，不是 `machine_...`）；不设时自动选择匹配工作区的已连接设备 |
 | `MAGPIE_CAPY_WORKSPACE` | 固定工作区：`linked:<绝对目录>`、`worktree[:repo1,repo2]` 或 JSON；不设时自动匹配 `linked`，匹配不到才用 `{ kind: "worktree" }` |
 | `MAGPIE_CAPY_PROMPT_VARIANT` | `auto` / `default`（默认不发 variant）/ `minimal`（显式尝试，403 回退） |
-| `MAGPIE_CAPY_NATIVE_TOOL_BRIDGE` | `1` 原生工具桥主轨（默认）；`0` 回退旧 JSON 信封提示词模式；realtime 不可用时自动回退 |
+| `MAGPIE_CAPY_NATIVE_TOOL_BRIDGE` | `1` 原生工具桥主轨（默认）；`0` 回退旧 JSON 信封提示词模式。实时通道已配置但暂不可用时返回 `upstream_unavailable` 可重试错误、不静默降级（`MAGPIE_CAPY_REALTIME=0` 整体关闭时才走旧信封） |
 | `MAGPIE_CAPY_REALTIME` | `1`（默认，realtime 优先）/ `0`（关闭，直接走公共 SSE；关闭时线程复用也关闭） |
 | `MAGPIE_CAPY_THREAD_REUSE` | `1`（默认，启用线程复用）/ `0`（关闭） |
 | `MAGPIE_CAPY_THREAD_TTL_MS` | 线程复用 TTL，默认 `21600000`（6 小时） |
-| `MAGPIE_CAPY_TOOL_WAIT_MS` | 工具桥等待客户端回传结果的时限，默认 `600000`（10 分钟），超时结算未回传调用并关闭对应会话桥 |
+| `MAGPIE_CAPY_TOOL_WAIT_MS` | 工具桥等待客户端回传结果的单调用截止时限，默认 `600000`（10 分钟）；部分超时只结算到期调用，其余并行工具继续等待（全部超时才关闭会话桥） |
 | `MAGPIE_CAPY_MCP_RESULT_MAX_CHARS` | `mcp_call` 回传给 Capy 的单条文本结果最大字符数，默认 `120000`，超出按 7:3 保留头尾并插入省略说明 |
 | `MAGPIE_CAPY_THREAD_MAX` | 线程复用最多保留条数，默认 `256` |
 | `MAGPIE_CAPY_THREAD_PERSIST` | `1`（默认，按账号持久化线程与 `previous_response_id` 映射）/ `0`（仅内存） |
 | `MAGPIE_CAPY_PREWARM_DEVICE` | `1`（默认，登录/刷新/模型列表时后台预热设备隧道）/ `0`（关闭） |
 | `MAGPIE_CAPY_PROXY` | 代理 URL；`off` 禁用 |
 | `MAGPIE_CAPY_PROXY_FALLBACK` | `direct` 允许代理失败时直连兜底 |
-| `MAGPIE_CAPY_MACHINE_TOOLS` | `full`（默认，启用全部）/ `files`（仅文件类）/ `off`（全部禁用） |
+| `MAGPIE_CAPY_MACHINE_TOOLS` | `files`（默认，仅文件类）/ `full`（额外允许设备直接执行 bash，不推荐）/ `off`（全部禁用） |
+| `MAGPIE_CAPY_MAX_REQUEST_MB` | 请求体大小上限（MiB），默认 `64` |
+| `MAGPIE_CAPY_REUSE_ON_COMPACTION` | `1`（默认，compaction 导致前缀失配时原地接续）/ `0`（关闭，改为新线程重发） |
+| `MAGPIE_CAPY_DEVICE_OFFLINE_GRACE_MS` | 设备离线且实时流静默超过该时长（毫秒，默认 `30000`）后中止本次请求并中断云端挂起线程 |
 | `MAGPIE_CAPY_STATE_DIR` | 设备状态目录 |
 | `MAGPIE_CAPY_DEVICE_NAME` | 设备显示名 |
 | `MAGPIE_CAPY_WORKTREE_BASE` | 无头设备 worktree 根目录 |
