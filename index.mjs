@@ -321,6 +321,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   const cache = new MemoryCache(() => clock.now())
   const app = new CapyAppClient(fetchImpl, undefined, createDesktopVersionProbe({
     fetchImpl,
+    stateDir: stateDir(),
     onWarn: (message) => logger.warn(message),
   }))
   const publicApi = new CapyPublicClient(fetchImpl)
@@ -354,7 +355,11 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   const emptyFrameworkFile = ensureEmptyInstructionFile(stateDir())
   const store = new FileSecretStore(undefined, { onWarn: (message) => logger.warn(message) })
   const nativeToolGuard = new NativeToolGuard()
-  const toolBridge = new ToolBridgeHub({ waitMs: 600000, stateDir: stateDir() })
+  const toolBridge = new ToolBridgeHub({
+    waitMs: Number(process.env.MAGPIE_CAPY_TOOL_WAIT_MS) > 0 ? Number(process.env.MAGPIE_CAPY_TOOL_WAIT_MS) : 600000,
+    mcpResultMaxChars: Number(process.env.MAGPIE_CAPY_MCP_RESULT_MAX_CHARS) > 0 ? Number(process.env.MAGPIE_CAPY_MCP_RESULT_MAX_CHARS) : undefined,
+    stateDir: stateDir(),
+  })
   const lastSessionByOrg = new Map()
   const conversations = new ConversationRegistry({
     ttlMs: Number(process.env.MAGPIE_CAPY_THREAD_TTL_MS) || undefined,

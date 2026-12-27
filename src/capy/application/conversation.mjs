@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
 import { textOfContent } from "../domain/chat.mjs";
 
-export const DEFAULT_THREAD_TTL_MS = 30 * 60_000;
+export const DEFAULT_THREAD_TTL_MS = 6 * 60 * 60_000;
 export const DEFAULT_THREAD_MAX = 256;
+// 过期 entry 会被 onEvict 清理掉服务端 jam；6 小时覆盖一整天的工作间隔，
+// 只有真正跨天闲置才回收。活跃期间由 STALE_PROBE 确认线程状态。
 
 function clean(value) {
   return typeof value === "string" ? value.trim() : "";
@@ -39,8 +41,17 @@ function stableHashContent(content) {
   }
   return parts;
 }
-export function hashMessages(messages) {
-  const stable = (messages ?? []).map((message) => ({
+// system/developer 消息只在建线程时作为初始提示词发送一次，续轮走 delta 不再重发；
+// 而 DSH 的 system/上下文提醒常带 Timeline 计划、记忆快照等每轮变动的段落，
+// 把它们算进前缀哈希会让正常多轮复用反复误判失效。sentCount 仍是原始消息下标。
+function isSystemRole(role) {
+  return role === "system" || role === "developer";
+}
+
+function messageDigest(message) {
+  if (!message || isSystemRole(message.role))
+    return "system";
+  return digest(JSON.stringify({
     role: message.role,
     ...message.toolCallId ? { toolCallId: message.toolCallId } : {},
     ...message.name ? { name: message.name } : {},
@@ -49,7 +60,30 @@ export function hashMessages(messages) {
       : {},
     content: stableHashContent(message.content),
   }));
-  return digest(JSON.stringify(stable));
+}
+
+export function messageDigestsOf(messages) {
+  return (messages ?? []).map(messageDigest);
+}
+
+export function hashMessages(messages) {
+  return digest(messageDigestsOf(messages).join("\n"));
+}
+
+// 定位前缀首个不一致位置，只返回下标与角色，不返回消息内容（避免敏感文本进日志）。
+export function findPrefixMismatch(messages, previousDigests, count) {
+  if (!Array.isArray(previousDigests))
+    return null;
+  const limit = Math.max(0, Number(count) || 0);
+  const current = messageDigestsOf((messages ?? []).slice(0, limit));
+  const common = Math.min(current.length, previousDigests.length);
+  for (let index = 0; index < common; index += 1) {
+    if (current[index] !== previousDigests[index])
+      return { index, role: String(messages[index]?.role ?? "") };
+  }
+  if (current.length !== previousDigests.length)
+    return { index: common, role: "length" };
+  return null;
 }
 
 export function derivedSeed(messages) {

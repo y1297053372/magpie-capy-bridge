@@ -2,11 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ChatUseCase } from "../src/capy/application/chat.mjs";
 import {
+  DEFAULT_THREAD_TTL_MS,
   ConversationRegistry,
   conversationKeyOf,
   derivedSeed,
+  findPrefixMismatch,
   hashMessages,
   lastUserText,
+  messageDigestsOf,
 } from "../src/capy/application/conversation.mjs";
 import { sniffToolPrefix } from "../src/capy/application/tool-sniff.mjs";
 import { PromptToolBridge } from "../src/capy/application/tools.mjs";
@@ -267,6 +270,94 @@ test("ChatUseCase：历史前缀变化时放弃复用并新建线程", async () 
   }, { modelId: "m", conversation: { sessionId: "s1" } }));
   assert.equal(calls.create.length, 2);
   assert.equal(calls.send.length, 0);
+});
+
+test("前缀哈希忽略 system/developer 变化，保留按消息摘要的差异位置诊断", () => {
+  const a = [
+    { role: "system", content: "Timeline plan: step 1" },
+    { role: "developer", content: "env A" },
+    { role: "user", content: "hi" },
+    { role: "assistant", content: "hello" },
+  ];
+  const b = [
+    { role: "system", content: "Timeline plan: step 2 (updated)" },
+    { role: "developer", content: "env B" },
+    { role: "user", content: "hi" },
+    { role: "assistant", content: "hello" },
+  ];
+  assert.equal(hashMessages(a), hashMessages(b));
+  assert.equal(DEFAULT_THREAD_TTL_MS, 6 * 60 * 60_000);
+  const digests = messageDigestsOf(a);
+  assert.equal(findPrefixMismatch(b, digests, 4), null);
+  const changed = [...b.slice(0, 3), { role: "assistant", content: "different" }];
+  assert.deepEqual(findPrefixMismatch(changed, digests, 4), { index: 3, role: "assistant" });
+  assert.equal(findPrefixMismatch(changed, undefined, 4), null);
+  assert.deepEqual(findPrefixMismatch(a.slice(0, 2), digests.slice(0, 4), 4), { index: 2, role: "length" });
+});
+
+test("ChatUseCase：DSH system 上下文每轮变化（Timeline/记忆快照）仍复用同一线程", async () => {
+  const { app, calls } = makeApp();
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  const { chat } = makeChat({ app, realtime: makeRealtime(), conversations });
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [{ role: "system", content: "Current Timeline plan: []" }, { role: "user", content: "hi" }],
+  }, { modelId: "m", conversation: { sessionId: "s-system" } }));
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [
+      { role: "system", content: "Current Timeline plan: [task-a active]" },
+      { role: "user", content: "hi" },
+      { role: "assistant", content: "ok" },
+      { role: "user", content: "continue please" },
+    ],
+  }, { modelId: "m", conversation: { sessionId: "s-system" } }));
+  assert.equal(calls.create.length, 1, "system 文本变动不应重开 jam");
+  assert.equal(calls.send.length, 1);
+  assert.equal(calls.send[0].jamId, "jam_1");
+  assert.equal(calls.send[0].input.text, "continue please");
+});
+
+test("previous_response_id 复用时线程状态探测与 device.ensure 并行发起", async () => {
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  const bound = conversations.bind("conv:k", {
+    jamId: "jam_par",
+    accountKey: "user_1@org_1",
+    orgId: "org_1",
+    modelId: "m",
+    targetKey: "",
+    useHeadless: true,
+    needsProbe: true,
+  });
+  let ensureDone = false;
+  let getJamStartedBeforeEnsureDone = false;
+  const app = {
+    async sessionJwt() { return "jwt" },
+    async getJam(jwt, orgId, jamId) {
+      getJamStartedBeforeEnsureDone = !ensureDone;
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      return { id: jamId, status: "idle" };
+    },
+    async sendMessage() { return { id: "m1", deduped: false } },
+  };
+  const chat = new ChatUseCase({
+    app,
+    publicApi: { async* streamThread() {} },
+    device: {
+      async ensure() { await new Promise((resolve) => setTimeout(resolve, 60)); ensureDone = true; return { id: "device_1" } },
+      async owns() { return true },
+    },
+    ids: makeIds(),
+    clock: { now: () => 1_700_000_000_000 },
+    tools: new PromptToolBridge(),
+    toolsEnabled: false,
+    realtime: makeRealtime(),
+    conversations,
+    reuseEnabled: true,
+  });
+  await collect(chat.stream(session, { model: "m", messages: [{ role: "user", content: "ping" }] }, { modelId: "m", reuseEntry: bound }));
+  assert.equal(ensureDone, true, "测试路径应实际调用了 device.ensure");
+  assert.equal(getJamStartedBeforeEnsureDone, true, "探测应在等待 device.ensure 完成前就发起");
 });
 
 test("ChatUseCase：lead 与子代理、嵌套子代理各自复用独立线程", async () => {

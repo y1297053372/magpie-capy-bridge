@@ -27,7 +27,7 @@
 ## 代码红线
 
 - 不把客户端工具表以 JSON 信封提示词注入主轨；Capy 原生工具经设备隧道 → `ToolBridgeHub` → DSH 工具。
-- 设备隧道响应体必须按 ≤65536 字节分帧；会话前缀哈希忽略 DSH 降采样/卸载的图片载荷与占位文本。
+- 设备隧道响应体必须按 ≤65536 字节分帧；会话前缀哈希忽略 system/developer 消息以及 DSH 降采样/卸载的图片载荷与占位文本（`sentCount` 仍是原始消息下标）。
 - `recoverStaleHeldTool` 只在调用方已持有会话锁且无 pending 时清理映射；不要用 `entry.busy` 当在途判据。
 - 续轮只 fail 上一轮 assistant 消息里实际交付过的 tool call，后到的并行 held 调用继续交付。
 - 新增修复必须带回归测试；改动后跑 `node scripts/check.mjs .` 与 `node scripts/privacy-scan.mjs`。

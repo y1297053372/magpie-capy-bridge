@@ -791,12 +791,13 @@ test("mcpToolsOf：剥离 DSH 的 x-mcp-header 传输标注，保留普通参数
   assert.deepEqual(tools[0].inputSchema.required, ["owner", "repo", "sha"])
 })
 
-test("ToolBridgeHub 持久化客户端工具表：重载后 latestClientTools 仍可用于 mcp_sync", () => {
+test("ToolBridgeHub 持久化客户端工具表：重载后 latestClientTools 仍可用于 mcp_sync", async () => {
   const dir = mkdtempSync(join(tmpdir(), "capybridge-tools-"))
   try {
     const first = new ToolBridgeHub({ stateDir: dir })
     first.register("jam_1", { clientTools: parseClientTools([{ type: "function", function: { name: "todo_write", description: "Record todos", parameters: { type: "object", properties: {} } } }]) })
     assert.equal(first.latestClientTools()[0].name, "todo_write")
+    await first.flushClientTools()
     const second = new ToolBridgeHub({ stateDir: dir })
     assert.deepEqual(second.latestClientTools().map((tool) => tool.name), ["todo_write"], "插件重载后仍能回放最近客户端工具表")
     assert.deepEqual(second.contextOf("jam_new")?.clientTools ?? [], [])
@@ -805,6 +806,41 @@ test("ToolBridgeHub 持久化客户端工具表：重载后 latestClientTools �
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test("ToolBridgeHub：unregister 后非对话 mcp_sync 回退仍使用最近工具表，异步落盘可重载", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "capybridge-tools-recent-"))
+  try {
+    const hub = new ToolBridgeHub({ stateDir: dir, persistDelayMs: 10 })
+    const toolsA = parseClientTools([{ type: "function", function: { name: "glob", parameters: { type: "object" } } }])
+    const toolsB = parseClientTools([{ type: "function", function: { name: "extra_search", parameters: { type: "object" } } }])
+    hub.register("jam_a", { clientTools: toolsA })
+    await hub.flushClientTools()
+    hub.unregister("jam_a")
+    hub.register("jam_b", { clientTools: toolsB })
+    hub.unregister("jam_b")
+    assert.equal(hub.contextOf("jam_b"), undefined)
+    const info = hub.latestClientToolsInfo()
+    assert.equal(info.source, "recent")
+    assert.deepEqual(info.tools.map((tool) => tool.name), ["extra_search"])
+    await hub.flushClientTools()
+    const reloaded = new ToolBridgeHub({ stateDir: dir })
+    assert.deepEqual(reloaded.latestClientTools().map((tool) => tool.name), ["extra_search"])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("shapeClientResult：mcp_call 超长文本保留头尾并标注截断，未超限不动", () => {
+  const short = shapeClientResult("mcp_call", {}, "short result", false)
+  assert.equal(short.content[0].text, "short result")
+  const longText = "A".repeat(1000) + "B".repeat(1000) + "C".repeat(1000)
+  const shaped = shapeClientResult("mcp_call", {}, longText, false, 500)
+  const out = shaped.content[0].text
+  assert.ok(out.startsWith("A".repeat(350)))
+  assert.ok(out.endsWith("C".repeat(140)))
+  assert.match(out, /已省略中间 \d+ 字符输出/u)
+  assert.ok(out.length < longText.length)
 })
 
 test("apply_patch 相对路径按 Capy worktree 根解析；绝对路径原样保留；Move to 同步改写", () => {

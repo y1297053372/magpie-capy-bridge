@@ -94,6 +94,9 @@ Magpie 桌面端：**Plugins → Add a plugin → GitHub**，填入 `y1297053372
 | `MAGPIE_CAPY_MACHINE_TOOLS` | `files` | `off` 禁用所有设备工具；`files` 允许受限文件类；`full` 才允许无头设备直接执行 bash（不推荐；客户端经工具桥执行命令不受此变量影响） |
 | `MAGPIE_CAPY_REALTIME` | `1` | `0` 关闭 realtime WS 加速（多轮线程复用也依赖实时通道） |
 | `MAGPIE_CAPY_THREAD_REUSE` / `MAGPIE_CAPY_THREAD_PERSIST` | 开 | 会话线程复用与跨重启持久化 |
+| `MAGPIE_CAPY_THREAD_TTL_MS` | `21600000`（6 小时） | 线程映射保留时长；到期淘汰时才清理服务端闲置 jam，有 `getJam` 状态探测兜底 |
+| `MAGPIE_CAPY_TOOL_WAIT_MS` | `600000`（10 分钟） | 工具桥等待客户端回传工具结果的超时时间 |
+| `MAGPIE_CAPY_MCP_RESULT_MAX_CHARS` | `120000` | 经 `mcp_call` 桥接回传给 Capy 的工具文本最大字符数，超出保留头尾并标注省略 |
 | `MAGPIE_CAPY_PROXY` | 系统代理 | 指定代理 URL，`off` 强制直连（地区不符会导致广告模型拒绝） |
 | `MAGPIE_CAPY_NATIVE_TOOL_BRIDGE` | `1` | 原生工具桥主轨（Capy 用自带工具 → 映射成客户端工具）。`0` 回退旧的 JSON 信封提示词模式；realtime 不可用时也会自动回退 |
 | `MAGPIE_CAPY_MACHINE_TOOLS` 设为 `off` 的副作用 | — | 部分会话可能因为线程未落到无头设备而提示设备错误，建议用 `files` 而非 `off` |
@@ -106,7 +109,7 @@ Magpie 桌面端：**Plugins → Add a plugin → GitHub**，填入 `y1297053372
 
 - **提示「会话正在处理中」/ 503**：本版已修复多轮文本工具信封回填时的锁不释放根因；若因外部并发同会话请求触发，稍等 1–2 秒重试即可。
 - **工具调用返回了 403 `region_unsupported` / 地区拒绝**：你的出口 IP 国家不在 Capy 广告模型放行名单里，换到支持国家的固定节点再试。
-- **日志提示 `请求里不支持的参数已忽略: max_tokens`**：Capy 线程协议由平台控制输出预算，插件按桌面契约忽略客户端采样参数，属正常提示。
+- **传了 `max_tokens` 没有严格生效到 token 整数**：Capy 线程协议由平台控制输出预算，`max_tokens`/`max_completion_tokens`/`max_output_tokens` 由插件在本地按估算 token 截断文本并返回 `finish_reason: "length"`（Responses 为 `incomplete`）；非默认采样参数（如 `temperature`/`top_p`/`n>1`）会明确返回 400 而不是静默忽略。
 - **报 `AccountSuspended`**：说明账号已被 Capy 暂停（Clerk 登录态可能仍有效，但 App 接口返回 403），插件会退避不再反复配对。请到 capy.ai 查看提示或申诉，不建议继续反复重试。
 
 ---

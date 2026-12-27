@@ -1237,7 +1237,9 @@ export class HeadlessDevice {
       if (handler === "mcp_sync") {
         const requested = Array.isArray(params.servers) ? params.servers : [];
         const context = jamId ? this.toolBridge?.contextOf?.(jamId) : null;
-        const contextTools = context?.clientTools?.length ? context.clientTools : (this.toolBridge?.latestClientTools?.() ?? []);
+        const fromContext = Boolean(context?.clientTools?.length);
+        const fallbackInfo = fromContext ? null : this.toolBridge?.latestClientToolsInfo?.();
+        const contextTools = fromContext ? context.clientTools : (fallbackInfo?.tools ?? this.toolBridge?.latestClientTools?.() ?? []);
         // 只把 Capy 原生工具集之外的 DSH 工具暴露成 MCP 工具，避免与原生 read/bash/write/edit 重复。
         const nativeNames = new Set(["read", "write", "edit", "apply_patch", "pwsh", "powershell", "bash", "shell", "read_image", "readimage", "execute"]);
         const extraTools = contextTools.filter((tool) => !nativeNames.has(String(tool.name).toLowerCase().replace(/[^a-z0-9]+/gu, "_").replace(/^_+|_+$/gu, "")));
@@ -1254,7 +1256,13 @@ export class HeadlessDevice {
             version: "2026-07-28"
           }))
         });
-        new ConsoleLogger("capy").event("mcp_sync_bridged", { serverKeys: requested.map((server) => String(server?.serverKey ?? "")), tools: tools.map((tool) => tool.name) });
+        new ConsoleLogger("capy").event("mcp_sync_bridged", {
+          serverKeys: requested.map((server) => String(server?.serverKey ?? "")),
+          count: tools.length,
+          toolsSource: fromContext ? "context" : (fallbackInfo?.source ?? "fallback"),
+          ...(!fromContext && fallbackInfo && fallbackInfo.ageMs >= 0 ? { cacheAgeSec: Math.round(fallbackInfo.ageMs / 1000) } : {}),
+          tools: tools.map((tool) => tool.name),
+        });
         const syncInvocationId = typeof record.invocationId === "string" ? record.invocationId : "";
         if (syncInvocationId)
           this.toolBridge?.recordInvocationResult?.(syncInvocationId, envelope);

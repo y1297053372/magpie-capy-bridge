@@ -19,7 +19,7 @@
 | `x-capy-client-id` | `localStorage["capy-web:client-id"]`，由 `crypto.randomUUID().replaceAll("-", "")` 生成并持久化，32 位十六进制 | 每账号生成并持久化 32 位十六进制；旧记录用 `sha256(uid:orgId:clientJwt)` 前 32 位稳定回退 |
 | `x-capy-client-timezone` | `Intl.DateTimeFormat().resolvedOptions().timeZone` | 使用运行时 IANA 时区，回退 `UTC` |
 | `x-capy-client-surface` | `desktop`（`window.capyDesktop` 存在时） | 固定 `desktop` |
-| `user-agent` | Electron 默认 UA：`Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Capy/0.14.0 Chrome/156.0.8078.100 Electron/45.3.3 Safari/537.36` | 同左；下载页版本探测失败时回退 `0.13.1` |
+| `user-agent` | Electron 默认 UA：`Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Capy/0.14.0 Chrome/156.0.8078.100 Electron/45.3.3 Safari/537.36` | 探测成功后全进程同步更新；manifest（`latest.yml`）与下载页各自独立超时（manifest 不超过 4s），失败回退最近一次探测成功的落盘版本（`stateDir/desktop-version.json`），无落盘才用内置默认版本 |
 | `origin` | `capy://app` | `capy://app` |
 | `sec-ch-ua` | Chromium 156 的 GREASE 品牌 + `Chromium` 156 | `"Not:A-Brand";v="8", "Chromium";v="156"` |
 | `sec-fetch-*` | `empty` / `cors` / `cross-site` | 同左 |
@@ -202,14 +202,22 @@
 - 流式：按顺序发送 `response.created`、`response.output_item.added`、`response.reasoning_summary_part.added`、`response.reasoning_summary_text.delta`、`response.content_part.added`、`response.output_text.delta`、`response.output_text.done`、`response.content_part.done`、`response.output_item.done`、`response.completed`；工具调用可在 reasoning 之后发送 `response.function_call_arguments.delta`/`done` 与 `response.output_item.done`，`response.completed.output` 同时包含 `reasoning` 与 `function_call` 项；错误发送 `error` 与 `response.failed`。每个事件带递增 `sequence_number`。
 - `previous_response_id`：映射到 `response_id -> 线程条目`，按账号/组织范围校验；未知、过期或跨账号返回 400 `invalid_request`；`store: false` 不保存映射。新响应 id 在线程成功完成后绑定，失败不绑定。映射默认按账号持久化到状态目录（`threads-<account>.json`），插件重启后仍可续聊；`MAGPIE_CAPY_THREAD_PERSIST=0` 可关闭。带图片/文件时仍复用原线程，上传后的 `files` 随 `sendMessage` 发送；线程忙或等待人工处理时返回 503 `upstream_unavailable`（可重试）且保留映射；线程 `failed` 时复用同一线程重试；线程不存在（404/410/missing）时丢弃映射并返回 400 `invalid_request` 提示重发完整对话历史，不静默新建线程。
 
+### MCP 客户端工具投影（mcp_sync / mcp_call）
+
+- 投影范围：设备隧道收到云端 `mcp_sync` 时，排除 Capy 原生桥接名称（`read`/`write`/`edit`/`apply_patch`/`pwsh`/`powershell`/`bash`/`shell`/`read_image`/`readimage`/`execute`），其余客户端工具经 `mcpToolsOf` 投影为 MCP `tools/list`（剥除 `x-mcp-header`），serverKey 原样回报，模型调用经 `mcp_call` → `ToolBridgeHub.hold` 分发回 DSH 同名工具。
+- 工具表来源与回退顺序：`contextOf(jamId)?.clientTools`（当前对话请求注册的工具表，来源记为 `context`）→ `ToolBridgeHub.recentClientTools`（最近一次 `register` 或 `unregister` 收尾时保存的最近工具表，跨 `unregister` 保留，来源记为 `recent`）→ 落盘缓存 `stateDir/client-tools.json`（来源记为 `persisted`）。日志 `mcp_sync_bridged` 记录 `toolsSource`、非 `context` 来源的 `cacheAgeSec` 与投影工具数。
+- 落盘策略：`register`/`unregister` 收到非空工具表时更新内存并防抖异步写 `client-tools.json`（默认 250ms 合并写入，串行链不重叠，不在模型请求关键路径做同步 `writeFileSync`）。
+- 结果回传：`mcp_call` 文本结果默认单条上限 120,000 字符（`MAGPIE_CAPY_MCP_RESULT_MAX_CHARS`），超出保留前 70% 与后 30% 并插入省略说明；原生 `bash` 结果整形为 `stdout/stderr/exitCode`。工具等待超时默认 10 分钟（`MAGPIE_CAPY_TOOL_WAIT_MS`），超时结算未回传调用并注销该 jam 的工具桥上下文。
+
 ### 线程复用
 
 - 会话键：`sha256(accountKey, orgId, modelId, targetKey, clientFingerprint, sessionId, subagentId, parentSubagentId, conversationId)` 前 32 位十六进制；`clientFingerprint` 为路由 + `Originator` + `User-Agent`，避免不同客户端共用同一会话头时串线程。magpie 头优先：`x-magpie-session`、`x-magpie-subagent`、`x-magpie-parent-subagent`；回退 `x-opencode-parent-session-id`/`x-opencode-session-id`/`x-opencode-session`、`x-claude-code-session-id`/`x-claude-code-agent-id`/`x-claude-code-parent-agent-id`、`x-magpie-conversation`/`x-capy-session`/`x-session-id`/`x-session-affinity`/`session-id`/`session_id`/`x-conversation-id`/`conversation-id`/`x-multi-turn-session-id`/`x-litellm-session-id`/`x-tfy-conversation-id`；`/chat/completions` 也读取 body 的 `conversation`/`conversation_id`/`session_id`/`prompt_cache_key`/`metadata` 会话键。lead、每个子代理、嵌套子代理（含父 id）各自独立；无声明会话时仅在消息数 ≥3 时用 system + 首条 user 派生，避免把独立单轮请求并到同一线程。
-- 复用条件：realtime 可用（`RealtimeClient.isAvailable()`）、账号/组织/模型/目标工作区与客户端指纹一致、历史前缀哈希匹配、有新消息、线程空闲或已失败（距上次使用超过 90 秒、上次是工具调用提前收尾或上次失败时先 `getJam` 确认 `status` 与 `runStatus`，最多等待约 2 秒；`idle`/`done` 与 `failed` 允许复用，`waiting` 返回 503）、并发占用等待 1.5 秒后仍忙则返回 503 `upstream_unavailable`（可重试）且不新建线程；线程不存在（404/410/missing）才丢弃映射。带图片/文件的请求同样可以复用，`files` 随 `sendMessage` 发送。
+- 复用条件：realtime 可用（`RealtimeClient.isAvailable()`）、账号/组织/模型/目标工作区与客户端指纹一致、历史前缀哈希匹配、有新消息、线程空闲或已失败（距上次使用超过 5 分钟、上次是工具调用提前收尾或上次失败时先 `getJam` 确认 `status` 与 `runStatus`，最多等待约 2 秒；`previous_response_id` 路径的探测与 `device.ensure`/会话锁 `acquire` 并行发起；`idle`/`done` 与 `failed` 允许复用，`waiting` 返回 503）、并发占用等待 1.5 秒后仍忙则返回 503 `upstream_unavailable`（可重试）且不新建线程；线程不存在（404/410/missing）才丢弃映射。带图片/文件的请求同样可以复用，`files` 随 `sendMessage` 发送。
+- 前缀哈希口径：对非 `system`/`developer` 消息逐条计算摘要（含 `toolCallId`/`name`/`toolCalls` 与文本内容，忽略图片载荷和 DSH 降采样/卸载占位文本）后整体哈希；`system`/`developer` 记为常量占位（`sentCount` 仍为原始消息数组下标），避免 DSH 系统提示里的 Timeline 计划、记忆快照等每轮变化导致前缀误失效而新建 jam 重发全历史。前缀失配时日志 `reuse_invalid` 记录 `reason` 与内存内逐消息摘要定位出的 `mismatchIndex`/`mismatchRole`（只记位置和角色，不记消息正文；`msgDigests` 不写入持久化文件）。
 - 增量投递：通过 `POST /app/orgs/{orgId}/jams/{jamId}/message`（`delivery: "queue"`，`clientKey` 为独立 UUID，载荷显式带 `mentions: []`、`model`/`files`/`editOf`/`switchTo`/`retryOf` 的 null 值）发送；工具请求发送 `buildDeltaPrompt(messages[sentCount:])`，工具提示词变化时追加；从带工具切到无工具时，Chat Completions 新建线程，Responses delta 模式追加「本轮没有提供工具」说明；普通请求只发送最后一条 user 文本。带附件时同时发送上传后的 `files`。成功后更新 `sentCount` 与前缀哈希；失败或取消保留映射并标记 `needsProbe`（首次请求失败时绑定 `sentCount = messages.length - 1` 与前缀哈希，重试复用同一线程）；同一会话的重复请求（消息完全一致）复用同一线程并重发最后一条消息。
 - 回退：`sendMessage` 返回 404/410 或线程不存在（NotFound/missing，且不是模型错误）时丢弃映射；普通 Chat Completions 回退新建线程，`previous_response_id`/`conversation` 返回 400 并提示重发完整对话历史；线程忙/等待返回 503 且保留映射，线程 `failed` 复用同一线程重试。复用线程的实时流在产出前失败时不回退公共 SSE（避免回放旧事件），直接报错、保留映射并中断线程。
 - 持久化：线程条目与 `previous_response_id` 映射按账号写入状态目录的 `threads-<account>.json`（目录 0700 / 文件 0600，临时文件 + 原子替换）；启动时恢复未过期条目，过期/损坏条目跳过并告警。`MAGPIE_CAPY_THREAD_PERSIST=0` 关闭持久化。
-- 容量：默认 TTL 30 分钟、最多 256 条；`MAGPIE_CAPY_THREAD_REUSE=0` 关闭，`MAGPIE_CAPY_THREAD_TTL_MS` 与 `MAGPIE_CAPY_THREAD_MAX` 可调。
+- 容量：默认 TTL 6 小时、最多 256 条；到期或被淘汰（`drop`/`sweep`/超容量）时 `onEvict` 延迟 15 秒复查线程仍空闲后调用 `deleteJams` 清理服务端 jam（`heldTool`/`needsProbe` 中的条目不清）。`MAGPIE_CAPY_THREAD_REUSE=0` 关闭，`MAGPIE_CAPY_THREAD_TTL_MS` 与 `MAGPIE_CAPY_THREAD_MAX` 可调。
 
 ## 5. 登录与凭据
 
@@ -303,7 +311,9 @@
 | `MAGPIE_CAPY_NATIVE_TOOL_BRIDGE` | `1` 原生工具桥主轨（默认）；`0` 回退旧 JSON 信封提示词模式；realtime 不可用时自动回退 |
 | `MAGPIE_CAPY_REALTIME` | `1`（默认，realtime 优先）/ `0`（关闭，直接走公共 SSE；关闭时线程复用也关闭） |
 | `MAGPIE_CAPY_THREAD_REUSE` | `1`（默认，启用线程复用）/ `0`（关闭） |
-| `MAGPIE_CAPY_THREAD_TTL_MS` | 线程复用 TTL，默认 `1800000`（30 分钟） |
+| `MAGPIE_CAPY_THREAD_TTL_MS` | 线程复用 TTL，默认 `21600000`（6 小时） |
+| `MAGPIE_CAPY_TOOL_WAIT_MS` | 工具桥等待客户端回传结果的时限，默认 `600000`（10 分钟），超时结算未回传调用并关闭对应会话桥 |
+| `MAGPIE_CAPY_MCP_RESULT_MAX_CHARS` | `mcp_call` 回传给 Capy 的单条文本结果最大字符数，默认 `120000`，超出按 7:3 保留头尾并插入省略说明 |
 | `MAGPIE_CAPY_THREAD_MAX` | 线程复用最多保留条数，默认 `256` |
 | `MAGPIE_CAPY_THREAD_PERSIST` | `1`（默认，按账号持久化线程与 `previous_response_id` 映射）/ `0`（仅内存） |
 | `MAGPIE_CAPY_PREWARM_DEVICE` | `1`（默认，登录/刷新/模型列表时后台预热设备隧道）/ `0`（关闭） |

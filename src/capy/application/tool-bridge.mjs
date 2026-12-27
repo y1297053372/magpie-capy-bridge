@@ -548,7 +548,23 @@ export function inferToolError(content, explicit) {
   return /^(?:[A-Za-z]*Error):\s/u.test(text.trimStart());
 }
 
-export function shapeClientResult(handler, params, content, isError = false) {
+export const DEFAULT_MCP_RESULT_MAX_CHARS = 120_000;
+
+// 桥接回传给 Capy 云端的大段工具输出需要保留头尾、只截断中段，
+// 避免单次大输出把 Capy 上下文灌满。
+export function truncateToolText(text, maxChars = DEFAULT_MCP_RESULT_MAX_CHARS) {
+  const value = String(text ?? "");
+  const limit = Number(maxChars);
+  if (!Number.isFinite(limit) || limit <= 0 || value.length <= limit)
+    return value;
+  const budget = Math.max(200, Math.floor(limit));
+  const head = Math.floor(budget * 0.7);
+  const tail = Math.max(0, budget - head);
+  const omitted = Math.max(0, value.length - head - tail);
+  return `${value.slice(0, head)}\n...[CapyBridge 已省略中间 ${omitted} 字符输出；请缩小范围、分页或用命令过滤后重读]...\n${value.slice(value.length - tail)}`;
+}
+
+export function shapeClientResult(handler, params, content, isError = false, maxMcpChars = DEFAULT_MCP_RESULT_MAX_CHARS) {
   const text = typeof content === "string" ? content : content == null ? "" : String(content);
   const error = isError === true;
   const args = params && typeof params === "object" && !Array.isArray(params) ? params : {};
@@ -634,7 +650,7 @@ export function shapeClientResult(handler, params, content, isError = false) {
   if (handler === "mcp_call") {
     return {
       kind: "result",
-      content: [{ type: "text", text }],
+      content: [{ type: "text", text: truncateToolText(text, maxMcpChars) }],
       isError: error
     };
   }
@@ -644,6 +660,11 @@ export function shapeClientResult(handler, params, content, isError = false) {
 export class ToolBridgeHub {
   contexts = new Map();
   persistedClientTools = [];
+  persistedClientToolsAt = 0;
+  recentClientTools = [];
+  recentClientToolsAt = 0;
+  persistTimer = null;
+  persistChain = Promise.resolve();
   pendingByCall = new Map();
   pendingByInvocation = new Map();
   resultsByInvocation = new Map();
@@ -655,6 +676,8 @@ export class ToolBridgeHub {
     this.batchMs = Math.max(1, options.batchMs ?? 100);
     this.waitMs = Math.max(1000, options.waitMs ?? 300000);
     this.now = options.now ?? (() => Date.now());
+    this.mcpResultMaxChars = Number(options.mcpResultMaxChars) > 0 ? Number(options.mcpResultMaxChars) : DEFAULT_MCP_RESULT_MAX_CHARS;
+    this.persistDelayMs = Number.isFinite(Number(options.persistDelayMs)) && Number(options.persistDelayMs) >= 0 ? Number(options.persistDelayMs) : 250;
     // 客户端工具表落盘：插件重载后、或 Capy 在设置页“测试连接”时还没有活跃 jam 上下文，
     // mcp_sync 仍能拿到最近一次 DSH 请求声明的工具表，而不是回报空列表。
     if (options.stateDir) {
@@ -663,6 +686,8 @@ export class ToolBridgeHub {
         const saved = JSON.parse(fs.readFileSync(this.clientToolsFile, "utf8"));
         if (Array.isArray(saved?.tools))
           this.persistedClientTools = saved.tools.filter((tool) => tool && typeof tool.name === "string");
+        if (Number.isFinite(Number(saved?.updatedAt)))
+          this.persistedClientToolsAt = Number(saved.updatedAt);
       } catch {}
     }
   }
@@ -691,12 +716,10 @@ export class ToolBridgeHub {
     const session = this.sessions.get(jamId);
     if (Array.isArray(context.clientTools) && context.clientTools.length > 0) {
       this.persistedClientTools = context.clientTools;
-      if (this.clientToolsFile) {
-        try {
-          fs.mkdirSync(path.dirname(this.clientToolsFile), { recursive: true });
-          fs.writeFileSync(this.clientToolsFile, JSON.stringify({ tools: context.clientTools, updatedAt: this.now() }));
-        } catch {}
-      }
+      this.persistedClientToolsAt = this.now();
+      this.recentClientTools = context.clientTools;
+      this.recentClientToolsAt = this.now();
+      this.schedulePersistClientTools();
     }
     if (session && !session.closed)
       this.flushPendingEvents(merged, session);
@@ -706,14 +729,47 @@ export class ToolBridgeHub {
     return this.contexts.get(jamId);
   }
   // mcp_sync 在设置页“测试连接”时可能还没有 jamId/上下文；回退到最近一次 DSH 请求的客户端工具表。
-  latestClientTools() {
+  latestClientToolsInfo() {
     const contexts = [...this.contexts.values()];
     for (let index = contexts.length - 1; index >= 0; index -= 1) {
-      const tools = contexts[index]?.clientTools;
-      if (Array.isArray(tools) && tools.length > 0)
-        return tools;
+      const context = contexts[index];
+      if (!context?.closed && Array.isArray(context?.clientTools) && context.clientTools.length > 0)
+        return { tools: context.clientTools, source: "context", ageMs: 0 };
     }
-    return this.persistedClientTools;
+    if (this.recentClientTools.length > 0)
+      return { tools: this.recentClientTools, source: "recent", ageMs: Math.max(0, this.now() - this.recentClientToolsAt) };
+    return { tools: this.persistedClientTools, source: "persisted", ageMs: this.persistedClientToolsAt ? Math.max(0, this.now() - this.persistedClientToolsAt) : -1 };
+  }
+  latestClientTools() {
+    return this.latestClientToolsInfo().tools;
+  }
+  schedulePersistClientTools() {
+    if (!this.clientToolsFile)
+      return;
+    if (this.persistTimer)
+      clearTimeout(this.persistTimer);
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null;
+      void this.flushClientTools();
+    }, this.persistDelayMs);
+    this.persistTimer.unref?.();
+  }
+  async flushClientTools() {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
+    if (!this.clientToolsFile)
+      return;
+    const payload = JSON.stringify({ tools: this.persistedClientTools, updatedAt: this.persistedClientToolsAt });
+    const file = this.clientToolsFile;
+    this.persistChain = this.persistChain.catch(() => {}).then(async () => {
+      try {
+        await fs.promises.mkdir(path.dirname(file), { recursive: true });
+        await fs.promises.writeFile(file, payload, "utf8");
+      } catch {}
+    });
+    await this.persistChain;
   }
   hasPending(jamId) {
     const context = this.contexts.get(jamId);
@@ -906,7 +962,7 @@ export class ToolBridgeHub {
       this.finish(pending, failureResult(String(result?.content ?? "") || "读取图片失败"));
       return true;
     }
-    this.finish(pending, shapeClientResult(pending.handler, pending.params, result?.content ?? "", inferToolError(result?.content ?? "", result?.isError === true)));
+    this.finish(pending, shapeClientResult(pending.handler, pending.params, result?.content ?? "", inferToolError(result?.content ?? "", result?.isError === true), this.mcpResultMaxChars));
     return true;
   }
   fail(jamId, toolCallId, message) {
@@ -941,6 +997,13 @@ export class ToolBridgeHub {
       context.toolTimer = null;
     }
     context.closed = true;
+    if (Array.isArray(context.clientTools) && context.clientTools.length > 0) {
+      this.recentClientTools = context.clientTools;
+      this.recentClientToolsAt = this.now();
+      this.persistedClientTools = context.clientTools;
+      this.persistedClientToolsAt = this.now();
+      this.schedulePersistClientTools();
+    }
     this.contexts.delete(jamId);
   }
   cancel(jamId, message = "调用方已取消") {

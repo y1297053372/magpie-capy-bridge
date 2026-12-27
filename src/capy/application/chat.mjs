@@ -2,12 +2,12 @@ import { accountKey } from "../domain/account.mjs";
 import { buildDeltaPrompt, buildPrompt, PROMPT_CHAR_LIMIT, textOfContent } from "../domain/chat.mjs";
 import { CapyError, isAccountSuspended } from "../domain/errors.mjs";
 import { DeviceUseCase } from "./device.mjs";
-import { conversationKeyOf, hashMessages, lastUserText } from "./conversation.mjs";
+import { conversationKeyOf, findPrefixMismatch, hashMessages, lastUserText, messageDigestsOf } from "./conversation.mjs";
 import { PublicSseNormalizer } from "./stream.mjs";
 import { forcedToolName, isBridgeableHandler, nativeToolCode, parseClientTools, rewriteCapyTools } from "./tool-bridge.mjs";
 const JWT_TTL_MS = 50000;
 const MAX_JWT_ENTRIES = 128;
-const STALE_PROBE_MS = 90_000;
+const STALE_PROBE_MS = 300_000;
 
 function onceRelease(fn) {
   let released = false;
@@ -255,6 +255,16 @@ export class ChatUseCase {
       target = reuseEntry.target;
       targetKey = reuseEntry.targetKey;
       useHeadless = reuseEntry.useHeadless === true;
+      const pendingToolResultsEarly = matchedToolResultsOf(request.messages, reuseEntry.jamId);
+      const needEarlyProbe = pendingToolResultsEarly.length === 0
+        && (reuseEntry.needsProbe === true || this.options.clock.now() - reuseEntry.lastUsed > STALE_PROBE_MS);
+      // 线程状态探测与 device.ensure / 会话锁 acquire 并行，失败对象化以免分支未走时出现未处理拒绝。
+      const earlyProbe = needEarlyProbe
+        ? this.threadState(jwt, session.orgId, reuseEntry.jamId, run.signal, session.clientId).then(
+            (state) => ({ state }),
+            (error) => ({ error }),
+          )
+        : null;
       device = useHeadless ? await this.options.device.ensure(session, run.signal) : null;
       deviceId = target?.deviceId || device?.id || "";
       projectId = target?.projectId;
@@ -283,7 +293,15 @@ export class ChatUseCase {
         let alive = true;
         const pendingToolResults = matchedToolResultsOf(request.messages, reuseEntry.jamId);
         if (pendingToolResults.length === 0 && (reuseEntry.needsProbe === true || this.options.clock.now() - reuseEntry.lastUsed > STALE_PROBE_MS)) {
-          const state = await this.threadState(jwt, session.orgId, reuseEntry.jamId, run.signal, session.clientId);
+          let state;
+          if (earlyProbe && needEarlyProbe) {
+            const probed = await earlyProbe;
+            if (probed.error)
+              throw probed.error;
+            state = probed.state;
+          } else {
+            state = await this.threadState(jwt, session.orgId, reuseEntry.jamId, run.signal, session.clientId);
+          }
           if (state === "idle" || state === "failed") {
             alive = true;
           } else if (state === "missing") {
@@ -431,7 +449,19 @@ export class ChatUseCase {
                 }
               }
             } else {
-              this.options.logger?.event?.("reuse_invalid", { jamId: candidate.jamId, messages: request.messages.length, sentCount: candidate.sentCount, prefixMatch: hashMessages(request.messages.slice(0, candidate.sentCount)) === candidate.prefixHash });
+              const prefixMatch = hashMessages(request.messages.slice(0, candidate.sentCount)) === candidate.prefixHash;
+              const reason = !run.deltaInput && !exactDuplicate && request.messages.length <= candidate.sentCount
+                ? (request.messages.length < candidate.sentCount ? "shorter_than_sent" : "same_length_unmatched")
+                : (prefixMatch ? "metadata_mismatch" : "prefix_changed");
+              const mismatch = prefixMatch ? null : findPrefixMismatch(request.messages, candidate.msgDigests, candidate.sentCount);
+              this.options.logger?.event?.("reuse_invalid", {
+                jamId: candidate.jamId,
+                messages: request.messages.length,
+                sentCount: candidate.sentCount,
+                prefixMatch,
+                reason,
+                ...(mismatch ? { mismatchIndex: mismatch.index, mismatchRole: mismatch.role } : {}),
+              });
               this.options.conversations.drop(key);
               if (deltaConversation) {
                 reuseFailure = new CapyError("invalid_request", "conversation 对应的线程当前不可复用，请重发完整对话历史");
@@ -480,6 +510,7 @@ export class ChatUseCase {
         if (keepForTool || (!keepForError && !run.reuseEntry && !run.deltaInput)) {
           patch.sentCount = sentCountNow;
           patch.prefixHash = prefixHashNow;
+          patch.msgDigests = messageDigestsOf(request.messages);
         }
         if (key && this.options.conversations?.bindIfCurrent(key, entry, patch))
           boundEntry = entry;
@@ -502,6 +533,7 @@ export class ChatUseCase {
               useHeadless,
               sentCount: keepForError ? errorSentCount : sentCountNow,
               prefixHash: keepForError ? errorPrefixHash : prefixHashNow,
+              msgDigests: messageDigestsOf(keepForError ? request.messages.slice(0, errorSentCount) : request.messages),
               toolHash,
               needsProbe,
               heldTool: keepForTool,

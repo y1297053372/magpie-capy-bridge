@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import path from "node:path";
+
 export const CAPY_DOWNLOAD_URL = "https://capy.ai/download";
 export const CAPY_UPDATE_MANIFEST_URL = "https://downloads.capy.ai/stable/latest.yml";
 export const FALLBACK_DESKTOP_VERSION = "0.14.0";
@@ -45,8 +48,22 @@ export function createDesktopVersionProbe(options = {}) {
   const downloadUrl = options.downloadUrl ?? CAPY_DOWNLOAD_URL;
   const ttlMs = options.ttlMs ?? DEFAULT_VERSION_TTL_MS;
   const timeoutMs = options.timeoutMs ?? DEFAULT_VERSION_TIMEOUT_MS;
+  const manifestTimeoutMs = Number(options.manifestTimeoutMs) > 0 ? Number(options.manifestTimeoutMs) : Math.min(timeoutMs, 4000);
   const now = options.now ?? Date.now;
+  const cacheFile = typeof options.stateDir === "string" && options.stateDir.trim()
+    ? path.join(options.stateDir, "desktop-version.json")
+    : "";
   let cached = null;
+  if (cacheFile) {
+    try {
+      const saved = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+      if (typeof saved?.version === "string" && /^\d+\.\d+\.\d+$/u.test(saved.version)) {
+        // atMs=0 表示本地落盘缓存仅供兜底与首屏 UA，不命中新鲜 TTL，后台照常探测最新版本。
+        cached = { version: saved.version, atMs: 0 };
+        rememberDesktopVersion(saved.version);
+      }
+    } catch {}
+  }
   let inFlight = null;
   let negativeUntil = 0;
   let warned = false;
@@ -65,23 +82,48 @@ export function createDesktopVersionProbe(options = {}) {
     } catch {}
   }
 
+  function noteSuccess(version) {
+    cached = { version, atMs: now() };
+    negativeUntil = 0;
+    warned = false;
+    rememberDesktopVersion(version);
+    if (cacheFile) {
+      const dir = path.dirname(cacheFile);
+      void fs.promises.mkdir(dir, { recursive: true })
+        .then(() => fs.promises.writeFile(cacheFile, JSON.stringify({ version, at: now() }), "utf8"))
+        .catch(() => {});
+    }
+  }
+
+  async function fetchManifestVersion() {
+    // manifest 与下载页使用各自的超时信号：此前共用一个 6s controller，
+    // manifest 超时后 controller 已 abort，随后的下载页请求一发出就失败。
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), Math.max(1, manifestTimeoutMs));
+    try {
+      const response = await fetchImpl(CAPY_UPDATE_MANIFEST_URL, {
+        signal: controller.signal,
+        headers: { "user-agent": UA, accept: "text/yaml, text/plain;q=0.9, */*;q=0.1" }
+      });
+      if (!response?.ok)
+        return null;
+      return parseManifestVersion(await response.text());
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+
   async function probe() {
+    const manifestVersion = await fetchManifestVersion();
+    if (manifestVersion) {
+      noteSuccess(manifestVersion);
+      return manifestVersion;
+    }
     const controller = new AbortController;
     const timeoutId = setTimeout(() => controller.abort(), Math.max(1, timeoutMs));
     try {
-      const manifestResponse = await fetchImpl(CAPY_UPDATE_MANIFEST_URL, {
-        signal: controller.signal,
-        headers: { "user-agent": UA, accept: "text/yaml, text/plain;q=0.9, */*;q=0.1" }
-      }).catch(() => null);
-      if (manifestResponse?.ok) {
-        const version = parseManifestVersion(await manifestResponse.text());
-        if (version) {
-          cached = { version, atMs: now() };
-          negativeUntil = 0;
-          rememberDesktopVersion(version);
-          return version;
-        }
-      }
       const response = await fetchImpl(downloadUrl, {
         signal: controller.signal,
         headers: { "user-agent": UA }
@@ -96,9 +138,7 @@ export function createDesktopVersionProbe(options = {}) {
         noteFailure("下载页与 manifest 都没有版本号");
         return fallbackVersion();
       }
-      cached = { version, atMs: now() };
-      negativeUntil = 0;
-      rememberDesktopVersion(version);
+      noteSuccess(version);
       return version;
     } catch (error) {
       noteFailure(error instanceof Error ? error.message : String(error));
