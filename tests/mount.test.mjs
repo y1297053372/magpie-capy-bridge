@@ -13,7 +13,7 @@
 
 import test from "node:test"
 import assert from "node:assert/strict"
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 
@@ -62,6 +62,27 @@ test("requestHeader/decodeHeaderPath：读取并解码 x-magpie-work-dir", () =>
   )
   assert.equal(_internal.decodeHeaderPath(encoded), "F:\\project\\tlbb-rewrite")
   assert.equal(_internal.decodeHeaderPath(""), "")
+})
+
+test("clientWorkDirOf：优先取 DSH 最后一条工作目录快照，兼容头回退与本地存在性校验", () => {
+  const dirA = mkdtempSync(path.join(os.tmpdir(), "capy-wd-a-"))
+  const dirB = mkdtempSync(path.join(os.tmpdir(), "capy-wd-b-"))
+  try {
+    const messages = [
+      { role: "user", content: `Current working directory: ${JSON.stringify(dirA)}.` },
+      { role: "assistant", content: `Current working directory: ${JSON.stringify("C:\\not-real-assistant")}.` },
+      { role: "user", content: `<system-reminder>\nCurrent working directory: ${JSON.stringify(dirB)}.\n</system-reminder>` },
+    ]
+    assert.equal(_internal.clientWorkDirOf("http://example.test", {}, messages), path.resolve(dirB))
+    const headerInit = { headers: { "x-magpie-work-dir": encodeURIComponent(`${JSON.stringify(dirA)}.`) } }
+    assert.equal(_internal.clientWorkDirOf("http://example.test", headerInit, messages), path.resolve(dirB), "消息快照优先于请求头")
+    assert.equal(_internal.clientWorkDirOf("http://example.test", headerInit, []), path.resolve(dirA), "Magpie 抓入引号与尾点时可正确还原")
+    const badInit = { headers: { "x-magpie-work-dir": encodeURIComponent("relative/not-absolute") } }
+    assert.equal(_internal.clientWorkDirOf("http://example.test", badInit, []), "")
+  } finally {
+    rmSync(dirA, { recursive: true, force: true })
+    rmSync(dirB, { recursive: true, force: true })
+  }
 })
 
 test("conversationOf：读取 x-capy-session / x-opencode-session / 通用会话头", () => {

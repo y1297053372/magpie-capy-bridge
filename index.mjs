@@ -4,6 +4,8 @@
 // 通过无头设备隧道把 magpie 的 OpenAI 兼容请求转成 Capy 原生线程与 SSE。
 // 协议实现参考 baiz329/magpie-capy-server（MIT），详见 NOTICE.md 与 docs/internals.md。
 
+import fs from "node:fs"
+import path from "node:path"
 import { createRefreshLock } from "./src/refresh-lock.mjs"
 import { createUsageCache } from "./src/usage-cache.mjs"
 import { uidOf } from "./src/credential.mjs"
@@ -55,6 +57,7 @@ import { ensureEmptyInstructionFile, redirectFrameworkReadStream, redirectFramew
 import { PromptToolBridge } from "./src/capy/application/tools.mjs"
 import { UsageUseCase, withDeviceWindow } from "./src/capy/application/usage.mjs"
 import { accountKey } from "./src/capy/domain/account.mjs"
+import { textOfContent } from "./src/capy/domain/chat.mjs"
 import { CapyError, isAuthError } from "./src/capy/domain/errors.mjs"
 import { normalizeWorkspace } from "./src/capy/domain/workspace.mjs"
 import {
@@ -257,6 +260,63 @@ function decodeHeaderPath(value) {
       return `${match[1].toUpperCase()}:\\${match[2].replaceAll("/", "\\")}`
   }
   return decoded
+}
+
+function isExistingDirectory(value) {
+  if (typeof value !== "string" || !value.trim() || value.includes("\0")) return false
+  const text = value.trim()
+  if (!path.isAbsolute(text)) return false
+  try {
+    return fs.statSync(text).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+// DSH 的 working-directory-context 把 `Current working directory: "<JSON路径>".` 作为
+// 非 assistant 的运行时上下文快照发出（换目录时追加新快照，取最后一条）；Magpie 的
+// x-magpie-work-dir 正则会连双引号和末尾句号一起抓走，因此以消息里的 JSON 字符串为优先精确源。
+function extractDshWorkDir(messages) {
+  let found = ""
+  for (const message of Array.isArray(messages) ? messages : []) {
+    if (!message || message.role === "assistant") continue
+    const text = textOfContent(message.content)
+    if (!text.includes("Current working directory:")) continue
+    const re = /(?:^|\n)\s*Current working directory:\s*("(?:[^"\\]|\\.)*")/gu
+    let match
+    while ((match = re.exec(text)) !== null) {
+      try {
+        const value = JSON.parse(match[1])
+        if (typeof value === "string" && value.trim()) found = value
+      } catch {}
+    }
+  }
+  return found
+}
+
+function cleanHeaderWorkDir(raw) {
+  const value = String(raw ?? "").trim()
+  if (!value) return ""
+  if (value.startsWith('"')) {
+    const match = /^"((?:[^"\\]|\\.)*)"/u.exec(value)
+    if (match) {
+      try {
+        const parsed = JSON.parse(match[0])
+        if (typeof parsed === "string") return parsed
+      } catch {}
+    }
+  }
+  return value
+}
+
+function clientWorkDirOf(input, init, messages) {
+  const fromMessage = extractDshWorkDir(messages)
+  if (isExistingDirectory(fromMessage)) return path.resolve(fromMessage.trim())
+  const fromHeader = cleanHeaderWorkDir(decodeHeaderPath(requestHeader(input, init, "x-magpie-work-dir")))
+  if (isExistingDirectory(fromHeader)) return path.resolve(fromHeader)
+  if (fromHeader.endsWith(".") && isExistingDirectory(fromHeader.slice(0, -1)))
+    return path.resolve(fromHeader.slice(0, -1))
+  return ""
 }
 
 function loginErrorText(error) {
@@ -806,6 +866,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
               const responseDirective = responseFormatDirective(responseOptions.responseFormat)
               if (responseDirective) requestBody.responseDirective = responseDirective
               const messages = sanitizeMessageUserMessages(requestBody.messages)
+              const clientWorkDir = clientWorkDirOf(input, init, messages)
               const promptTokens = estimateTokensOfMessages(messages)
               const { models: mergedModels } = await loadCatalogFor(session, signal ?? prewarmAbort.signal)
               const modelId = resolveModelId(requestBody.model, mergedModels)
@@ -839,6 +900,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                   ...(reasoningMode ? { reasoningMode } : {}),
                   ...(fileEntries.length > 0 ? { fileEntries } : {}),
                   ...(workDir ? { workDir } : {}),
+                  ...(clientWorkDir ? { clientWorkDir } : {}),
                   conversation: requestBody.conversationId
                     ? { ...conversation, conversationId: requestBody.conversationId }
                     : conversation,
@@ -1073,4 +1135,5 @@ export const _internal = {
   requestHeader,
   conversationOf,
   decodeHeaderPath,
+  clientWorkDirOf,
 }

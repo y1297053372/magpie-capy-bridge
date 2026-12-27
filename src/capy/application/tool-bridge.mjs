@@ -549,6 +549,8 @@ export function inferToolError(content, explicit) {
 }
 
 export const DEFAULT_MCP_RESULT_MAX_CHARS = 120_000;
+// 挂起中的工具被失败/关闭结算时统一附上：命令可能已在客户端本机继续执行，切勿盲目重跑。
+export const UNRETURNED_TOOL_CAUTION = "注意：上述未完成的工具或命令可能已在客户端本地继续运行，不要盲目原样重试；如需确认，请先检查目标文件、输出文件或相关进程状态后再决定下一步。";
 
 // 桥接回传给 Capy 云端的大段工具输出需要保留头尾、只截断中段，
 // 避免单次大输出把 Capy 上下文灌满。
@@ -697,6 +699,9 @@ export class ToolBridgeHub {
     const existing = this.contexts.get(jamId);
     const merged = {
       jamId,
+      clientRoot: typeof context.clientRoot === "string" && context.clientRoot.trim()
+        ? context.clientRoot.trim()
+        : existing?.clientRoot ?? "",
       clientTools: Array.isArray(context.clientTools) && context.clientTools.length > 0
         ? context.clientTools
         : existing?.clientTools ?? this.persistedClientTools,
@@ -849,7 +854,11 @@ export class ToolBridgeHub {
       return { held: false, refusal: failureResult(`本轮 tool_choice 指定了 ${forced}，不能调用 ${mapped.tool.name}。`) };
     if (context.parallel === false && context.pending.size > 0)
       return { held: false, refusal: failureResult("parallel_tool_calls=false，本轮只发一个调用。") };
-    const built = buildClientCall(handler, params, mapped.tool, { root: typeof invocation?.root === "string" ? invocation.root : "", kind: mapped.kind });
+    // 桥接默认根目录优先用客户端会话目录（DSH 工作目录），没有再退回 Capy worktree 根；
+    // 显式绝对路径和显式 cwd 仍由 buildArguments 保留优先。
+    const bridgeRoot = (typeof context.clientRoot === "string" && context.clientRoot)
+      || (typeof invocation?.root === "string" ? invocation.root : "");
+    const built = buildClientCall(handler, params, mapped.tool, { root: bridgeRoot, kind: mapped.kind });
     if (built.error)
       return { held: false, refusal: failureResult(built.error) };
     const callId = `call_${randomUUID().replaceAll("-", "").slice(0, 24)}`;
@@ -977,8 +986,10 @@ export class ToolBridgeHub {
     if (!context)
       return 0;
     let count = 0;
+    const baseText = String(message ?? "工具桥已关闭").trim() || "工具桥已关闭";
+    const text = baseText.includes(UNRETURNED_TOOL_CAUTION) ? baseText : `${baseText} ${UNRETURNED_TOOL_CAUTION}`;
     for (const pending of [...context.pending.values()]) {
-      this.finish(pending, failureResult(message));
+      this.finish(pending, failureResult(text));
       count += 1;
     }
     return count;

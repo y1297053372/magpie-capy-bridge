@@ -30,4 +30,5 @@
 - 设备隧道响应体必须按 ≤65536 字节分帧；会话前缀哈希忽略 system/developer 消息以及 DSH 降采样/卸载的图片载荷与占位文本（`sentCount` 仍是原始消息下标）。
 - `recoverStaleHeldTool` 只在调用方已持有会话锁且无 pending 时清理映射；不要用 `entry.busy` 当在途判据。
 - 续轮只 fail 上一轮 assistant 消息里实际交付过的 tool call，后到的并行 held 调用继续交付。
+- 工具桥默认根目录优先用客户端会话目录 `clientRoot`（本地存在的绝对目录，解析自 DSH 工作目录快照或 `x-magpie-work-dir`），Capy worktree root 兜底；绝对路径与显式 cwd 不覆盖；`failAll` 失败文案保留「不要盲目原样重试」提示。
 - 新增修复必须带回归测试；改动后跑 `node scripts/check.mjs .` 与 `node scripts/privacy-scan.mjs`。

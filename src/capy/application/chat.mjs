@@ -87,12 +87,13 @@ export class ChatUseCase {
       .resolve(session, jwt, run.workDir, run.signal, { headlessDeviceId })
       .catch(() => undefined);
   }
-  registerBridgeContext(jamId, session, jwt, request, clientTools, reason) {
+  registerBridgeContext(jamId, session, jwt, request, clientTools, reason, clientRoot = "") {
     const hub = this.options.toolBridge;
     if (!hub || !jamId)
       return null;
     const context = hub.register(jamId, {
       clientTools,
+      clientRoot,
       toolChoice: request.toolChoice,
       parallel: request.parallelToolCalls !== false,
       onTimeout: () => {
@@ -633,15 +634,16 @@ export class ChatUseCase {
     if (prompt.length > PROMPT_CHAR_LIMIT)
       throw new CapyError("invalid_request", `提示词超过 ${PROMPT_CHAR_LIMIT} 字符上限，请缩短对话历史后重试`);
 
+    const bridgeClientRoot = typeof run.clientWorkDir === "string" ? run.clientWorkDir.trim() : "";
     if (reused) {
       if (continuation) {
         if (toolBridgeActive)
-          this.registerBridgeContext(entry.jamId, session, jwt, request, clientTools, nativeToolBlockReason);
+          this.registerBridgeContext(entry.jamId, session, jwt, request, clientTools, nativeToolBlockReason, bridgeClientRoot);
         thread = { id: entry.jamId, primaryMachine: { kind: "device" }, reused: true };
       } else {
       if (toolBridgeActive) {
         toolBridgeHub.failAll(entry.jamId, "调用方没有回传工具结果，请重新发起。");
-        this.registerBridgeContext(entry.jamId, session, jwt, request, clientTools, nativeToolBlockReason);
+        this.registerBridgeContext(entry.jamId, session, jwt, request, clientTools, nativeToolBlockReason, bridgeClientRoot);
       } else if (toolBridge) {
         nativeToolGuard?.block(entry.jamId, nativeToolBlockReason);
       } else {
@@ -686,7 +688,7 @@ export class ChatUseCase {
       const requestId = this.options.ids.ulid();
       const create = async (promptVariant) => {
         if (toolBridgeActive)
-          this.registerBridgeContext(jamId, session, jwt, request, clientTools, nativeToolBlockReason);
+          this.registerBridgeContext(jamId, session, jwt, request, clientTools, nativeToolBlockReason, bridgeClientRoot);
         else if (toolBridge)
           nativeToolGuard?.block(jamId, nativeToolBlockReason);
         if (useHeadless && workspace?.kind === "linked" && workspace.root)

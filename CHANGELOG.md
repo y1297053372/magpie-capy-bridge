@@ -34,6 +34,8 @@
 - `mcp_sync` 在非活跃 jam 上下文回退时优先使用最近使用的工具表（跨 `unregister` 保留），`client-tools.json` 改为防抖异步落盘并在卸载/桥关闭时刷新，日志 `mcp_sync_bridged` 增加 `toolsSource`/`cacheAgeSec` 与工具计数。
 - `mcp_call` 桥接回传给 Capy 的单条文本结果默认上限 12 万字符（`MAGPIE_CAPY_MCP_RESULT_MAX_CHARS` 可调），超出保留头尾并标注省略；工具等待超时（`MAGPIE_CAPY_TOOL_WAIT_MS`）默认 10 分钟可配置。
 - 桌面版本探测修复 manifest 与下载页共用 6 秒超时导致第二个请求立即 abort 的问题（各自独立超时），最近一次探测成功的版本持久化到 `desktop-version.json`，重启后优先按上次已知版本发 UA 并后台刷新。
+- 修复桥接命令/相对路径默认落到 Capy 空 worktree 的问题：工具桥默认根目录改为优先使用客户端会话目录（从 DSH 工作目录快照 JSON 行精确提取并校验本地存在目录，`x-magpie-work-dir` 兼容 Magpie 抓入引号/尾点的清洗作为兜底；绝对路径与显式 cwd 不变）。
+- 工具桥挂起调用被失败/超时/关闭结算时（`failAll`）统一附加「命令可能已在客户端本地继续运行，不要盲目原样重试，先检查文件或进程」提示，降低幽灵重跑概率。
 
 ## 0.4.1 — 2026-12-26
 

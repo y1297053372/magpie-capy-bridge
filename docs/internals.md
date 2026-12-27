@@ -208,6 +208,9 @@
 - 工具表来源与回退顺序：`contextOf(jamId)?.clientTools`（当前对话请求注册的工具表，来源记为 `context`）→ `ToolBridgeHub.recentClientTools`（最近一次 `register` 或 `unregister` 收尾时保存的最近工具表，跨 `unregister` 保留，来源记为 `recent`）→ 落盘缓存 `stateDir/client-tools.json`（来源记为 `persisted`）。日志 `mcp_sync_bridged` 记录 `toolsSource`、非 `context` 来源的 `cacheAgeSec` 与投影工具数。
 - 落盘策略：`register`/`unregister` 收到非空工具表时更新内存并防抖异步写 `client-tools.json`（默认 250ms 合并写入，串行链不重叠，不在模型请求关键路径做同步 `writeFileSync`）。
 - 结果回传：`mcp_call` 文本结果默认单条上限 120,000 字符（`MAGPIE_CAPY_MCP_RESULT_MAX_CHARS`），超出保留前 70% 与后 30% 并插入省略说明；原生 `bash` 结果整形为 `stdout/stderr/exitCode`。工具等待超时默认 10 分钟（`MAGPIE_CAPY_TOOL_WAIT_MS`），超时结算未回传调用并注销该 jam 的工具桥上下文。
+- 桥接默认根目录：客户端上下文若带 DSH 会话目录（`ChatUseCase` 注册桥上下文时传 `clientRoot`），`hold` 的 `buildClientCall` 优先以它为 `root`（影响相对路径 `read`/`write`/`edit`、相对 `cwd` 与默认 `workdir` 和 `apply_patch` 相对路径改写）；`clientRoot` 为空时回退到设备隧道传来的 `invocation.root`（Capy worktree 根）。绝对路径与显式绝对 `cwd` 原样保留。
+- `clientWorkDir` 来源（`index.mjs` 的 `clientWorkDirOf`）：优先扫描非 assistant 消息中的 DSH 规范快照行 `Current working directory: "<JSON路径>".`（JSON 解析字符串，取最后一条，忽略 assistant 文本里的同名句子）；回退到请求头 `x-magpie-work-dir`（`decodeURIComponent` + WSL `/mnt/<盘>/` 转换后，额外剥除 Magpie 正则带入的外层引号与尾点）。候选必须 `path.isAbsolute` 且 `fs.statSync().isDirectory()` 通过本地存在性校验才写入 `run.clientWorkDir`。
+- `ToolBridgeHub.failAll` 只结算仍挂起（未 `settle`）的调用，并在失败文案后统一追加 `UNRETURNED_TOOL_CAUTION`（提示相关命令可能已在客户端本地继续运行、不要盲目原样重试、先检查文件或进程），避免超时/断连后模型立即重复启动同一长任务。
 
 ### 线程复用
 

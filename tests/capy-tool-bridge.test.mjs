@@ -843,6 +843,96 @@ test("shapeClientResult：mcp_call 超长文本保留头尾并标注截断，未
   assert.ok(out.length < longText.length)
 })
 
+test("ToolBridgeHub：桥接默认根目录优先用客户端会话目录 clientRoot，绝对/显式 cwd 不被覆盖", () => {
+  const rootDir = mkdtempSync(join(tmpdir(), "capy-bridge-root-"))
+  const scratch = join(tmpdir(), "capy-scratch-root")
+  try {
+    const hub = new ToolBridgeHub({ batchMs: 5, waitMs: 2000 })
+    const clientTools = parseClientTools([
+      { type: "function", function: { name: "pwsh", parameters: { type: "object", properties: { command: { type: "string" }, workdir: { type: "string" }, description: { type: "string" } }, required: ["command"] } } },
+      { type: "function", function: { name: "write", parameters: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } }, required: ["path", "content"] } } },
+      { type: "function", function: { name: "apply_patch", parameters: { type: "object", properties: { patch: { type: "string" } }, required: ["patch"] } } },
+    ])
+    hub.register("jam_root", { clientTools, clientRoot: rootDir })
+    const takeOne = (handler, params) => {
+      hub.flushHeld("jam_root")
+      const res = hub.hold("jam_root", { handler, params, root: scratch })
+      assert.equal(res.held, true)
+      const calls = hub.flushHeld("jam_root")
+      assert.equal(calls.length, 1)
+      return JSON.parse(calls[0].arguments)
+    }
+    assert.equal(takeOne("bash", { command: "echo hi" }).workdir, resolve(rootDir))
+    assert.equal(takeOne("bash", { command: "echo hi", cwd: "sub" }).workdir, resolve(rootDir, "sub"))
+    assert.equal(takeOne("write", { path: "src/a.txt", content: "hi" }).path, resolve(rootDir, "src/a.txt"))
+    const patch = takeOne("apply_patch", { patch: "*** Begin Patch\n*** Add File: docs/x.md\n+ok\n*** End Patch" }).patch
+    assert.ok(patch.includes(resolve(rootDir, "docs/x.md")))
+
+    hub.register("jam_no_client_root", { clientTools })
+    const fallback = hub.hold("jam_no_client_root", { handler: "bash", params: { command: "echo ok" }, root: rootDir })
+    assert.equal(fallback.held, true)
+    assert.equal(JSON.parse(hub.flushHeld("jam_no_client_root")[0].arguments).workdir, resolve(rootDir))
+  } finally {
+    rmSync(rootDir, { recursive: true, force: true })
+  }
+})
+
+test("ChatUseCase：run.clientWorkDir 注册进工具桥上下文供 hold 使用；failAll 提示勿盲目重试", async () => {
+  const rootDir = mkdtempSync(join(tmpdir(), "capy-chat-clientroot-"))
+  try {
+    const hub = new ToolBridgeHub({ batchMs: 5, waitMs: 2000 })
+    const clientTools = parseClientTools([{ type: "function", function: { name: "pwsh", parameters: { type: "object", properties: { command: { type: "string" }, workdir: { type: "string" } }, required: ["command"] } } }])
+    const originalRegister = hub.register.bind(hub)
+    const registeredRoots = []
+    const registeredJamIds = []
+    hub.register = (jamId, context) => {
+      registeredRoots.push(context?.clientRoot ?? "")
+      registeredJamIds.push(jamId)
+      return originalRegister(jamId, context)
+    }
+    const chat = new ChatUseCase({
+      app: {
+        async sessionJwt() { return "jwt" },
+        async createJam(jwt, orgId, input) { return { id: input.jamId, primaryMachine: { kind: "device" } } },
+        async sendMessage() { return { id: "m1" } },
+        async getJam(jwt, orgId, jamId) { return { id: jamId, status: "idle" } },
+        async getJamEvents() { return [] },
+        async interruptJam() {},
+      },
+      publicApi: { async* streamThread() {} },
+      device: { async ensure() { return { id: "dev_1" } }, async owns() { return true } },
+      ids: { ulid: () => "01J00000000000000000000CR1", uuid: () => "uuid-cr1" },
+      clock: { now: () => Date.now() },
+      tools: { instruction() { return "" } },
+      toolsEnabled: true,
+      realtime: { async* stream() { yield { type: "delta", text: "ok" }; yield { type: "done" } } },
+      toolBridge: hub,
+      nativeBridgePrimary: true,
+    })
+    const events = []
+    for await (const ev of chat.stream({ accountId: "tester", uid: "user_1", orgId: "org_1", clientId: "0123456789abcdef0123456789abcdef", accessToken: "t", clerk: { sessionId: "s1" } }, {
+      model: "m",
+      messages: [{ role: "user", content: "hi" }],
+      tools: clientTools.map((t) => ({ type: "function", function: t })),
+    }, { modelId: "m", clientWorkDir: rootDir }))
+      events.push(ev)
+    assert.ok(registeredRoots.length >= 1)
+    assert.equal(registeredRoots[0], rootDir)
+    const activeJamId = registeredJamIds[0]
+    hub.register(activeJamId, { clientTools, clientRoot: rootDir })
+    const responses = []
+    const held = hub.hold(activeJamId, { handler: "bash", params: { command: "sleep 100" }, root: "C:\\scratch", respond: (env) => responses.push(env) })
+    assert.equal(held.held, true)
+    const heldCalls = hub.flushHeld(activeJamId)
+    assert.equal(JSON.parse(heldCalls[0].arguments).workdir, rootDir, "经 ChatUseCase 注册的 clientRoot 在 hold 中生效")
+    hub.unregister(activeJamId, "工具桥已关闭")
+    assert.equal(responses.length, 1)
+    assert.ok(JSON.stringify(responses[0]).includes("不要盲目原样重试"))
+  } finally {
+    rmSync(rootDir, { recursive: true, force: true })
+  }
+})
+
 test("apply_patch 相对路径按 Capy worktree 根解析；绝对路径原样保留；Move to 同步改写", () => {
   const root = process.platform === "win32" ? "C:\\work\\repo" : "/work/repo";
   const patchText = [

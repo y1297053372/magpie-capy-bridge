@@ -99,6 +99,7 @@ Magpie 桌面端：**Plugins → Add a plugin → GitHub**，填入 `y1297053372
 | `MAGPIE_CAPY_MCP_RESULT_MAX_CHARS` | `120000` | 经 `mcp_call` 桥接回传给 Capy 的工具文本最大字符数，超出保留头尾并标注省略 |
 | `MAGPIE_CAPY_PROXY` | 系统代理 | 指定代理 URL，`off` 强制直连（地区不符会导致广告模型拒绝） |
 | `MAGPIE_CAPY_NATIVE_TOOL_BRIDGE` | `1` | 原生工具桥主轨（Capy 用自带工具 → 映射成客户端工具）。`0` 回退旧的 JSON 信封提示词模式；realtime 不可用时也会自动回退 |
+| 工具桥默认工作目录 | DSH 会话目录 | 自动从客户端上下文提取项目目录作为相对路径与默认 `workdir` 基准（Capy worktree 根作兜底；绝对路径与显式 cwd 不变）；未回传工具失败时会提示模型勿盲目原样重试 |
 | `MAGPIE_CAPY_MACHINE_TOOLS` 设为 `off` 的副作用 | — | 部分会话可能因为线程未落到无头设备而提示设备错误，建议用 `files` 而非 `off` |
 
 其他参数与完整变量见 `src/capy/application/chat.mjs` 及 [CHANGELOG.md](./CHANGELOG.md)。
