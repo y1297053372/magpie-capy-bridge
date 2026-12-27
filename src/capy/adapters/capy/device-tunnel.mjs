@@ -13,7 +13,7 @@ import { CONTRACT_VERSION, DEVICE_TUNNEL } from "./endpoints.mjs";
 import { machineCapabilityOf, refusalFor, shouldWarnFull } from "./machine-capability.mjs";
 import { JamRootRegistry, confine, jamIdOf, resolveMachineRoot } from "./machine-path.mjs";
 import { CAPY_WORKTREE_INSTRUCTION_NOTICE, isCapyWorktreeFrameworkPath } from "../../application/framework-reads.mjs";
-import { mcpToolsOf } from "../../application/tool-bridge.mjs";
+import { mcpToolsOf, PROXY_TOOL_DEFINITION } from "../../application/tool-bridge.mjs";
 import { ConsoleLogger } from "../platform/console-logger.mjs";
 const HEADLESS_NAME = "magpie-headless";
 const READY_TIMEOUT_MS = 15000;
@@ -1244,7 +1244,9 @@ export class HeadlessDevice {
         // 只把 Capy 原生工具集之外的 DSH 工具暴露成 MCP 工具，避免与原生 read/bash/write/edit 重复。
         const nativeNames = new Set(["read", "write", "edit", "apply_patch", "pwsh", "powershell", "bash", "shell", "read_image", "readimage", "execute"]);
         const extraTools = contextTools.filter((tool) => !nativeNames.has(String(tool.name).toLowerCase().replace(/[^a-z0-9]+/gu, "_").replace(/^_+|_+$/gu, "")));
-        const tools = mcpToolsOf(extraTools);
+        const tools = [...mcpToolsOf(extraTools), PROXY_TOOL_DEFINITION];
+        if (jamId)
+          this.toolBridge?.markToolsReported?.(jamId, tools.map((tool) => tool.name));
         const envelope = ok({
           kind: "synced",
           servers: requested.map((server) => ({

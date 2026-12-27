@@ -360,6 +360,57 @@ test("previous_response_id 复用时线程状态探测与 device.ensure 并行�
   assert.equal(getJamStartedBeforeEnsureDone, true, "探测应在等待 device.ensure 完成前就发起");
 });
 
+test("previous_response_id 客户端误传全量历史时只发送增量部分，不重复贴历史", async () => {
+  const { app, calls } = makeApp();
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  const { chat } = makeChat({ app, realtime: makeRealtime(), conversations });
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "first" }],
+  }, { modelId: "m", conversation: { sessionId: "s-prid" }, responseId: "resp_full_1" }));
+  const entry = conversations.getResponse("resp_full_1");
+  assert.ok(entry);
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [
+      { role: "user", content: "first" },
+      { role: "assistant", content: "ok" },
+      { role: "user", content: "second-only-please" },
+    ],
+  }, { modelId: "m", conversation: { sessionId: "s-prid" }, reuseEntry: entry, responseId: "resp_full_2" }));
+  assert.equal(calls.create.length, 1);
+  assert.equal(calls.send[0].input.text, "second-only-please");
+});
+
+test("compaction 导致前缀失配且线程空闲时原地接续同一 jam（附上下文说明，不换线程）", async () => {
+  const { app, calls } = makeApp();
+  app.getJam = async (jwt, orgId, jamId) => ({ id: jamId, status: "idle" });
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  const { chat } = makeChat({ app, realtime: makeRealtime(), conversations });
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [
+      { role: "user", content: "q1" },
+      { role: "assistant", content: "a1" },
+      { role: "user", content: "q2" },
+      { role: "assistant", content: "a2" },
+    ],
+  }, { modelId: "m", conversation: { sessionId: "s-compact" } }));
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [
+      { role: "user", content: "[summary] 此前对话已摘要压缩" },
+      { role: "assistant", content: "明白" },
+      { role: "user", content: "brand-new-after-compact" },
+    ],
+  }, { modelId: "m", conversation: { sessionId: "s-compact" } }));
+  assert.equal(calls.create.length, 1, "compaction 失配不再新建 jam 重发全历史");
+  assert.equal(calls.send.length, 1);
+  assert.equal(calls.send[0].jamId, "jam_1");
+  assert.ok(calls.send[0].input.text.includes("brand-new-after-compact"));
+  assert.ok(calls.send[0].input.text.includes("已压缩或整理"));
+});
+
 test("ChatUseCase：lead 与子代理、嵌套子代理各自复用独立线程", async () => {
   const { app, calls } = makeApp();
   const realtime = makeRealtime();

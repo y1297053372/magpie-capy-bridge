@@ -16,6 +16,9 @@ import {
   mcpToolsOf,
   parseClientTools,
   shapeClientResult,
+  PROXY_TOOL_NAME,
+  PROXY_TOOL_DEFINITION,
+  redirectWorktreePathInCommand,
   ToolBridgeHub,
 } from "../src/capy/application/tool-bridge.mjs"
 import { JamSession } from "../src/capy/application/jam-session.mjs"
@@ -982,6 +985,98 @@ test("shapeClientResult：load_tools 结果附可直接调用指引，普通 MCP
   assert.ok(loader.content[0].text.includes("可直接用准确的工具名经 mcp_call 调用"))
   const normal = shapeClientResult("mcp_call", { name: "glob" }, "a.txt", false)
   assert.equal(normal.content[0].text, "a.txt")
+})
+
+test("capy_bridge_call 代理工具：describe 查询参数、按名执行当前客户端工具并回传 mcp result", () => {
+  const hub = new ToolBridgeHub({ batchMs: 5, waitMs: 5000 })
+  const clientTools = parseClientTools([
+    { type: "function", function: { name: "client_magic", description: "Magic tool", parameters: { type: "object", properties: { value: { type: "string" } }, required: ["value"] } } },
+  ])
+  hub.register("jam_proxy", { clientTools })
+
+  const describeRes = []
+  const dOut = hub.hold("jam_proxy", {
+    invocationId: "inv_desc",
+    handler: "mcp_call",
+    params: { name: PROXY_TOOL_NAME, serverKey: "dsh", arguments: { name: "client_magic", describe: true } },
+    respond: (env) => describeRes.push(env),
+  })
+  assert.equal(dOut.held, true)
+  assert.equal(dOut.immediate, true)
+  assert.equal(describeRes.length, 1)
+  const descBody = JSON.parse(describeRes[0].result.content[0].text)
+  assert.equal(descBody.name, "client_magic")
+  assert.equal(descBody.inputSchema.required[0], "value")
+
+  const execRes = []
+  const eOut = hub.hold("jam_proxy", {
+    invocationId: "inv_exec",
+    handler: "mcp_call",
+    params: { name: PROXY_TOOL_NAME, arguments: { name: "client_magic", arguments: { value: "abc" } } },
+    respond: (env) => execRes.push(env),
+  })
+  assert.equal(eOut.held, true)
+  assert.equal(execRes.length, 0, "执行类调用挂起等待 DSH settle")
+  const calls = hub.flushHeld("jam_proxy")
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "client_magic")
+  assert.deepEqual(JSON.parse(calls[0].arguments), { value: "abc" })
+  hub.settle("jam_proxy", calls[0].id, { content: "magic-done" })
+  assert.equal(execRes.length, 1)
+  assert.equal(execRes[0].result.kind, "result")
+  assert.ok(execRes[0].result.content[0].text.includes("magic-done"))
+
+  const missingRes = []
+  hub.hold("jam_proxy", { handler: "mcp_call", params: { name: PROXY_TOOL_NAME, arguments: { name: "no_such_tool" } }, respond: (env) => missingRes.push(env) })
+  assert.equal(missingRes[0].result.isError, true)
+})
+
+test("capy_bridge_call 新工具通知：mcp_sync 后 DSH 新解锁的工具在结果里只通知一次并可用代理调用", () => {
+  const hub = new ToolBridgeHub({ batchMs: 5, waitMs: 5000 })
+  const initialTools = parseClientTools([
+    { type: "function", function: { name: "bcdp_help", parameters: { type: "object", properties: {} } } },
+  ])
+  hub.register("jam_bcdp", { clientTools: initialTools })
+  hub.markToolsReported("jam_bcdp", ["bcdp_help", PROXY_TOOL_NAME])
+
+  const responses = []
+  const first = hub.hold("jam_bcdp", { handler: "mcp_call", params: { name: "bcdp_help", arguments: {} }, respond: (env) => responses.push(env) })
+  assert.equal(first.held, true)
+  const firstCalls = hub.flushHeld("jam_bcdp")
+
+  // 模拟 DSH 下一轮模型请求带来了 lazy 解锁后的新工具表，同时把上一轮 bcdp_help 结果送来回填。
+  const updatedTools = [...initialTools, ...parseClientTools([
+    { type: "function", function: { name: "bcdp_navigate", parameters: { type: "object", properties: { url: { type: "string" } }, required: ["url"] } } },
+  ])]
+  hub.register("jam_bcdp", { clientTools: updatedTools })
+  assert.equal(hub.settle("jam_bcdp", firstCalls[0].id, { content: "navigate topic desc" }), true)
+  assert.equal(responses.length, 1)
+  assert.ok(responses[0].result.content[0].text.includes("bcdp_navigate"), "结果附带新解锁工具通知")
+  assert.ok(responses[0].result.content[0].text.includes(PROXY_TOOL_NAME))
+
+  const execRes = []
+  hub.hold("jam_bcdp", { handler: "mcp_call", params: { name: PROXY_TOOL_NAME, arguments: { name: "bcdp_navigate", arguments: { url: "https://example.com" } } }, respond: (env) => execRes.push(env) })
+  const navCalls = hub.flushHeld("jam_bcdp")
+  assert.equal(navCalls[0].name, "bcdp_navigate")
+  hub.settle("jam_bcdp", navCalls[0].id, { content: "navigated" })
+  assert.ok(!execRes[0].result.content[0].text.includes("客户端工具已更新"), "已通知过的工具不重复刷屏")
+  assert.equal(PROXY_TOOL_DEFINITION.inputSchema.required[0], "name")
+})
+
+test("Capy 临时 worktree 绝对路径在 bash 命令与 cwd 中重定向到 clientRoot，不碰其他路径", () => {
+  const worktreeRoot = "C:\\Users\\u\\.capy\\worktrees\\jam_abc"
+  const clientRoot = "D:\\Development\\DSH"
+  const cmd = `git -C '${worktreeRoot}' rev-parse --show-toplevel && ls 'C:\\Users\\u\\.capy\\worktrees\\jam_abc/.agents/skills'`
+  const redirected = redirectWorktreePathInCommand(cmd, worktreeRoot, clientRoot)
+  assert.ok(!redirected.includes(worktreeRoot))
+  assert.equal(redirected.split(clientRoot).length - 1 >= 2, true)
+  const untouched = redirectWorktreePathInCommand("git -C 'D:\\other' status", worktreeRoot, clientRoot)
+  assert.equal(untouched, "git -C 'D:\\other' status")
+
+  const built = buildClientCall("bash", { command: cmd, cwd: worktreeRoot }, { name: "pwsh", parameters: { type: "object", properties: { command: {}, workdir: {}, description: {} }, required: ["command", "description"] } }, { root: clientRoot, worktreeRoot, kind: "run" })
+  const args = JSON.parse(built.call.arguments)
+  assert.equal(args.workdir, clientRoot)
+  assert.ok(!args.command.includes(worktreeRoot.replaceAll("\\", "/")), "POSIX 包装后命令内不再含 worktree 路径")
 })
 
 test("apply_patch 相对路径按 Capy worktree 根解析；绝对路径原样保留；Move to 同步改写", () => {

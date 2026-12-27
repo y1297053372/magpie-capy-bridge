@@ -39,6 +39,9 @@
 - `mcp_sync` 工具表改为按 jam 隔离回退（当前 jam 上下文 → 该 jam 30 分钟缓存 → 其他活跃上下文 → 最近/落盘缓存），并发会话之间不再互相串用工具表；修正日志 `toolsSource` 与 `cacheAgeSec` 对应关系。Capy 调 `load_tools` 的返回结果会附指引：列表未刷新时可直接按准确工具名经 `mcp_call` 调用。
 - 工具桥自动超时改为按各挂起调用的截止时间分别判断：部分超时只结算到期项（错误带命令/路径摘要），其余并行工具继续等待且保留桥上下文；全部超时才走原中断逻辑。显式 `handleTimeout` 行为不变。
 - 新增 `scripts/setup-dsh-mcp-on-demand.mjs`：用 DSH 官方 home 级 `~/.dsh/cordis.patch.yml` 补丁为 Magpie MCP 配置 `on-demand`，实时继承 Magpie 最新 config、不写 `node_modules`、不怕 DSH 升级与 Magpie 同步覆盖。
+- 根治 Capy 工具列表开局同步后冻结导致的死循环（真实复现：BCDP 在 `bcdp_help` 后已在 DSH 本地从 1 个 `bcdp_*` 解锁到 33 个，Capy 云端未再收到 `mcp_sync`，模型反复调 `bcdp_help` 30 余次）：`mcp_sync` 常驻投影桥接代理 MCP 工具 `capy_bridge_call`（支持 `describe` 查参数与按名执行任意当前 `clientTools`），并在工具结果里增量通知新解锁/新装载工具名单。MCP `load_tools` 与 BCDP lazy 在 Capy 侧均可直接使用。Capy 对 `mcp_call` 的官方参数结构 `{orgId,jamId,serverKey,launchDigest,name,arguments}` 已核对兼容。
+- Capy 临时 worktree（`/.capy/worktrees/`）绝对路径在桥接 bash 命令和 `cwd` 中映射到 `clientRoot`，消除开场探测 `git -C <worktree> rev-parse` 误报「非 git 仓库」。
+- 修复 `/responses` + `previous_response_id` 在客户端传全量历史时重复投递历史的问题（前缀匹配已发部分则只取增量）；新增 compaction 历史裁剪导致前缀失配时的原地接续（线程空闲且无挂起工具时保留原 jam、只发最新回合并附说明，可用 `MAGPIE_CAPY_REUSE_ON_COMPACTION=0` 关闭）。
 
 ## 0.4.1 — 2026-12-26
 

@@ -57,6 +57,47 @@ function normalizeName(value) {
     .replace(/^_+|_+$/gu, "");
 }
 
+export const PROXY_TOOL_NAME = "capy_bridge_call";
+// 给 Capy 投影的固定代理工具：Capy 云端只在新 run 开局同步一次 MCP 工具列表，之后 DSH 本地
+// lazy 解锁（BCDP）或 load_tools 装载的新工具不会进入 Capy 工具表。模型通过该固定工具按名
+// 调用或 describe 查询参数，桥直接分发到当前 context.clientTools，绕开列表快照冻结。
+export const PROXY_TOOL_DEFINITION = {
+  name: PROXY_TOOL_NAME,
+  description: "Call or describe any client (DSH) tool currently available in this session, including tools unlocked or loaded dynamically after the session started (for example bcdp_* tools after bcdp_help, or MCP tools after load_tools) that may not appear in your tool list yet.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      name: { type: "string", description: "Exact client tool name, for example bcdp_navigate or mcp__github__search_code." },
+      describe: { type: "boolean", description: "Set true to return the target tool's description and inputSchema without executing it." },
+      arguments: { type: "object", description: "Arguments matching the target tool's inputSchema (required when calling)." }
+    },
+    required: ["name"]
+  }
+};
+const PROXY_NATIVE_NAMES = new Set(["read", "write", "edit", "apply_patch", "pwsh", "powershell", "bash", "shell", "read_image", "readimage", "execute"]);
+
+function isProxyToolName(name) {
+  const value = String(name ?? "").trim();
+  return value === PROXY_TOOL_NAME || value.endsWith(`.${PROXY_TOOL_NAME}`) || value.endsWith(`__${PROXY_TOOL_NAME}`);
+}
+
+export function redirectWorktreePathInCommand(command, worktreeRoot, clientRoot) {
+  const text = String(command ?? "");
+  const from = String(worktreeRoot ?? "").trim();
+  const to = String(clientRoot ?? "").trim();
+  if (!text || !from || !to || from === to)
+    return text;
+  const normalizedFrom = from.replaceAll("\\", "/").toLowerCase();
+  // 只重定向 Capy 自动创建的临时 worktree 目录（含 .capy/worktrees），不碰用户自定义路径。
+  if (!normalizedFrom.includes("/.capy/worktrees/"))
+    return text;
+  const forwardFrom = from.replaceAll("\\", "/");
+  const forwardTo = to.replaceAll("\\", "/");
+  let out = text.split(from).join(to);
+  out = out.split(forwardFrom).join(forwardTo);
+  return out;
+}
+
 function sha256Of(text) {
   return createHash("sha256").update(String(text ?? ""), "utf8").digest("hex");
 }
@@ -419,9 +460,17 @@ function buildArguments(handler, params, tool, options = {}) {
     const declared = (candidates) => Boolean(properties) && candidates.some((key) => Object.hasOwn(properties, key));
     const cwdKey = properties ? ARG_KEYS.cwd.find((key) => Object.hasOwn(properties, key)) : "";
     const effectiveRoot = requestedCwd !== undefined ? resolveAgainstRoot(requestedCwd, options.root) : options.root;
+    let resolvedCwd = effectiveRoot;
+    if (requestedCwd !== undefined && options.worktreeRoot && options.root && options.worktreeRoot !== options.root) {
+      const rel = path.relative(options.worktreeRoot, resolveAgainstRoot(requestedCwd, options.worktreeRoot));
+      if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel)))
+        resolvedCwd = rel === "" ? options.root : resolveAgainstRoot(rel, options.root);
+    }
+    if (options.worktreeRoot && options.root && options.worktreeRoot !== options.root)
+      command = redirectWorktreePathInCommand(command, options.worktreeRoot, options.root);
     // 客户端工具支持 workdir/cwd 时直接交给它设置工作目录；否则在包装命令里 Set-Location。
     if (powerShell)
-      command = wrapPosixForPowerShell(command, { root: cwdKey ? "" : effectiveRoot });
+      command = wrapPosixForPowerShell(command, { root: cwdKey ? "" : resolvedCwd });
     const out = { [pickKey(properties, ARG_KEYS.command, "command")]: command };
     // DSH 的 pwsh 工具把 description 列为必填（required: ["description","command"]）。
     // 透传 Capy 提供的 description；缺失时按命令首行合成一个非空描述，避免桥在参数校验阶段拒绝。
@@ -439,8 +488,8 @@ function buildArguments(handler, params, tool, options = {}) {
       if (timeout !== undefined)
         out[pickKey(properties, ARG_KEYS.timeout, "timeout")] = timeout;
     }
-    if (effectiveRoot && cwdKey)
-      out[cwdKey] = effectiveRoot;
+    if (resolvedCwd && cwdKey)
+      out[cwdKey] = resolvedCwd;
     return out;
   }
   if (kind === "read") {
@@ -670,6 +719,7 @@ export class ToolBridgeHub {
   recentClientTools = [];
   recentClientToolsAt = 0;
   jamToolCache = new Map();
+  jamReportedNames = new Map();
   persistTimer = null;
   persistChain = Promise.resolve();
   pendingByCall = new Map();
@@ -709,6 +759,9 @@ export class ToolBridgeHub {
       clientRoot: typeof context.clientRoot === "string" && context.clientRoot.trim()
         ? context.clientRoot.trim()
         : existing?.clientRoot ?? "",
+      reportedToolNames: context.reportedToolNames instanceof Set
+        ? context.reportedToolNames
+        : (existing?.reportedToolNames ?? this.jamReportedNames.get(jamId) ?? null),
       clientTools: Array.isArray(context.clientTools) && context.clientTools.length > 0
         ? context.clientTools
         : existing?.clientTools ?? this.persistedClientTools,
@@ -755,6 +808,114 @@ export class ToolBridgeHub {
   }
   latestClientTools() {
     return this.latestClientToolsInfo().tools;
+  }
+  markToolsReported(jamId, names) {
+    if (!Array.isArray(names))
+      return;
+    const set = new Set(names.map((name) => String(name ?? "")));
+    this.jamReportedNames.delete(jamId);
+    this.jamReportedNames.set(jamId, set);
+    while (this.jamReportedNames.size > 64) {
+      const oldest = this.jamReportedNames.keys().next().value;
+      if (oldest === undefined) break;
+      this.jamReportedNames.delete(oldest);
+    }
+    const context = this.contexts.get(jamId);
+    if (context)
+      context.reportedToolNames = set;
+  }
+  newToolsNotice(jamId, context) {
+    const reported = context?.reportedToolNames instanceof Set ? context.reportedToolNames : this.jamReportedNames.get(jamId);
+    if (!reported || !context || !Array.isArray(context.clientTools))
+      return "";
+    const fresh = [];
+    for (const tool of context.clientTools) {
+      const name = tool?.name;
+      if (!name || reported.has(name) || isProxyToolName(name))
+        continue;
+      const norm = String(name).toLowerCase().replace(/[^a-z0-9]+/gu, "_").replace(/^_+|_+$/gu, "");
+      if (PROXY_NATIVE_NAMES.has(norm))
+        continue;
+      reported.add(name);
+      fresh.push(name);
+    }
+    if (fresh.length === 0)
+      return "";
+    const shown = fresh.slice(0, 40).join(", ");
+    const suffix = fresh.length > 40 ? ` 等（共 ${fresh.length} 个）` : "";
+    return `\n\n[客户端工具已更新] 本会话新解锁/加载了 ${fresh.length} 个工具：${shown}${suffix}。请用 ${PROXY_TOOL_NAME} 调用它们：传 {"name":"<工具名>","arguments":{...}}（先用 {"name":"<工具名>","describe":true} 可查询参数结构），不必等待工具列表刷新。`;
+  }
+  respondImmediate(jamId, invocation, result) {
+    const envelope = ok(result);
+    const invocationId = typeof invocation?.invocationId === "string" ? invocation.invocationId : "";
+    try {
+      invocation?.respond?.(envelope);
+    } catch {}
+    if (invocationId)
+      this.recordInvocationResult(invocationId, envelope);
+    return { held: true, immediate: true };
+  }
+  holdProxyCall(jamId, context, params, invocation) {
+    const choice = context.toolChoice;
+    if (choice === "none")
+      return this.respondImmediate(jamId, invocation, failureResult("本轮 tool_choice=none，不允许调用工具。请直接用文本回答。"));
+    if (context.parallel === false && context.pending.size > 0)
+      return this.respondImmediate(jamId, invocation, failureResult("parallel_tool_calls=false，本轮只发一个调用。"));
+    const args = params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments) ? params.arguments : {};
+    const targetName = String(args.name ?? "").trim();
+    if (!targetName || isProxyToolName(targetName))
+      return this.respondImmediate(jamId, invocation, failureResult(`请提供有效的目标客户端工具名（不要用 ${PROXY_TOOL_NAME} 调自己）。`));
+    const target = context.clientTools.find((tool) => tool.name === targetName)
+      ?? context.clientTools.find((tool) => normalizeName(tool.name) === normalizeName(targetName));
+    if (!target)
+      return this.respondImmediate(jamId, invocation, failureResult(`当前客户端会话中未找到工具 "${targetName}"。如它是刚解锁或刚装载的工具，请先执行一次对应的解锁/装载调用，或核对工具名后重试。`));
+    if (args.describe === true) {
+      const info = {
+        name: target.name,
+        description: target.description ?? "",
+        inputSchema: target.parameters ?? target.inputSchema ?? {},
+      };
+      return this.respondImmediate(jamId, invocation, { kind: "result", content: [{ type: "text", text: JSON.stringify(info) }], isError: false });
+    }
+    const forced = forcedToolName(choice);
+    if (forced && target.name !== forced)
+      return this.respondImmediate(jamId, invocation, failureResult(`本轮 tool_choice 指定了 ${forced}，不能调用 ${target.name}。`));
+    const innerArgs = args.arguments && typeof args.arguments === "object" && !Array.isArray(args.arguments) ? { ...args.arguments } : {};
+    const bridgeRoot = context.clientRoot || (typeof invocation?.root === "string" ? invocation.root : "");
+    for (const key of ["path", "file_path", "workdir", "cwd"]) {
+      if (typeof innerArgs[key] === "string" && innerArgs[key].trim())
+        innerArgs[key] = resolveAgainstRoot(innerArgs[key], bridgeRoot);
+    }
+    if (typeof innerArgs.patch === "string")
+      innerArgs.patch = rewritePatchPaths(innerArgs.patch, bridgeRoot);
+    const missing = missingRequired(innerArgs, target);
+    if (missing)
+      return this.respondImmediate(jamId, invocation, failureResult(`调用 ${target.name} 缺少必需参数 ${missing}`));
+    const callId = `call_${randomUUID().replaceAll("-", "").slice(0, 24)}`;
+    const call = { id: callId, name: target.name, arguments: JSON.stringify(innerArgs) };
+    const pending = {
+      callId,
+      invocationId: typeof invocation?.invocationId === "string" ? invocation.invocationId : "",
+      jamId,
+      streamId: invocation?.streamId,
+      handler: "mcp_call",
+      params: { name: target.name },
+      image: /(?:read_image|view_image|image_read)/iu.test(target.name),
+      originalPath: String(innerArgs.path ?? innerArgs.file_path ?? ""),
+      call,
+      respond: invocation?.respond,
+      waiters: [],
+      createdAt: this.now(),
+      settled: false
+    };
+    context.pending.set(callId, pending);
+    this.pendingByCall.set(callId, pending);
+    if (pending.invocationId)
+      this.pendingByInvocation.set(pending.invocationId, pending);
+    context.roundCalls.push({ callId, call });
+    this.scheduleToolTimer(context);
+    this.scheduleBatch(context);
+    return { held: true, callId };
   }
   rememberJamTools(jamId, tools) {
     if (!jamId || !Array.isArray(tools) || tools.length === 0)
@@ -873,6 +1034,8 @@ export class ToolBridgeHub {
     const params = invocation?.params && typeof invocation.params === "object" && !Array.isArray(invocation.params) ? invocation.params : {};
     if (!BRIDGEABLE.has(handler))
       return { held: false };
+    if (handler === "mcp_call" && isProxyToolName(params.name))
+      return this.holdProxyCall(jamId, context, params, invocation);
     const mapped = (handler === "read" || handler === "file_read" ? matchImageTool(params, context.clientTools) : null)
       ?? matchClientTool(handler, params, context.clientTools);
     if (!mapped) {
@@ -896,7 +1059,8 @@ export class ToolBridgeHub {
     // 显式绝对路径和显式 cwd 仍由 buildArguments 保留优先。
     const bridgeRoot = (typeof context.clientRoot === "string" && context.clientRoot)
       || (typeof invocation?.root === "string" ? invocation.root : "");
-    const built = buildClientCall(handler, params, mapped.tool, { root: bridgeRoot, kind: mapped.kind });
+    const worktreeRoot = typeof invocation?.root === "string" ? invocation.root : "";
+    const built = buildClientCall(handler, params, mapped.tool, { root: bridgeRoot, worktreeRoot, kind: mapped.kind });
     if (built.error)
       return { held: false, refusal: failureResult(built.error) };
     const callId = `call_${randomUUID().replaceAll("-", "").slice(0, 24)}`;
@@ -1005,7 +1169,12 @@ export class ToolBridgeHub {
       this.finish(pending, failureResult(String(result?.content ?? "") || "读取图片失败"));
       return true;
     }
-    this.finish(pending, shapeClientResult(pending.handler, pending.params, result?.content ?? "", inferToolError(result?.content ?? "", result?.isError === true), this.mcpResultMaxChars));
+    const shaped = shapeClientResult(pending.handler, pending.params, result?.content ?? "", inferToolError(result?.content ?? "", result?.isError === true), this.mcpResultMaxChars);
+    const context = this.contexts.get(jamId);
+    const notice = this.newToolsNotice(jamId, context);
+    if (notice && Array.isArray(shaped.content) && shaped.content[0]?.type === "text" && typeof shaped.content[0].text === "string")
+      shaped.content[0].text += notice;
+    this.finish(pending, shaped);
     return true;
   }
   fail(jamId, toolCallId, message) {

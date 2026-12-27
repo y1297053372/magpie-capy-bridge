@@ -31,4 +31,5 @@
 - `recoverStaleHeldTool` 只在调用方已持有会话锁且无 pending 时清理映射；不要用 `entry.busy` 当在途判据。
 - 续轮只 fail 上一轮 assistant 消息里实际交付过的 tool call，后到的并行 held 调用继续交付。
 - 工具桥默认根目录优先用客户端会话目录 `clientRoot`（本地存在的绝对目录，解析自 DSH 工作目录快照或 `x-magpie-work-dir`），Capy worktree root 兜底；绝对路径与显式 cwd 不覆盖；`failAll` 失败文案保留「不要盲目原样重试」提示。
+- 主轨动态工具通过 `mcp_sync` 常驻代理工具 `capy_bridge_call`（MCP 工具调用）分发到实时 `context.clientTools`；不得因此退回「把客户端工具表用 JSON 信封拼进提示词」。
 - 新增修复必须带回归测试；改动后跑 `node scripts/check.mjs .` 与 `node scripts/privacy-scan.mjs`。

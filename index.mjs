@@ -456,6 +456,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
     realtime,
     conversations,
     reuseEnabled,
+    reuseOnCompaction: String(process.env.MAGPIE_CAPY_REUSE_ON_COMPACTION ?? "1").trim().toLowerCase() !== "0",
     projectId,
     deviceId: deviceIdOverride,
     workspace,

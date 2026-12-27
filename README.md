@@ -30,6 +30,7 @@
 - **WebSocket 真正跟随同一代理出口**：绕开 Bun 运行时全局 `WebSocket` 忽略 `proxy` 参数的坑，使用支持 `{ proxy }` 的内置 `ws` 构造器接入 realtime 与设备隧道，避免「HTTP 走代理、长连接直连本机 IP」的指纹错位。
 - **限流与反封细节**：识别 `429` 与建线程时的「HTTP 400 空响应体」限流，采用带随机抖动和 `Retry-After` 的有界内部退避；拦截被伪装成 HTTP 200 正文的广告地区拒绝说明并改抛 `403 region_unsupported`；保留 `AccountSuspended` 识别与退避。
 - **孤儿线程（jam）后台卫生**：插件自建的会话 jam 在 TTL 过期、LRU 淘汰或解绑后，经「无其他会话引用、无挂起工具、非运行中」校验，用独立超时信号调用官方 `/jams/delete` 后台回收；不阻塞回复，不触碰用户在官方 App 手动创建的线程。
+- **动态工具与代理分发（0.4.2）**：Capy 云端只在新 run 开局同步一次 MCP 工具表，BCDP lazy 或 MCP `load_tools` 中途加载的工具默认进不了 Capy 工具表。插件在 `mcp_sync` 里常驻一个代理 MCP 工具 `capy_bridge_call`（可查参数 `describe:true`、可按名执行任意当前 DSH 工具），并在工具结果末尾增量提醒新解锁/新装载的工具名，保证 Capy 在会话中途也能调到新工具，而不是卡在 `bcdp_help` 循环。Bash 命令与 `cwd` 默认锚定 DSH 会话目录 `clientRoot`（包括 Capy 临时 worktree 绝对路径的重定向），避免落到空 worktree。
 - **安全与兼容**：默认 `MAGPIE_CAPY_MACHINE_TOOLS=files` 禁止远端绕过工具桥直接在本机执行 bash（模型仍可通过客户端工具调用让 DSH 等宿主执行命令），保留 DPAPI 凭据保护、附件 SSRF 防护、路径约束与日志脱敏；支持 OpenAI Chat Completions 与 Responses API。
 
 ---

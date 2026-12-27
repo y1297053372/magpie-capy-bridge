@@ -251,6 +251,7 @@ export class ChatUseCase {
     let startGeneration = 0;
     let reuseFailure = null;
     let selfHealed = false;
+    let compactionNotice = "";
 
     if (reuseEntry) {
       target = reuseEntry.target;
@@ -328,7 +329,12 @@ export class ChatUseCase {
         if (alive) {
           entry = reuseEntry;
           reused = true;
-          deltaMessages = request.messages;
+          // OpenAI 规范里 previous_response_id 只传增量 input；若客户端把全量历史连同 previous_response_id 发来，
+          // 前缀哈希匹配已发部分则只取增量，避免整段历史重复贴进同一 Capy 线程。
+          const includesSentPrefix = reuseEntry.sentCount > 0
+            && request.messages.length > reuseEntry.sentCount
+            && hashMessages(request.messages.slice(0, reuseEntry.sentCount)) === reuseEntry.prefixHash;
+          deltaMessages = includesSentPrefix ? request.messages.slice(reuseEntry.sentCount) : request.messages;
           sentCount = 0;
         } else {
           if (!reuseFailure && !selfHealed)
@@ -463,12 +469,39 @@ export class ChatUseCase {
                 reason,
                 ...(mismatch ? { mismatchIndex: mismatch.index, mismatchRole: mismatch.role } : {}),
               });
-              this.options.conversations.drop(key);
-              if (deltaConversation) {
-                reuseFailure = new CapyError("invalid_request", "conversation 对应的线程当前不可复用，请重发完整对话历史");
-                release();
-                release = () => {};
-                acquired = null;
+              let reconciled = false;
+              // DSH compaction/裁剪改写早期历史导致前缀失配时，若 Capy 线程本身空闲且末尾就是新用户回合，
+              // 原地复用原线程只发最新回合 + 一句说明（Capy 线程已持有前文的完整上下文），不重发整段历史、不换 jam。
+              if (this.options.reuseOnCompaction !== false
+                && !deltaConversation
+                && !run.deltaInput
+                && candidate.accountKey === account
+                && candidate.orgId === session.orgId
+                && candidate.modelId === modelId
+                && candidate.targetKey === targetKey
+                && matchedToolResultsOf(request.messages, candidate.jamId).length === 0) {
+                const lastUserIndex = request.messages.findLastIndex((message) => message?.role === "user");
+                const tailLength = lastUserIndex >= 0 ? request.messages.length - lastUserIndex : 0;
+                if (lastUserIndex >= 0 && tailLength > 0 && tailLength <= 16) {
+                  const state = await this.threadState(jwt, session.orgId, candidate.jamId, run.signal, session.clientId);
+                  if (state === "idle" || state === "failed") {
+                    reconciled = true;
+                    entry = candidate;
+                    reused = true;
+                    deltaMessages = request.messages.slice(lastUserIndex);
+                    compactionNotice = "（此前对话在客户端已压缩或整理，下面从最新用户回合继续；Capy 线程已保留此前的完整上下文。）";
+                    this.options.logger?.event?.("reuse_compaction_reconciled", { jamId: candidate.jamId, oldSentCount: candidate.sentCount, messages: request.messages.length, tail: tailLength });
+                  }
+                }
+              }
+              if (!reconciled) {
+                this.options.conversations.drop(key);
+                if (deltaConversation) {
+                  reuseFailure = new CapyError("invalid_request", "conversation 对应的线程当前不可复用，请重发完整对话历史");
+                  release();
+                  release = () => {};
+                  acquired = null;
+                }
               }
             }
           }
@@ -508,7 +541,7 @@ export class ChatUseCase {
       let boundEntry = null;
       if (reused && entry && !entry.dropped) {
         const patch = { toolHash, modelId, needsProbe, heldTool: keepForTool, lastUsed: now };
-        if (keepForTool || (!keepForError && !run.reuseEntry && !run.deltaInput)) {
+        if (compactionNotice || keepForTool || (!keepForError && !run.reuseEntry && !run.deltaInput)) {
           patch.sentCount = sentCountNow;
           patch.prefixHash = prefixHashNow;
           patch.msgDigests = messageDigestsOf(request.messages);
@@ -631,6 +664,8 @@ export class ChatUseCase {
     if (!reused) {
       prompt = buildPrompt(request.messages, { toolInstruction: promptInstruction, nonce: this.options.ids.uuid() });
     }
+    if (compactionNotice && reused)
+      prompt = `${compactionNotice}${prompt ? `\n\n${prompt}` : ""}`;
     if (prompt.length > PROMPT_CHAR_LIMIT)
       throw new CapyError("invalid_request", `提示词超过 ${PROMPT_CHAR_LIMIT} 字符上限，请缩短对话历史后重试`);
 
