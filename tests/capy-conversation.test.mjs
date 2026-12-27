@@ -411,6 +411,66 @@ test("compaction 导致前缀失配且线程空闲时原地接续同一 jam（�
   assert.ok(calls.send[0].input.text.includes("已压缩或整理"));
 });
 
+test("compaction 对账：末尾整块 user 消息（真实问题 + 时间/记忆快照）都要发给 Capy，不能只取最后一条快照", async () => {
+  const { app, calls } = makeApp();
+  app.getJam = async (jwt, orgId, jamId) => ({ id: jamId, status: "idle" });
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  const { chat } = makeChat({ app, realtime: makeRealtime(), conversations });
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [
+      { role: "user", content: "q1" },
+      { role: "assistant", content: "a1" },
+      { role: "user", content: "q2" },
+      { role: "assistant", content: "a2" },
+    ],
+  }, { modelId: "m", conversation: { sessionId: "s-compact-snap" } }));
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [
+      { role: "user", content: "[summary] 此前对话已摘要压缩" },
+      { role: "assistant", content: "明白" },
+      { role: "user", content: "bcdp浏览器可以正常使用吗" },
+      { role: "user", content: "<system-reminder>\nTime sampled while preparing turn 2, step 1 …" },
+      { role: "user", content: "MNEMON RUNTIME MEMORY SNAPSHOT\nUSER.md (user profile) …" },
+    ],
+  }, { modelId: "m", conversation: { sessionId: "s-compact-snap" } }));
+  assert.equal(calls.create.length, 1, "仍原地复用同一 jam");
+  assert.equal(calls.send.length, 1);
+  const text = calls.send[0].input.text;
+  assert.ok(text.includes("已压缩或整理"), "保留压缩接续说明");
+  assert.ok(text.includes("bcdp浏览器可以正常使用吗"), "真实用户问题不能被末尾快照挤掉");
+  assert.ok(text.includes("Time sampled while preparing turn 2"), "时间快照随该回合一起发送");
+  assert.ok(text.includes("MNEMON RUNTIME MEMORY SNAPSHOT"), "记忆快照随该回合一起发送");
+});
+
+test("ChatUseCase：clientWorkDir 提示在新建与复用线程的提示词里都说明真实工作目录", async () => {
+  const { app, calls } = makeApp();
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  const { chat } = makeChat({ app, realtime: makeRealtime(), conversations });
+  const dir = "D:\\Development\\DSH";
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "first" }],
+  }, { modelId: "m", conversation: { sessionId: "s-cwddir" }, clientWorkDir: dir }));
+  const created = calls.create[0].input.message;
+  assert.ok(created.includes("工作目录说明"), "新线程提示词带工作目录说明");
+  assert.ok(created.includes(dir), "说明里写出真实的 DSH 客户端目录");
+  assert.match(created, /临时 worktree 根目录/u);
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [
+      { role: "user", content: "first" },
+      { role: "assistant", content: "ok" },
+      { role: "user", content: "second" },
+    ],
+  }, { modelId: "m", conversation: { sessionId: "s-cwddir" }, clientWorkDir: dir }));
+  const sent = calls.send[0].input.text;
+  assert.ok(sent.includes("second"));
+  assert.ok(sent.includes("工作目录说明"), "复用线程的增量提示也带工作目录说明");
+  assert.ok(sent.includes(dir));
+});
+
 test("ChatUseCase：lead 与子代理、嵌套子代理各自复用独立线程", async () => {
   const { app, calls } = makeApp();
   const realtime = makeRealtime();

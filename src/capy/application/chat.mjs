@@ -173,7 +173,13 @@ export class ChatUseCase {
     // 原生主轨：tool_choice 的 required / 指定工具名 / none 由简短指令 + 流结束校验共同保证。
     const toolChoiceHint = nativeBridgePrimary && this.options.toolsEnabled ? toolChoiceDirective(request.toolChoice) : "";
     const responseDirective = typeof request.responseDirective === "string" ? request.responseDirective.trim() : "";
-    const promptInstruction = [toolInstruction, toolChoiceHint, responseDirective].filter(Boolean).join("\n");
+    const bridgeClientRoot = typeof run.clientWorkDir === "string" ? run.clientWorkDir.trim() : "";
+    // Capy 云端的环境说明仍会写它自己的临时 worktree 根目录；而桥接后的命令/相对路径按 0.4.2 起
+    // 对齐到 DSH 客户端目录。实测模型发现 `pwd` 与环境说明不一致后会反复探测，这里直接说明事实。
+    const cwdNote = bridgeClientRoot
+      ? `工作目录说明：本会话的命令和文件相对路径实际以 ${bridgeClientRoot} 为根（DSH 客户端工作目录）；Capy 环境说明里若出现临时 worktree 根目录，桥接执行时已重定向到该目录。`
+      : "";
+    const promptInstruction = [toolInstruction, toolChoiceHint, responseDirective, cwdNote].filter(Boolean).join("\n");
     const toolChoiceRequired = nativeBridgePrimary && this.options.toolsEnabled && toolChoiceRequiresCall(request.toolChoice);
     const toolChoiceMiss = () => {
       const forced = forcedToolName(request.toolChoice);
@@ -484,15 +490,20 @@ export class ChatUseCase {
                 && candidate.modelId === modelId
                 && candidate.targetKey === targetKey
                 && matchedToolResultsOf(request.messages, candidate.jamId).length === 0) {
-                const lastUserIndex = request.messages.findLastIndex((message) => message?.role === "user");
-                const tailLength = lastUserIndex >= 0 ? request.messages.length - lastUserIndex : 0;
-                if (lastUserIndex >= 0 && tailLength > 0 && tailLength <= 16) {
+                // DSH 会在真实用户消息之后追加合成的 role:"user" 快照（time-context、MNEMON 记忆等）。
+                // “最新用户回合”是末尾连续的整块 user 消息；以前用 findLastIndex 只取最后一条，
+                // 会在这种场景把真实问题截掉、只把记忆快照发给模型（实测 session-d25f57bf 第 2 轮答非所问）。
+                let tailStart = request.messages.length;
+                while (tailStart > 0 && request.messages[tailStart - 1]?.role === "user")
+                  tailStart -= 1;
+                const tailLength = request.messages.length - tailStart;
+                if (tailLength > 0 && tailLength <= 16) {
                   const state = await this.threadState(jwt, session.orgId, candidate.jamId, run.signal, session.clientId);
                   if (state === "idle" || state === "failed") {
                     reconciled = true;
                     entry = candidate;
                     reused = true;
-                    deltaMessages = request.messages.slice(lastUserIndex);
+                    deltaMessages = request.messages.slice(tailStart);
                     compactionNotice = "（此前对话在客户端已压缩或整理，下面从最新用户回合继续；Capy 线程已保留此前的完整上下文。）";
                     this.options.logger?.event?.("reuse_compaction_reconciled", { jamId: candidate.jamId, oldSentCount: candidate.sentCount, messages: request.messages.length, tail: tailLength });
                   }
@@ -670,10 +681,12 @@ export class ChatUseCase {
     }
     if (compactionNotice && reused)
       prompt = `${compactionNotice}${prompt ? `\n\n${prompt}` : ""}`;
+    // 新线程在 promptInstruction 里已带工作目录说明；复用线程发送的是增量用户文本，单独补上。
+    if (reused && !continuation && cwdNote)
+      prompt = `${prompt ? `${prompt}\n\n` : ""}${cwdNote}`;
     if (prompt.length > PROMPT_CHAR_LIMIT)
       throw new CapyError("invalid_request", `提示词超过 ${PROMPT_CHAR_LIMIT} 字符上限，请缩短对话历史后重试`);
 
-    const bridgeClientRoot = typeof run.clientWorkDir === "string" ? run.clientWorkDir.trim() : "";
     if (reused) {
       if (continuation) {
         if (toolBridgeActive)
