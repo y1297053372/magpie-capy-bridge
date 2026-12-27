@@ -42,6 +42,8 @@
 - 根治 Capy 工具列表开局同步后冻结导致的死循环（真实复现：BCDP 在 `bcdp_help` 后已在 DSH 本地从 1 个 `bcdp_*` 解锁到 33 个，Capy 云端未再收到 `mcp_sync`，模型反复调 `bcdp_help` 30 余次）：`mcp_sync` 常驻投影桥接代理 MCP 工具 `capy_bridge_call`（支持 `describe` 查参数与按名执行任意当前 `clientTools`），并在工具结果里增量通知新解锁/新装载工具名单。MCP `load_tools` 与 BCDP lazy 在 Capy 侧均可直接使用。Capy 对 `mcp_call` 的官方参数结构 `{orgId,jamId,serverKey,launchDigest,name,arguments}` 已核对兼容。
 - Capy 临时 worktree（`/.capy/worktrees/`）绝对路径在桥接 bash 命令和 `cwd` 中映射到 `clientRoot`，消除开场探测 `git -C <worktree> rev-parse` 误报「非 git 仓库」。
 - 修复 `/responses` + `previous_response_id` 在客户端传全量历史时重复投递历史的问题（前缀匹配已发部分则只取增量）；新增 compaction 历史裁剪导致前缀失配时的原地接续（线程空闲且无挂起工具时保留原 jam、只发最新回合并附说明，可用 `MAGPIE_CAPY_REUSE_ON_COMPACTION=0` 关闭）。
+- 修复无头设备隧道在已建连后断开却不再自动重连的缺陷（`close` 处理器在 `readyResolve` 已清空时提前 return，跳过了 `scheduleReconnect()`）：此后断线会按 2s→4s→…→30s 退避重连，并记录 `capy device tunnel closed` / `device_tunnel_reconnected` 日志；另加心跳自检，25 秒收不到云端任何控制帧就主动关闭重连，防止代理静默断开造成的 TCP 半开。
+- 修复 Capy 判定设备掉线后把线程挂起导致 DSH 请求无限等待的问题（实测 `session-7b626035` 挂 11 分钟直到用户手动取消、网关记 499）：设备确认离线且实时流也静默超过 30 秒（`MAGPIE_CAPY_DEVICE_OFFLINE_GRACE_MS` 可调）后，插件主动以明确错误结束本次请求并中断云端挂起线程；设备在线或只是模型回复慢不会误判。
 
 ## 0.4.1 — 2026-12-26
 

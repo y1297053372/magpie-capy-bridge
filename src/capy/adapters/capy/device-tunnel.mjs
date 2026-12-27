@@ -27,6 +27,9 @@ const STREAM_IDLE_TIMEOUT_MS = 60000;
 const BASH_OUTPUT_LIMIT = 4 * 1024 * 1024;
 const AUDIT_COMMAND_LIMIT = 200;
 const PING_INTERVAL_MS = 10000;
+// 官方客户端发 ping 后 10s 内没收到任何帧就判定链路失效；这里留两拍余量，
+// 防止代理静默断开时 TCP 半开、ready 一直是 true 却再也收不到云端调用。
+const PING_TIMEOUT_MS = 25000;
 const SUSPENDED_BACKOFF_MS = 60000;
 export function newInstallId() {
   return `inst_${randomUUID().replaceAll("-", "")}`;
@@ -826,6 +829,8 @@ export class HeadlessDevice {
   nativeToolGuard;
   toolBridge;
   versionProbe;
+  logger = null;
+  lastSeenAt = 0;
   ws = null;
   ready = false;
   connectPromise = null;
@@ -837,10 +842,12 @@ export class HeadlessDevice {
   connectTimer = null;
   reconnectTimer = null;
   reconnectAttempt = 0;
+  reconnectBaseMs = 2000;
   closed = false;
   constructor(options) {
     this.credential = options.credential;
     this.versionProbe = options.versionProbe;
+    this.logger = options.logger ?? null;
     const Impl = options.WebSocketImpl ?? globalThis.WebSocket;
     if (typeof Impl !== "function") {
       throw new CapyError("upstream_unavailable", "当前运行时没有 WebSocket（需要 Bun / Node 22+）");
@@ -858,6 +865,8 @@ export class HeadlessDevice {
     this.hardware = options.hardware && typeof options.hardware === "object" && !Array.isArray(options.hardware) ? options.hardware : null;
     this.nativeToolGuard = options.nativeToolGuard;
     this.toolBridge = options.toolBridge;
+    if (Number(options.reconnectBaseMs) > 0)
+      this.reconnectBaseMs = Number(options.reconnectBaseMs);
   }
   get info() {
     return {
@@ -874,13 +883,14 @@ export class HeadlessDevice {
   scheduleReconnect() {
     if (this.closed || this.reconnectTimer || this.connectPromise)
       return;
-    const delay = Math.min(30000, 2000 * 2 ** Math.min(this.reconnectAttempt, 4)) + Math.floor(Math.random() * 400);
+    const delay = Math.min(30000, this.reconnectBaseMs * 2 ** Math.min(this.reconnectAttempt, 4)) + Math.floor(Math.random() * Math.min(400, this.reconnectBaseMs));
     this.reconnectAttempt += 1;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (this.closed)
         return;
       void this.ensure(READY_TIMEOUT_MS).then(() => {
+        this.logger?.event?.("device_tunnel_reconnected", { deviceId: this.credential.deviceId, attempts: this.reconnectAttempt });
         this.reconnectAttempt = 0;
       }).catch(() => {
         this.scheduleReconnect();
@@ -930,9 +940,26 @@ export class HeadlessDevice {
       this.pingTimer = null;
     }
   }
+  // 心跳自检：超过 PING_TIMEOUT_MS 没收到云端的任何控制帧（ping/pong/session-config…），
+  // 认为这条 WebSocket 已经僵死，主动关闭让 close 处理器走自动重连。
+  checkLiveness() {
+    if (this.closed || !this.ws)
+      return true;
+    const silentMs = Date.now() - this.lastSeenAt;
+    if (silentMs <= PING_TIMEOUT_MS)
+      return true;
+    this.logger?.warn?.("capy device tunnel heartbeat timeout", { deviceId: this.credential.deviceId, silentMs });
+    try {
+      this.ws.close(4002, "heartbeat timeout");
+    } catch {}
+    return false;
+  }
   startPing() {
     this.clearPing();
+    this.lastSeenAt = Date.now();
     this.pingTimer = setInterval(() => {
+      if (!this.checkLiveness())
+        return;
       this.send({ type: "ping" });
     }, PING_INTERVAL_MS);
     this.pingTimer.unref?.();
@@ -1019,13 +1046,23 @@ export class HeadlessDevice {
       this.ws = null;
       this.clearPing();
       clearTimeout(timer);
-      if (!this.readyResolve)
-        return;
       const reason = String(event.reason || "");
       const rejected = [4001, 4003, 4401, 4403].includes(Number(event.code)) || /auth|token|unauthor|forbidden/iu.test(reason);
       const failure = new Error(`Capy 设备隧道已关闭（${event.code}${reason ? `：${reason}` : ""}）`);
       failure.code = rejected ? "device_token_rejected" : "device_connect_failed";
-      this.readyReject?.(failure);
+      // 握手阶段断开：把错误交给 connect() 的等待方，由上层按原契约重试/重新配对。
+      if (this.readyResolve) {
+        this.readyReject?.(failure);
+        return;
+      }
+      if (wasReady && !this.closed) {
+        this.logger?.warn?.("capy device tunnel closed", {
+          deviceId: this.credential.deviceId,
+          code: Number(event.code) || 0,
+          reason: reason.slice(0, 160),
+          willReconnect: !rejected
+        });
+      }
       // 连接已建立后被代理/网络断开时自动重连，保持设备在线，避免 Capy 设置页
       // “Test / Refresh” 找不到可运行 STDIO MCP server 的机器。
       if (wasReady && !this.closed && !rejected)
@@ -1069,6 +1106,7 @@ export class HeadlessDevice {
     } catch {}
   }
   onMessage(event) {
+    this.lastSeenAt = Date.now();
     if (typeof event.data === "string") {
       this.onControl(event.data);
       return;
@@ -1099,6 +1137,7 @@ export class HeadlessDevice {
     } catch {
       return;
     }
+    this.lastSeenAt = Date.now();
     const type = String(frame.type ?? "");
     if (type === "ping") {
       this.send({ type: "pong" });
@@ -1635,6 +1674,7 @@ export class HeadlessDeviceRuntime {
         ...this.hardware ? { hardware: this.hardware } : {},
         ...this.nativeToolGuard ? { nativeToolGuard: this.nativeToolGuard } : {},
         ...this.toolBridge ? { toolBridge: this.toolBridge } : {},
+        ...this.logger ? { logger: this.logger } : {},
         ...this.logger ? { audit: (entry) => this.logger?.event("machine_audit", { ...entry }) } : {}
       });
       this.pendingDevices.add(device);

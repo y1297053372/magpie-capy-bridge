@@ -457,6 +457,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
     conversations,
     reuseEnabled,
     reuseOnCompaction: String(process.env.MAGPIE_CAPY_REUSE_ON_COMPACTION ?? "1").trim().toLowerCase() !== "0",
+    deviceOfflineGraceMs: Number(process.env.MAGPIE_CAPY_DEVICE_OFFLINE_GRACE_MS) > 0 ? Number(process.env.MAGPIE_CAPY_DEVICE_OFFLINE_GRACE_MS) : undefined,
     projectId,
     deviceId: deviceIdOverride,
     workspace,
