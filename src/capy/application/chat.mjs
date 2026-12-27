@@ -8,6 +8,10 @@ import { forcedToolName, isBridgeableHandler, nativeToolCode, parseClientTools, 
 const JWT_TTL_MS = 50000;
 const MAX_JWT_ENTRIES = 128;
 const STALE_PROBE_MS = 300_000;
+// 无头设备隧道断开后 Capy 会把线程挂起等设备重连，实时流可能长时间既无事件也无
+// turn-end/run-end（实测 11 分钟挂到用户手动取消）。设备确认离线且流也静默超过该
+// 宽限期时主动结束请求并给出明确错误；可用设备离线宽限选项覆盖。
+const DEFAULT_DEVICE_OFFLINE_GRACE_MS = 30_000;
 
 function onceRelease(fn) {
   let released = false;
@@ -949,7 +953,10 @@ export class ChatUseCase {
                   await realtimeIterator.return?.();
                 }
               })();
-          for await (const event of events) {
+          const watchedEvents = useHeadless && typeof this.options.device?.peek === "function"
+            ? this.watchDeviceStall(events, session)
+            : events;
+          for await (const event of watchedEvents) {
             if (event.type === "usage") {
               recordUsage(event.usage);
               continue;
@@ -1258,6 +1265,79 @@ export class ChatUseCase {
       }
       release();
       throw error;
+    }
+  }
+  // 无头设备掉线时 Capy 会把线程挂起等重连：实时流既不发事件也不发 turn-end/run-end，
+  // 网关只能无限等待（实测挂 11 分钟到用户取消）。这里在设备确认离线且流静默超过宽限期时
+  // 产出一个 error 事件结束本次流；其余时间原样透传事件。
+  async* watchDeviceStall(events, session) {
+    const graceMs = Number(this.options.deviceOfflineGraceMs) > 0
+      ? Number(this.options.deviceOfflineGraceMs)
+      : DEFAULT_DEVICE_OFFLINE_GRACE_MS;
+    const probeEveryMs = Math.max(20, Math.min(5000, Math.floor(graceMs / 3)));
+    let lastActivityAt = Date.now();
+    let offlineSince = 0;
+    let offlineDevice = "";
+    let timer = null;
+    let pending = null;
+    const iterator = events[Symbol.asyncIterator]();
+    try {
+      for (;; ) {
+        if (!pending)
+          pending = iterator.next();
+        const waited = pending.then((step) => ({ step }), (error) => ({ error }));
+        // 若本轮先被定时器唤醒而提前退出，之后 pending 才拒绝也不能变成未处理拒绝。
+        waited.catch(() => {});
+        const outcome = await Promise.race([
+          waited,
+          new Promise((resolve) => {
+            timer = setTimeout(() => { timer = null; resolve({ tick: true }); }, probeEveryMs);
+          })
+        ]);
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (outcome.tick) {
+          let info = null;
+          try {
+            info = this.options.device.peek(session);
+          } catch {}
+          // id 为空是“尚未连过设备”的占位读数，不是掉线信号。
+          if (info && info.connected === false && info.id) {
+            const now = Date.now();
+            if (!offlineSince) {
+              offlineSince = now;
+              offlineDevice = info.name || info.id || "";
+            }
+            // 设备离线与流静默都要超过宽限期才中止：掉线瞬间可能还有尾部事件在流。
+            if (now - offlineSince >= graceMs && now - Math.max(lastActivityAt, offlineSince) >= graceMs) {
+              const label = offlineDevice ? `（${offlineDevice}）` : "";
+              this.options.logger?.event?.("device_stall_aborted", { device: offlineDevice });
+              yield { type: "error", error: new CapyError("upstream_unavailable", `无头设备${label}已掉线，Capy 线程在等待设备重连，本次请求已中止。设备会自动重连；恢复后请重试。`) };
+              return;
+            }
+          } else {
+            offlineSince = 0;
+            offlineDevice = "";
+          }
+          continue;
+        }
+        pending = null;
+        if (outcome.error)
+          throw outcome.error;
+        if (outcome.step.done)
+          return;
+        lastActivityAt = Date.now();
+        offlineSince = 0;
+        yield outcome.step.value;
+      }
+    } finally {
+      if (timer)
+        clearTimeout(timer);
+      try {
+        void iterator.return?.();
+      } catch {}
     }
   }
   async threadState(jwt, orgId, jamId, signal, clientId = "") {

@@ -43,12 +43,12 @@ function makeApp(calls, onCreate) {
   };
 }
 
-function makeChat({ app, realtime, toolBridge, nativeBridgePrimary, conversations }) {
+function makeChat({ app, realtime, toolBridge, nativeBridgePrimary, conversations, device, deviceOfflineGraceMs }) {
   let n = 0;
   return new ChatUseCase({
     app,
     publicApi: { async* streamThread() {} },
-    device: { async ensure() { return { id: "device_1" }; }, async owns() { return true; } },
+    device: device ?? { async ensure() { return { id: "device_1" }; }, async owns() { return true; } },
     ids: { ulid: () => `01J0000000000000000000000${n++}`, uuid: () => `uuid-${n++}` },
     clock: { now: () => 1_700_000_000_000 },
     tools: new PromptToolBridge(),
@@ -56,6 +56,7 @@ function makeChat({ app, realtime, toolBridge, nativeBridgePrimary, conversation
     realtime,
     toolBridge,
     nativeBridgePrimary,
+    ...(deviceOfflineGraceMs !== undefined ? { deviceOfflineGraceMs } : {}),
     ...(conversations ? { conversations, reuseEnabled: true } : {}),
   });
 }
@@ -578,3 +579,53 @@ test("主轨 tool_choice：none 时提示词禁止调用工具，正常文本回
   assert.deepEqual(events.map((e) => e.type), ["delta", "done"]);
 });
 
+test("设备掉线且流静默：宽限期后主动中止并给出明确错误，不再无限挂起", async () => {
+  const calls = { create: [], send: [], interrupt: [] };
+  const hub = new ToolBridgeHub({ batchMs: 5, waitMs: 1000 });
+  let connected = true;
+  const device = {
+    async ensure() { return { id: "device_1" }; },
+    async owns() { return true; },
+    peek() { return { id: "device_1", name: "YZY-PRO", connected }; },
+  };
+  const realtime = {
+    async* stream() {
+      yield { type: "reasoning", text: "设备好像掉线了" };
+      connected = false;
+      // 之后云端既无事件也无 turn-end/run-end：模拟 Capy 把线程挂起等设备重连。
+      await new Promise(() => {});
+    },
+  };
+  const chat = makeChat({ app: makeApp(calls), realtime, toolBridge: hub, nativeBridgePrimary: true, device, deviceOfflineGraceMs: 80 });
+  const started = Date.now();
+  const events = await collect(chat.stream(session, { model: "m", messages: [{ role: "user", content: "hi" }], tools: CLIENT_TOOLS }, { modelId: "m" }));
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 3000, `应在宽限期后结束，而不是一直挂着（实际 ${elapsed}ms）`);
+  const errorEvent = events.find((e) => e.type === "error");
+  assert.ok(errorEvent, "应产出 error 事件");
+  assert.match(errorEvent.error.message, /YZY-PRO/);
+  assert.match(errorEvent.error.message, /已掉线/);
+  assert.equal(events.some((e) => e.type === "done"), false);
+  assert.equal(calls.interrupt.length, 1, "中止后应中断云端挂起的线程");
+});
+
+test("设备在线且流只是慢：不会误判掉线", async () => {
+  const calls = { create: [], send: [], interrupt: [] };
+  const hub = new ToolBridgeHub({ batchMs: 5, waitMs: 1000 });
+  const device = {
+    async ensure() { return { id: "device_1" }; },
+    async owns() { return true; },
+    peek() { return { id: "device_1", name: "YZY-PRO", connected: true }; },
+  };
+  const realtime = {
+    async* stream() {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      yield { type: "delta", text: "ok" };
+      yield { type: "done" };
+    },
+  };
+  const chat = makeChat({ app: makeApp(calls), realtime, toolBridge: hub, nativeBridgePrimary: true, device, deviceOfflineGraceMs: 60 });
+  const events = await collect(chat.stream(session, { model: "m", messages: [{ role: "user", content: "hi" }], tools: CLIENT_TOOLS }, { modelId: "m" }));
+  assert.equal(events.some((e) => e.type === "error"), false);
+  assert.deepEqual(events.map((e) => e.type), ["delta", "done"]);
+});

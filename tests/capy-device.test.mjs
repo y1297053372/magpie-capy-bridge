@@ -874,3 +874,77 @@ test("HeadlessDevice respond 按隧道协议把大于 64KB 的响应体分块为
     rmSync(base, { recursive: true, force: true })
   }
 })
+
+test("HeadlessDevice 建连后隧道断开自动重连，不再因 readyResolve 已清空而静默放弃", async () => {
+  FakeWebSocket.instances = []
+  const base = tempDir()
+  const warnings = []
+  const events = []
+  const logger = { warn: (message, fields) => warnings.push({ message, fields }), event: (name, fields) => events.push({ name, fields }) }
+  const device = new HeadlessDevice({
+    credential: { orgId: "org_1", deviceId: "device_1", name: "host", token: "capyd_test_token", installId: "inst_01J00000000000000000000000" },
+    WebSocketImpl: FakeWebSocket,
+    worktreeBase: base,
+    capability: "files",
+    hardware: hardwareInfo(),
+    logger,
+    reconnectBaseMs: 30,
+  })
+  try {
+    const pending = device.ensure(3000)
+    const first = FakeWebSocket.instances[0]
+    first.open()
+    first.message(JSON.stringify({ type: "session-config", orgId: "org_1" }))
+    await pending
+    assert.equal(device.info.connected, true)
+    assert.equal(device.readyResolve, null, "握手完成后 readyResolve 应为空")
+
+    // 模拟代理/网络把已建立的隧道断开：以前这里会因为 !readyResolve 直接 return，永远不重连。
+    first.close(1006, "")
+    assert.equal(device.info.connected, false)
+    assert.ok(warnings.some((w) => w.message === "capy device tunnel closed" && w.fields.willReconnect === true), "应记录掉线并声明将重连")
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    assert.equal(FakeWebSocket.instances.length, 2, "应自动发起第二次连接")
+
+    const second = FakeWebSocket.instances[1]
+    second.open()
+    second.message(JSON.stringify({ type: "session-config", orgId: "org_1" }))
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    assert.equal(device.info.connected, true, "重连成功后设备应重新在线")
+    assert.ok(events.some((e) => e.name === "device_tunnel_reconnected"), "应记录重连成功事件")
+  } finally {
+    device.close()
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test("HeadlessDevice 心跳自检：长时间收不到任何控制帧会主动关闭并触发重连", async () => {
+  FakeWebSocket.instances = []
+  const base = tempDir()
+  const warnings = []
+  const device = new HeadlessDevice({
+    credential: { orgId: "org_1", deviceId: "device_1", name: "host", token: "capyd_test_token", installId: "inst_01J00000000000000000000000" },
+    WebSocketImpl: FakeWebSocket,
+    worktreeBase: base,
+    capability: "files",
+    hardware: hardwareInfo(),
+    logger: { warn: (message, fields) => warnings.push({ message, fields }), event() {} },
+    reconnectBaseMs: 30,
+  })
+  try {
+    const pending = device.ensure(3000)
+    const ws = FakeWebSocket.instances[0]
+    ws.open()
+    ws.message(JSON.stringify({ type: "session-config", orgId: "org_1" }))
+    await pending
+    device.lastSeenAt = Date.now() - 60_000
+    assert.equal(device.checkLiveness(), false, "静默超过阈值应判定僵死")
+    assert.ok(warnings.some((w) => w.message === "capy device tunnel heartbeat timeout"))
+    assert.equal(device.info.connected, false)
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    assert.equal(FakeWebSocket.instances.length, 2, "心跳超时关闭后应自动重连")
+  } finally {
+    device.close()
+    rmSync(base, { recursive: true, force: true })
+  }
+})
