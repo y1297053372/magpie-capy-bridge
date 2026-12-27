@@ -46,6 +46,7 @@
 - 修复 Capy 判定设备掉线后把线程挂起导致 DSH 请求无限等待的问题（实测 `session-7b626035` 挂 11 分钟直到用户手动取消、网关记 499）：设备确认离线且实时流也静默超过 30 秒（`MAGPIE_CAPY_DEVICE_OFFLINE_GRACE_MS` 可调）后，插件主动以明确错误结束本次请求并中断云端挂起线程；设备在线或只是模型回复慢不会误判。
 - 额度卡片可读性：Capy 对纯免费/广告模型账号的 `/usage/balance` 返回全空金额字段（实测 `remainingDollars:null, grantedDollars:null, usedDollars:null`），旧版画成「余额 100% (余额未知)」像余额耗尽；改为 `used:0` + `未返回余额 · 免费模型可用`（仍保留可路由窗口）。无头设备未连接不再显示「无头设备 100% (未连接…)」，固定 `used:0` + `aside:true`，只显示「已连接 · 设备名 / 未连接（点击对话后自动连接）」。
 - 「Token」额度窗口扩展为显示统计起点与缓存读写（实测 `from=2026-12-01`，显示如 `自 12/01 输入 183.3M（缓存读 168.2M / 写 202.4k） / 输出 1.1M tokens`）。
+- 品牌调整：供应商显示名改为 `Capy`；插件名（`package.json` `magpie.name` / `registry-entry.json`）改为 `CapyBridge`（仅保留原「豚桥 CapyBridge 社区版」中的英文部分）；图标改用 Capy 桌面端原生图标 `resources/icon.png`（512×512 PNG，原样内嵌为 PNG data URI，副本 `assets/capy-icon.png`），替换原「桥拱 + 加号」SVG。`magpie.icon` 与 `index.mjs` 的 `ICON` 保持一致。
 
 ## 0.4.1 — 2026-12-26
 

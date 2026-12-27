@@ -19,8 +19,8 @@
 
 ## 品牌
 
-- 显示名固定为「豚桥 CapyBridge 社区版」，图标为原创「桥拱 + 加号」SVG。
-- `package.json` 的 `magpie.icon` 与 `index.mjs` 的 `ICON` 必须完全一致；不要复用上游「Capy Desktop 助手」名称或橙色 C 图标。
+- 供应商显示名固定为「Capy」，插件名（`package.json` `magpie.name`）为「CapyBridge」。
+- 图标用 Capy 桌面端原生图标：原样取自 `%LOCALAPPDATA%\Programs\Capy\resources\icon.png`（512×512 PNG，副本在 `assets/capy-icon.png`），以 PNG data URI 内嵌。`package.json` 的 `magpie.icon` 与 `index.mjs` 的 `ICON` 必须完全一致；不要再用旧「桥拱 + 加号」SVG。
 - 协议必需的 `Capy/<version>` UA、`x-capy-*` 头、`capy` provider id 不是品牌，不要跟着改。
 - 持久化目录 `magpie-capy-desktop`、旧状态文件名属于兼容契约，改名需迁移方案。
 
