@@ -2,12 +2,12 @@ import { accountKey } from "../domain/account.mjs";
 import { buildDeltaPrompt, buildPrompt, PROMPT_CHAR_LIMIT, textOfContent } from "../domain/chat.mjs";
 import { CapyError, isAccountSuspended } from "../domain/errors.mjs";
 import { DeviceUseCase } from "./device.mjs";
-import { conversationKeyOf, hashMessages, lastUserText } from "./conversation.mjs";
+import { conversationKeyOf, findPrefixMismatch, hashMessages, lastUserText, messageDigestsOf } from "./conversation.mjs";
 import { PublicSseNormalizer } from "./stream.mjs";
 import { forcedToolName, isBridgeableHandler, nativeToolCode, parseClientTools, rewriteCapyTools } from "./tool-bridge.mjs";
 const JWT_TTL_MS = 50000;
 const MAX_JWT_ENTRIES = 128;
-const STALE_PROBE_MS = 90_000;
+const STALE_PROBE_MS = 300_000;
 
 function onceRelease(fn) {
   let released = false;
@@ -18,11 +18,30 @@ function onceRelease(fn) {
   };
 }
 
+// 原生工具桥主轨下的 tool_choice 约束：旧 JSON 信封模式的 PromptToolBridge.instruction
+// 已经自带同类文字要求，这里只为主轨补一句简短指令；真正的硬约束由流结束校验兜底。
+function toolChoiceDirective(toolChoice) {
+  const forced = forcedToolName(toolChoice);
+  if (forced)
+    return `本轮 tool_choice 指定必须调用工具 "${forced}"，不能调用其他工具，也不能只用文本回答。`;
+  if (toolChoice === "required")
+    return "本轮 tool_choice=required：必须至少调用一个工具，不能只用文本回答。";
+  if (toolChoice === "none")
+    return "本轮 tool_choice=none：禁止调用任何工具，请直接用文本回答。";
+  return "";
+}
+
+function toolChoiceRequiresCall(toolChoice) {
+  return toolChoice === "required" || Boolean(forcedToolName(toolChoice));
+}
+
 // 上一次工具调用处于 heldTool 等待回传，但对应的 role:tool 始终没回来（例如进程重启或客户端取消），
 // 内存中已无 pending 但映射仍标 heldTool，导致 threadState 长期 busy/waiting。
 // 只在「确认该映射无在途工具 pending」时才自愈，且先安全解绑映射再清理桥上下文，避免误杀在途请求。
+// 注意：调用方此时已经通过 conversations.acquire() 持有该 entry（entry.busy 必然是当前请求自己设的），
+// 因此这里不能以 entry.busy 判断“是否在途”；别的请求并发时会先被 acquire 的 busy 分支挡住，不会走到这里。
 export function recoverStaleHeldTool(options, key, entry) {
-  if (!entry?.heldTool || entry.busy === true)
+  if (!entry?.heldTool)
     return false;
   const jamId = entry.jamId;
   if (options.toolBridge?.hasPending?.(jamId))
@@ -68,12 +87,13 @@ export class ChatUseCase {
       .resolve(session, jwt, run.workDir, run.signal, { headlessDeviceId })
       .catch(() => undefined);
   }
-  registerBridgeContext(jamId, session, jwt, request, clientTools, reason) {
+  registerBridgeContext(jamId, session, jwt, request, clientTools, reason, clientRoot = "") {
     const hub = this.options.toolBridge;
     if (!hub || !jamId)
       return null;
     const context = hub.register(jamId, {
       clientTools,
+      clientRoot,
       toolChoice: request.toolChoice,
       parallel: request.parallelToolCalls !== false,
       onTimeout: () => {
@@ -81,9 +101,11 @@ export class ChatUseCase {
       }
     });
     const names = (context?.clientTools ?? clientTools).map((tool) => tool.name);
-    const blockReason = names.length > 0
-      ? `Capy 内置工具在本轮已禁用：客户端提供了自己的工具（${names.join(", ")}），请通过 JSON 信封调用它们，不要调用 Capy 原生工具。`
-      : reason;
+    const blockReason = this.options.nativeBridgePrimary
+      ? "该工具未映射到客户端，无法在本机执行；请改用客户端声明的工具，或直接回答。"
+      : names.length > 0
+        ? `Capy 内置工具在本轮已禁用：客户端提供了自己的工具（${names.join(", ")}），请通过 JSON 信封调用它们，不要调用 Capy 原生工具。`
+        : reason;
     this.options.nativeToolGuard?.block(jamId, blockReason);
     return context;
   }
@@ -101,22 +123,65 @@ export class ChatUseCase {
       if (u.inputTokens !== undefined) realUsage.promptTokens = u.inputTokens;
       if (u.outputTokens !== undefined) realUsage.completionTokens = (realUsage.completionTokens ?? 0) + u.outputTokens;
       if (u.cacheReadTokens !== undefined) realUsage.cachedTokens = u.cacheReadTokens;
+      if (u.cacheWriteTokens !== undefined) realUsage.cacheWriteTokens = (realUsage.cacheWriteTokens ?? 0) + u.cacheWriteTokens;
+      if (u.reasoningTokens !== undefined) realUsage.reasoningTokens = (realUsage.reasoningTokens ?? 0) + u.reasoningTokens;
     };
     const account = accountKey(session);
     const modelId = run.modelId ?? request.model;
-    const toolInstruction = this.options.toolsEnabled ? this.options.tools.instruction(request.tools ?? [], request.toolChoice, request.parallelToolCalls !== false) : "";
-    const toolHash = toolInstruction ? hashMessages([{ role: "system", content: toolInstruction }]) : "";
-    const clientTools = parseClientTools(request.tools ?? []);
-    const clientToolNames = new Set(clientTools.map((tool) => tool.name));
-    const toolBridge = clientToolNames.size > 0;
-    const nativeToolGuard = this.options.nativeToolGuard;
-    const nativeToolBlockReason = toolBridge
-      ? `Capy 内置工具在本轮已禁用：客户端提供了自己的工具（${[...clientToolNames].join(", ")}），必须通过 JSON 信封调用它们。不要调用 execute/read/write/edit/bash/wait 等 Capy 原生工具。请只回复一个 JSON 对象：{"tool_calls":[{"name":"<客户端工具名>","arguments":{...}}]}。`
-      : "";
     const realtimeClient = this.options.realtime;
     const realtimeAvailable = Boolean(realtimeClient)
       && (typeof realtimeClient.isAvailable !== "function" || realtimeClient.isAvailable());
     const toolBridgeHub = this.options.toolBridge;
+    const clientTools = parseClientTools(request.tools ?? []);
+    const clientToolNames = new Set(clientTools.map((tool) => tool.name));
+    const toolBridge = clientToolNames.size > 0;
+    // 原生工具桥作为主轨：Capy 使用自己的原生工具，由设备隧道 -> ToolBridgeHub.hold()
+    // 映射成客户端工具调用；不再把客户端工具表以 JSON 信封提示词注入，避免两套工具协议竞争。
+    const nativeBridgeWanted = this.options.nativeBridgePrimary !== false && Boolean(toolBridgeHub) && toolBridge;
+    // DSH 专用打磨：realtime 暂时不可用时不再静默切换到旧 JSON 信封模式（会把已有原生工具
+    // 历史的线程带偏、输出混杂信封）；返回可重试错误，等实时通道恢复后继续原生桥主轨。
+    if (nativeBridgeWanted && realtimeClient && !realtimeAvailable)
+      throw new CapyError("upstream_unavailable", "Capy 实时通道暂时不可用，请稍后重试");
+    const nativeBridgePrimary = nativeBridgeWanted && realtimeAvailable;
+    // Capy 原生工具集没有 glob/grep/skill/todo/web_search 等能力。主轨下用 Capy 自带的
+    // mcp_call 作为通用逃生舱：客户端独有工具以 client.<name> 形式调用，由工具桥映射回
+    // 客户端同名工具，避免 DSH 插件工具在原生模式下完全不可用。
+    const bridgeableClientNames = new Set(["read", "write", "edit", "apply_patch", "pwsh", "powershell", "bash", "shell", "read_image", "readimage", "execute"]);
+    const nameKey = (value) => String(value ?? "").toLowerCase().replace(/[^a-z0-9]+/gu, "_").replace(/^_+|_+$/gu, "");
+    const extraClientTools = nativeBridgePrimary && this.options.toolsEnabled
+      ? clientTools.filter((tool) => {
+        const key = nameKey(tool.name);
+        // DSH 的 MCP 工具（mcp__server__tool）也走这条回退通道：Capy 云端没有
+        // 为它注册对应的 MCP server，原生 mcp_call 无法直接调用；JSON 信封可以
+        // 用原始工具名直接命中 DSH 的 allowedNames。
+        return !bridgeableClientNames.has(key);
+      })
+      : [];
+    // 额外工具已通过 mcp_sync 注册成 Capy 原生 MCP 工具；正常情况下不再需要 JSON 信封提示词。
+    // 只有当前插件实例还没有任何已注册工具（例如刚换事件流、MCP 尚未同步）时才退回 JSON 提示。
+    const mcpRegistered = (this.options.toolBridge?.latestClientTools?.()?.length ?? 0) > 0;
+    const clientToolHint = extraClientTools.length > 0 && !mcpRegistered
+      ? `DSH 客户端还提供以下额外工具；需要调用它们时只输出一个 JSON 对象（不要包在代码块里）：{"tool_calls":[{"name":"<工具名>","arguments":{...}}]}。可用工具：${extraClientTools.map((tool) => tool.name).join(", ")}`
+      : "";
+    const toolInstruction = !nativeBridgePrimary && this.options.toolsEnabled
+      ? this.options.tools.instruction(request.tools ?? [], request.toolChoice, request.parallelToolCalls !== false)
+      : clientToolHint;
+    // 原生主轨：tool_choice 的 required / 指定工具名 / none 由简短指令 + 流结束校验共同保证。
+    const toolChoiceHint = nativeBridgePrimary && this.options.toolsEnabled ? toolChoiceDirective(request.toolChoice) : "";
+    const responseDirective = typeof request.responseDirective === "string" ? request.responseDirective.trim() : "";
+    const promptInstruction = [toolInstruction, toolChoiceHint, responseDirective].filter(Boolean).join("\n");
+    const toolChoiceRequired = nativeBridgePrimary && this.options.toolsEnabled && toolChoiceRequiresCall(request.toolChoice);
+    const toolChoiceMiss = () => {
+      const forced = forcedToolName(request.toolChoice);
+      return new CapyError("invalid_request", forced ? `本轮 tool_choice 指定必须调用工具 "${forced}"，但模型没有返回该工具调用；请重试` : "本轮 tool_choice=required 要求调用工具，但模型只返回了文本；请重试");
+    };
+    const toolHash = toolInstruction ? hashMessages([{ role: "system", content: toolInstruction }]) : "";
+    const nativeToolGuard = this.options.nativeToolGuard;
+    const nativeToolBlockReason = !toolBridge
+      ? ""
+      : nativeBridgePrimary
+        ? "该工具未映射到客户端，无法在本机执行；请改用客户端声明的工具，或直接回答。"
+        : `Capy 内置工具在本轮已禁用：客户端提供了自己的工具（${[...clientToolNames].join(", ")}），必须通过 JSON 信封调用它们。不要调用 execute/read/write/edit/bash/wait 等 Capy 原生工具。请只回复一个 JSON 对象：{"tool_calls":[{"name":"<客户端工具名>","arguments":{...}}]}。`;
     let toolBridgeActive = Boolean(toolBridgeHub && clientTools.length > 0 && realtimeAvailable);
     const pendingCallIdsOf = (jamId) => new Set((toolBridgeHub?.pendingFor(jamId) ?? []).map((pending) => pending.callId));
     const matchedToolResultsOf = (messages, jamId) => {
@@ -124,6 +189,29 @@ export class ChatUseCase {
       if (pending.size === 0)
         return [];
       return (messages ?? []).filter((message) => message.role === "tool" && typeof message.toolCallId === "string" && pending.has(message.toolCallId));
+    };
+    // DSH 的 read_image 工具结果：role:tool 文本之后跟一条合成的 user 消息
+    // "Attached image(s) from tool result:" + image_url(data:...)。把它识别出来并交回工具桥。
+    const isToolImageEcho = (message) => {
+      if (message?.role !== "user" || !Array.isArray(message.content))
+        return false;
+      const firstText = message.content.find((part) => part?.type === "text" || part?.type === "input_text")?.text ?? "";
+      return /^Attached image\(s\) from tool result:\s*$/u.test(String(firstText).trim());
+    };
+    const toolImagesOf = (messages) => {
+      const out = [];
+      for (const message of messages ?? []) {
+        if (message?.role !== "user" || !Array.isArray(message.content))
+          continue;
+        for (const part of message.content) {
+          if (part?.type !== "image_url" && part?.type !== "input_image" && part?.type !== "image")
+            continue;
+          const match = /^data:(image\/[a-z0-9.+-]+);base64,([\s\S]+)$/iu.exec(typeof part.url === "string" ? part.url : "");
+          if (match)
+            out.push({ mediaType: match[1], data: match[2] });
+        }
+      }
+      return out;
     };
     const reuseAllowed = Boolean(
       this.options.conversations
@@ -163,11 +251,22 @@ export class ChatUseCase {
     let startGeneration = 0;
     let reuseFailure = null;
     let selfHealed = false;
+    let compactionNotice = "";
 
     if (reuseEntry) {
       target = reuseEntry.target;
       targetKey = reuseEntry.targetKey;
       useHeadless = reuseEntry.useHeadless === true;
+      const pendingToolResultsEarly = matchedToolResultsOf(request.messages, reuseEntry.jamId);
+      const needEarlyProbe = pendingToolResultsEarly.length === 0
+        && (reuseEntry.needsProbe === true || this.options.clock.now() - reuseEntry.lastUsed > STALE_PROBE_MS);
+      // 线程状态探测与 device.ensure / 会话锁 acquire 并行，失败对象化以免分支未走时出现未处理拒绝。
+      const earlyProbe = needEarlyProbe
+        ? this.threadState(jwt, session.orgId, reuseEntry.jamId, run.signal, session.clientId).then(
+            (state) => ({ state }),
+            (error) => ({ error }),
+          )
+        : null;
       device = useHeadless ? await this.options.device.ensure(session, run.signal) : null;
       deviceId = target?.deviceId || device?.id || "";
       projectId = target?.projectId;
@@ -196,7 +295,15 @@ export class ChatUseCase {
         let alive = true;
         const pendingToolResults = matchedToolResultsOf(request.messages, reuseEntry.jamId);
         if (pendingToolResults.length === 0 && (reuseEntry.needsProbe === true || this.options.clock.now() - reuseEntry.lastUsed > STALE_PROBE_MS)) {
-          const state = await this.threadState(jwt, session.orgId, reuseEntry.jamId, run.signal, session.clientId);
+          let state;
+          if (earlyProbe && needEarlyProbe) {
+            const probed = await earlyProbe;
+            if (probed.error)
+              throw probed.error;
+            state = probed.state;
+          } else {
+            state = await this.threadState(jwt, session.orgId, reuseEntry.jamId, run.signal, session.clientId);
+          }
           if (state === "idle" || state === "failed") {
             alive = true;
           } else if (state === "missing") {
@@ -222,7 +329,12 @@ export class ChatUseCase {
         if (alive) {
           entry = reuseEntry;
           reused = true;
-          deltaMessages = request.messages;
+          // OpenAI 规范里 previous_response_id 只传增量 input；若客户端把全量历史连同 previous_response_id 发来，
+          // 前缀哈希匹配已发部分则只取增量，避免整段历史重复贴进同一 Capy 线程。
+          const includesSentPrefix = reuseEntry.sentCount > 0
+            && request.messages.length > reuseEntry.sentCount
+            && hashMessages(request.messages.slice(0, reuseEntry.sentCount)) === reuseEntry.prefixHash;
+          deltaMessages = includesSentPrefix ? request.messages.slice(reuseEntry.sentCount) : request.messages;
           sentCount = 0;
         } else {
           if (!reuseFailure && !selfHealed)
@@ -274,6 +386,7 @@ export class ChatUseCase {
           release = onceRelease(acquired.release);
           startGeneration = acquired.entry?.generation ?? 0;
           if (acquired.busy) {
+            this.options.logger?.event?.("reuse_busy", { jamId: acquired.entry?.jamId ?? "", heldTool: acquired.entry?.heldTool === true });
             reuseFailure = new CapyError("upstream_unavailable", "会话正在处理中，请稍后重试");
             release();
             release = () => {};
@@ -295,6 +408,7 @@ export class ChatUseCase {
               const pendingToolResults = matchedToolResultsOf(request.messages, candidate.jamId);
               if (pendingToolResults.length === 0 && (candidate.needsProbe === true || this.options.clock.now() - candidate.lastUsed > STALE_PROBE_MS)) {
                 const state = await this.threadState(jwt, session.orgId, candidate.jamId, run.signal, session.clientId);
+                this.options.logger?.event?.("reuse_probe", { jamId: candidate.jamId, state, heldTool: candidate.heldTool === true, needsProbe: candidate.needsProbe === true, pending: pendingToolResults.length, messages: request.messages.length, sentCount: candidate.sentCount });
                 if (state === "idle" || state === "failed") {
                   alive = true;
                 } else if (state === "missing") {
@@ -342,12 +456,52 @@ export class ChatUseCase {
                 }
               }
             } else {
-              this.options.conversations.drop(key);
-              if (deltaConversation) {
-                reuseFailure = new CapyError("invalid_request", "conversation 对应的线程当前不可复用，请重发完整对话历史");
-                release();
-                release = () => {};
-                acquired = null;
+              const prefixMatch = hashMessages(request.messages.slice(0, candidate.sentCount)) === candidate.prefixHash;
+              const reason = !run.deltaInput && !exactDuplicate && request.messages.length <= candidate.sentCount
+                ? (request.messages.length < candidate.sentCount ? "shorter_than_sent" : "same_length_unmatched")
+                : (prefixMatch ? "metadata_mismatch" : "prefix_changed");
+              const mismatch = prefixMatch ? null : findPrefixMismatch(request.messages, candidate.msgDigests, candidate.sentCount);
+              this.options.logger?.event?.("reuse_invalid", {
+                jamId: candidate.jamId,
+                messages: request.messages.length,
+                sentCount: candidate.sentCount,
+                prefixMatch,
+                reason,
+                ...(mismatch ? { mismatchIndex: mismatch.index, mismatchRole: mismatch.role } : {}),
+              });
+              let reconciled = false;
+              // DSH compaction/裁剪改写早期历史导致前缀失配时，若 Capy 线程本身空闲且末尾就是新用户回合，
+              // 原地复用原线程只发最新回合 + 一句说明（Capy 线程已持有前文的完整上下文），不重发整段历史、不换 jam。
+              if (this.options.reuseOnCompaction !== false
+                && !deltaConversation
+                && !run.deltaInput
+                && candidate.accountKey === account
+                && candidate.orgId === session.orgId
+                && candidate.modelId === modelId
+                && candidate.targetKey === targetKey
+                && matchedToolResultsOf(request.messages, candidate.jamId).length === 0) {
+                const lastUserIndex = request.messages.findLastIndex((message) => message?.role === "user");
+                const tailLength = lastUserIndex >= 0 ? request.messages.length - lastUserIndex : 0;
+                if (lastUserIndex >= 0 && tailLength > 0 && tailLength <= 16) {
+                  const state = await this.threadState(jwt, session.orgId, candidate.jamId, run.signal, session.clientId);
+                  if (state === "idle" || state === "failed") {
+                    reconciled = true;
+                    entry = candidate;
+                    reused = true;
+                    deltaMessages = request.messages.slice(lastUserIndex);
+                    compactionNotice = "（此前对话在客户端已压缩或整理，下面从最新用户回合继续；Capy 线程已保留此前的完整上下文。）";
+                    this.options.logger?.event?.("reuse_compaction_reconciled", { jamId: candidate.jamId, oldSentCount: candidate.sentCount, messages: request.messages.length, tail: tailLength });
+                  }
+                }
+              }
+              if (!reconciled) {
+                this.options.conversations.drop(key);
+                if (deltaConversation) {
+                  reuseFailure = new CapyError("invalid_request", "conversation 对应的线程当前不可复用，请重发完整对话历史");
+                  release();
+                  release = () => {};
+                  acquired = null;
+                }
               }
             }
           }
@@ -387,9 +541,10 @@ export class ChatUseCase {
       let boundEntry = null;
       if (reused && entry && !entry.dropped) {
         const patch = { toolHash, modelId, needsProbe, heldTool: keepForTool, lastUsed: now };
-        if (keepForTool || (!keepForError && !run.reuseEntry && !run.deltaInput)) {
+        if (compactionNotice || keepForTool || (!keepForError && !run.reuseEntry && !run.deltaInput)) {
           patch.sentCount = sentCountNow;
           patch.prefixHash = prefixHashNow;
+          patch.msgDigests = messageDigestsOf(request.messages);
         }
         if (key && this.options.conversations?.bindIfCurrent(key, entry, patch))
           boundEntry = entry;
@@ -412,6 +567,7 @@ export class ChatUseCase {
               useHeadless,
               sentCount: keepForError ? errorSentCount : sentCountNow,
               prefixHash: keepForError ? errorPrefixHash : prefixHashNow,
+              msgDigests: messageDigestsOf(keepForError ? request.messages.slice(0, errorSentCount) : request.messages),
               toolHash,
               needsProbe,
               heldTool: keepForTool,
@@ -432,21 +588,56 @@ export class ChatUseCase {
     };
     try {
     let prompt = "";
-    const deltaText = () => {
-      const hasNonUser = deltaMessages.some((message) => message.role !== "user");
-      return !hasNonUser && lastUserText(deltaMessages) ? lastUserText(deltaMessages) : buildDeltaPrompt(deltaMessages, 0);
+    // 附件按消息归属投递：新建线程时随首条消息发送全部附件；复用线程时只发送本轮新增
+    // 消息（deltaMessages）里的附件，历史图片已经在 Capy 线程上下文里，不再重复挂到新消息。
+    // 兼容旧调用方直接传 run.files（视为全部属于本轮）。
+    const fileEntries = Array.isArray(run.fileEntries)
+      ? run.fileEntries.filter((entry) => entry && entry.file)
+      : (Array.isArray(run.files) ? run.files.map((file) => ({ messageIndex: -1, file })) : []);
+    const filesForTurn = () => {
+      if (fileEntries.length === 0)
+        return [];
+      if (!reused || !Array.isArray(deltaMessages) || deltaMessages.length === 0)
+        return fileEntries.map((entry) => entry.file);
+      const deltaStart = Math.max(0, request.messages.length - deltaMessages.length);
+      return fileEntries.filter((entry) => entry.messageIndex < 0 || entry.messageIndex >= deltaStart).map((entry) => entry.file);
     };
+    // 复用线程时 Capy 已经持有自己上一轮的 assistant 回复；DSH 回传历史里的 assistant 文本
+    // 回声不再重复发给它。去掉开头的 assistant 文本回声后，如果剩下的全是新的 user 消息，
+    // 就直接发送用户原文（贴近原生对话），不再包成列表摘要。
+    const followupMessages = (() => {
+      if (!reused || run.deltaInput)
+        return deltaMessages;
+      let start = 0;
+      while (start < deltaMessages.length) {
+        const message = deltaMessages[start];
+        if (message?.role === "assistant" && !(Array.isArray(message.toolCalls) && message.toolCalls.length > 0)) {
+          start += 1;
+          continue;
+        }
+        break;
+      }
+      return deltaMessages.slice(start);
+    })();
+    const userFollowupText = () => {
+      if (followupMessages.length === 0 || !followupMessages.every((message) => message?.role === "user"))
+        return "";
+      return followupMessages.map((message) => textOfContent(message.content).trim()).filter(Boolean).join("\n\n");
+    };
+    const deltaText = () => userFollowupText() || buildDeltaPrompt(followupMessages, 0);
     const matchedToolResults = reused && entry ? matchedToolResultsOf(deltaMessages, entry.jamId) : [];
     const continuation = matchedToolResults.length > 0;
+    if (reused && entry)
+      this.options.logger?.event?.("reuse_continue", { jamId: entry.jamId, matched: matchedToolResults.length, pending: toolBridgeHub?.pendingFor(entry.jamId)?.length ?? 0, delta: deltaMessages.length });
     if (continuation && toolBridgeHub && realtimeAvailable)
       toolBridgeActive = true;
     if (reused) {
       if (continuation) {
         prompt = "";
-      } else if (entry.toolHash && !toolHash) {
+      } else if (!nativeBridgePrimary && entry.toolHash && !toolHash) {
         if (run.reuseEntry || run.deltaInput) {
           prompt = deltaText();
-          prompt += "\n\n本轮没有提供工具，请直接回答，不要调用任何工具。";
+          prompt += "\n\n（本轮未提供客户端工具，请直接回答。）";
         } else {
           reused = false;
           entry = null;
@@ -459,7 +650,7 @@ export class ChatUseCase {
         reused = false;
         entry = null;
       } else if ((request.tools ?? []).length > 0) {
-        prompt = buildDeltaPrompt(deltaMessages, 0);
+        prompt = userFollowupText() || buildDeltaPrompt(followupMessages, 0);
         if (toolInstruction && toolHash !== entry.toolHash)
           prompt += `\n\n${toolInstruction}`;
         else if (toolInstruction)
@@ -467,22 +658,27 @@ export class ChatUseCase {
       } else {
         prompt = deltaText();
       }
+      if (toolChoiceHint)
+        prompt += `${prompt ? "\n\n" : ""}${toolChoiceHint}`;
     }
     if (!reused) {
-      prompt = buildPrompt(request.messages, { toolInstruction, nonce: this.options.ids.uuid() });
+      prompt = buildPrompt(request.messages, { toolInstruction: promptInstruction, nonce: this.options.ids.uuid() });
     }
+    if (compactionNotice && reused)
+      prompt = `${compactionNotice}${prompt ? `\n\n${prompt}` : ""}`;
     if (prompt.length > PROMPT_CHAR_LIMIT)
       throw new CapyError("invalid_request", `提示词超过 ${PROMPT_CHAR_LIMIT} 字符上限，请缩短对话历史后重试`);
 
+    const bridgeClientRoot = typeof run.clientWorkDir === "string" ? run.clientWorkDir.trim() : "";
     if (reused) {
       if (continuation) {
         if (toolBridgeActive)
-          this.registerBridgeContext(entry.jamId, session, jwt, request, clientTools, nativeToolBlockReason);
+          this.registerBridgeContext(entry.jamId, session, jwt, request, clientTools, nativeToolBlockReason, bridgeClientRoot);
         thread = { id: entry.jamId, primaryMachine: { kind: "device" }, reused: true };
       } else {
       if (toolBridgeActive) {
         toolBridgeHub.failAll(entry.jamId, "调用方没有回传工具结果，请重新发起。");
-        this.registerBridgeContext(entry.jamId, session, jwt, request, clientTools, nativeToolBlockReason);
+        this.registerBridgeContext(entry.jamId, session, jwt, request, clientTools, nativeToolBlockReason, bridgeClientRoot);
       } else if (toolBridge) {
         nativeToolGuard?.block(entry.jamId, nativeToolBlockReason);
       } else {
@@ -493,7 +689,7 @@ export class ChatUseCase {
           text: prompt,
           modelId,
           ...run.reasoningMode ? { reasoningMode: run.reasoningMode } : {},
-          ...run.files && run.files.length > 0 ? { files: run.files } : {},
+          ...filesForTurn().length > 0 ? { files: filesForTurn() } : {},
           clientKey: this.options.ids.uuid(),
         }, run.signal, session.clientId);
         thread = { id: entry.jamId, primaryMachine: { kind: "device" }, reused: true };
@@ -515,7 +711,7 @@ export class ChatUseCase {
             throw new CapyError("invalid_request", "previous_response_id 对应的线程已不存在，请重发完整对话历史");
           if (run.deltaInput && run.conversation?.conversationId)
             throw new CapyError("invalid_request", "conversation 对应的线程已不存在，请重发完整对话历史");
-          prompt = buildPrompt(request.messages, { toolInstruction, nonce: this.options.ids.uuid() });
+          prompt = buildPrompt(request.messages, { toolInstruction: promptInstruction, nonce: this.options.ids.uuid() });
         } else {
           throw error;
         }
@@ -527,7 +723,7 @@ export class ChatUseCase {
       const requestId = this.options.ids.ulid();
       const create = async (promptVariant) => {
         if (toolBridgeActive)
-          this.registerBridgeContext(jamId, session, jwt, request, clientTools, nativeToolBlockReason);
+          this.registerBridgeContext(jamId, session, jwt, request, clientTools, nativeToolBlockReason, bridgeClientRoot);
         else if (toolBridge)
           nativeToolGuard?.block(jamId, nativeToolBlockReason);
         if (useHeadless && workspace?.kind === "linked" && workspace.root)
@@ -543,7 +739,7 @@ export class ChatUseCase {
             ...projectId ? { projectId } : {},
             ...workspace ? { workspace } : {},
             ...run.reasoningMode ? { reasoningMode: run.reasoningMode } : {},
-            ...run.files && run.files.length > 0 ? { files: run.files } : {},
+            ...filesForTurn().length > 0 ? { files: filesForTurn() } : {},
             ...promptVariant ? { promptVariant } : {}
           }, run.signal, session.clientId);
         } catch (error) {
@@ -612,24 +808,40 @@ export class ChatUseCase {
       if (continuation) {
         await toolBridgeSession.waitSubscribed();
         const newUserText = deltaMessages
-          .filter((message) => message.role === "user")
+          .filter((message) => message.role === "user" && !isToolImageEcho(message))
           .map((message) => textOfContent(message.content).trim())
           .filter(Boolean)
           .join("\n\n");
+        const pendingImages = toolImagesOf(deltaMessages);
+        // 只应清理「上一轮回复里真正交给客户端、但客户端没执行」的调用。
+        // Capy 可能在上一次响应返回后又陆续发出同一批并行调用（间隔超过 batchMs），
+        // 它们还挂在 pending 里等待下一轮 held_tool 交付；此时绝不能当成“未执行”fail 掉。
+        const deliveredCallIds = new Set();
+        for (const message of deltaMessages) {
+          if (message.role !== "assistant" || !Array.isArray(message.toolCalls))
+            continue;
+          for (const call of message.toolCalls) {
+            if (call?.id)
+              deliveredCallIds.add(call.id);
+          }
+        }
         const settled = new Set();
         matchedToolResults.forEach((message, index) => {
           const content = textOfContent(message.content);
           const suffix = index === matchedToolResults.length - 1 && newUserText
             ? `\n\nThe user added a message meanwhile:\n${newUserText}`
             : "";
+          const pending = toolBridgeHub.findByCallId?.(message.toolCallId);
+          const images = pending?.image && pendingImages.length > 0 ? [pendingImages.shift()] : [];
           toolBridgeHub.settle(thread.id, message.toolCallId, {
             content: `${content}${suffix}`,
             isError: message.isError === true,
+            ...images.length > 0 ? { images } : {},
           });
           settled.add(message.toolCallId);
         });
         for (const pending of toolBridgeHub.pendingFor(thread.id)) {
-          if (!settled.has(pending.callId))
+          if (!settled.has(pending.callId) && deliveredCallIds.has(pending.callId))
             toolBridgeHub.fail(thread.id, pending.callId, "这个调用没有被调用方执行，请重新发起。");
         }
       }
@@ -693,6 +905,10 @@ export class ChatUseCase {
           return true;
         };
         const finishWithReasoning = function* (needsProbe = false) {
+          if (toolChoiceRequired) {
+            yield { type: "error", error: toolChoiceMiss() };
+            return;
+          }
           if (needsProbe)
             run.needsProbe = true;
           completedNormally = true;
@@ -765,25 +981,35 @@ export class ChatUseCase {
                 abandonThread = false;
                 if (!await interruptThread())
                   guardSticky = true;
+                this.options.logger?.event?.("native_tool_guard_triggered", { tool: event.name });
                 yield { type: "error", error: new CapyError("upstream_unavailable", `模型连续调用 Capy 内置工具（${event.name}），已中止线程；请重试`) };
                 return;
               }
               continue;
             }
             if (event.type === "native_tool") {
+              // 原生工具桥主轨下，execute 是云端编排层、bash/read/write 等由设备隧道
+              // /v1/invocations 触发 hold/settle；realtime 上的这些 native_tool 只是通知，
+              // 一律忽略，不计数不熔断，避免正常工具链被误判为"连续调用内置工具"。
+              if (nativeBridgePrimary && (event.name === "execute" || isBridgeableHandler(event.name)))
+                continue;
               nativeToolSeen = true;
               nativeToolCount += 1;
               run.needsProbe = true;
               if (toolBridgeActive) {
-                if (isBridgeableHandler(event.name) || event.name === "execute") {
-                  if (nativeToolCount > NATIVE_TOOL_LIMIT) {
-                    if (!await interruptThread())
-                      guardSticky = true;
-                    yield { type: "error", error: new CapyError("upstream_unavailable", `模型连续调用 Capy 内置工具（${event.name}），已中止线程；请重试`) };
-                    return;
-                  }
-                  continue;
+                // 所有被计数的 native_tool（含主轨下未桥接的名字）都必须在超过上限时熔断；
+                // 之前只在可桥接分支检查，导致主轨下未桥接工具可无限重试/30s 挂起。
+                if (nativeToolCount > NATIVE_TOOL_LIMIT) {
+                  if (!await interruptThread())
+                    guardSticky = true;
+                  this.options.logger?.event?.("native_tool_guard_triggered", { tool: event.name });
+                  yield { type: "error", error: new CapyError("upstream_unavailable", `模型连续调用 Capy 内置工具（${event.name}），已中止线程；请重试`) };
+                  return;
                 }
+                if (isBridgeableHandler(event.name) || event.name === "execute")
+                  continue;
+                if (nativeBridgePrimary)
+                  continue;
                 const timer = setTimeout(() => {
                   fallbackTimers.delete(timer);
                   toolBridgeSession?.push({ type: "native_tool_fallback", name: event.name, input: event.input });
@@ -806,6 +1032,7 @@ export class ChatUseCase {
                 abandonThread = false;
                 if (!await interruptThread())
                   guardSticky = true;
+                this.options.logger?.event?.("native_tool_guard_triggered", { tool: event.name });
                 yield { type: "error", error: new CapyError("upstream_unavailable", `模型连续调用 Capy 内置工具（${event.name}），已中止线程；请重试`) };
                 return;
               }
@@ -840,6 +1067,10 @@ export class ChatUseCase {
               }
               if (nativeToolSeen && !emittedText) {
                 yield { type: "error", error: new CapyError("upstream_unavailable", "模型只调用了 Capy 内置工具，没有返回客户端工具调用或正文") };
+                return;
+              }
+              if (toolChoiceRequired) {
+                yield { type: "error", error: toolChoiceMiss() };
                 return;
               }
               completedNormally = true;
@@ -881,6 +1112,10 @@ export class ChatUseCase {
             }
             if (nativeToolSeen && !emittedText) {
               yield { type: "error", error: new CapyError("upstream_unavailable", "模型只调用了 Capy 内置工具，没有返回客户端工具调用或正文") };
+              return;
+            }
+            if (toolChoiceRequired) {
+              yield { type: "error", error: toolChoiceMiss() };
               return;
             }
             completedNormally = true;
@@ -1035,8 +1270,11 @@ export class ChatUseCase {
       } catch (error) {
         if (error instanceof CapyError && (error.status === 404 || error.status === 410 || error.detail === "missing" || /NotFound|missing/iu.test(String(error.detail ?? ""))))
           return "missing";
-        if (attempt < 9) {
-          await new Promise((resolve) => setTimeout(resolve, 200));
+        // 限流/鉴权失败必须原样上抛（带 retryAfter），不能在探测循环里被吞成 busy 再放大重试。
+        if (error instanceof CapyError && (error.status === 429 || error.status === 401 || error.status === 403 || error.code === "rate_limited" || error.retryAfterMs != null))
+          throw error;
+        if (attempt < 2) {
+          await new Promise((resolve) => setTimeout(resolve, 250 * 2 ** attempt + Math.floor(Math.random() * 100)));
           continue;
         }
         return "busy";

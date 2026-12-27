@@ -837,3 +837,40 @@ test("FileSecretStore：缺失状态返回 null；文件名做安全化；默认
     rmSync(base, { recursive: true, force: true })
   }
 })
+
+test("HeadlessDevice respond 按隧道协议把大于 64KB 的响应体分块为 <=65536 字节数据帧", async () => {
+  FakeWebSocket.instances = []
+  const base = tempDir()
+  const device = new HeadlessDevice({
+    credential: { orgId: "org_1", deviceId: "device_1", name: "host", token: "capyd_test_token", installId: "inst_01J00000000000000000000000" },
+    WebSocketImpl: FakeWebSocket,
+    worktreeBase: base,
+    capability: "files",
+    hardware: { formFactor: "desktop", vendor: "TestVendor", model: "TestModel", modelIdentifier: "TM-1", chip: "Test CPU", cpuCores: 4, memoryBytes: 8 * 1024 * 1024 * 1024, osName: "Windows 11", osVersion: "10.0.26100" },
+  })
+  try {
+    const pending = device.ensure(3000)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    const ws = FakeWebSocket.instances[0]
+    assert.ok(ws, "应该创建 WebSocket")
+    ws.open()
+    ws.message(JSON.stringify({ type: "session-config", orgId: "org_1" }))
+    await pending
+    const before = ws.sent.length
+    const payload = { status: "succeeded", result: { kind: "media", mediaKind: "image", bytes: "A".repeat(200000) } }
+    device.respond(7, 200, payload)
+    const sent = ws.sent.slice(before)
+    assert.equal(JSON.parse(sent[0]).type, "response")
+    assert.equal(JSON.parse(sent[0]).headers["content-length"], String(Buffer.byteLength(JSON.stringify(payload))))
+    const binary = sent.filter((item) => Buffer.isBuffer(item))
+    assert.ok(binary.length >= 4, "200KB 响应体应拆成多个数据帧")
+    for (const frame of binary)
+      assert.ok(frame.length - 4 <= 65536, "每帧数据块不得超过 65536 字节")
+    const reassembled = Buffer.concat(binary.map((frame) => frame.subarray(4))).toString("utf8")
+    assert.equal(reassembled, JSON.stringify(payload))
+    assert.equal(JSON.parse(sent.at(-1)).type, "close")
+    device.close()
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})

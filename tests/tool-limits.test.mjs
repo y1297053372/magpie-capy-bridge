@@ -11,8 +11,10 @@ const messages = [
 test("parseArgLimit handles common client arg-error phrasings", () => {
   assert.deepEqual(parseArgLimit("Error: invalid arguments: limit must be less than or equal to 20000"), { param: "limit", max: 20000 });
   assert.deepEqual(parseArgLimit("invalid arguments: timeout must be at most 120"), { param: "timeout", max: 120 });
-  assert.deepEqual(parseArgLimit("size exceeds the maximum of 4096"), { param: "size", max: 4096 });
+  assert.deepEqual(parseArgLimit("Error: size exceeds the maximum of 4096"), { param: "size", max: 4096 });
   assert.equal(parseArgLimit("file not found"), null);
+  assert.equal(parseArgLimit("src/a.ts:12: limit must be less than or equal to 50"), null, "成功工具输出里的普通文字不是客户端约束");
+  assert.equal(parseArgLimit("read 200 lines; timeout must be at most 30"), null);
 });
 
 test("learnToolLimits maps tool_call_id back to tool name and keeps tightest max", () => {

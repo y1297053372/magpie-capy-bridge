@@ -37,11 +37,10 @@ export function buildPrompt(messages, options = {}) {
     }
     if (message.role === "assistant") {
       const calls = (message.toolCalls ?? []).filter((call) => SAFE_TOOL_NAME.test(call.name));
-      const suffix = calls.length > 0 ? ` [调用工具: ${calls.map((call) => call.name).join(", ")}]` : "";
-      if (text || suffix) {
+      if (text || calls.length > 0) {
         turns.push({
           role: "assistant",
-          text: `${text}${suffix}`.trim(),
+          text,
           ...calls.length > 0 ? { toolCalls: calls } : {}
         });
       }
@@ -66,10 +65,13 @@ export function buildPrompt(messages, options = {}) {
     }
     return turns[0].text;
   }
-  const nonce = String(options.nonce ?? "").trim();
-  if (!nonce)
+  const rawNonce = String(options.nonce ?? "").trim();
+  if (!rawNonce)
     throw promptError("缺少 prompt nonce");
-  const tag = (label) => `<<<CAPY:${nonce}:${label}>>>`;
+  // 紧凑角色标签：每个标签只带 8 位随机 nonce（由 uuid 派生），既让模型一眼分清角色，
+  // 又保留防伪造能力（外部内容不知道 nonce，且 [CAPY 前缀会被转义）。
+  const nonce = rawNonce.replaceAll("-", "").slice(0, 8);
+  const tag = (label) => `[CAPY ${label}#${nonce}]`;
   const blocks = [];
   if (systems.length > 0) {
     blocks.push(`${tag("SYSTEM")}
@@ -77,27 +79,27 @@ ${escapeForPrompt(systems.join(`
 
 `))}`);
   }
-  if (trimmedInstruction)
-    blocks.push("TOOL BRIDGE MODE: Capy native tools are disabled. Use only the JSON envelope at the end of this message to call the client's tools.");
-  blocks.push(tag("CONVERSATION"));
   for (const turn of turns) {
     if (turn.role === "tool") {
       const name = SAFE_TOOL_NAME.test(turn.name ?? "") ? String(turn.name) : "tool";
-      const callId = turn.toolCallId && SAFE_TOOL_NAME.test(turn.toolCallId) ? ` call_id=${turn.toolCallId}` : "";
-      blocks.push(`${tag(`TOOL name=${name}${callId}`)}
+      const callId = turn.toolCallId && SAFE_TOOL_NAME.test(turn.toolCallId) ? `call_id=${turn.toolCallId}` : "";
+      // 工具结果在最前放一行明文，避免 Capy 模型被自定义标签干扰。
+      blocks.push(`[tool result: ${name}]${callId ? ` (${callId})` : ""}\n${escapeForPrompt(turn.text)}`);
+      continue;
+    }
+    if (turn.role === "assistant" && turn.toolCalls && turn.toolCalls.length > 0) {
+      if (turn.text)
+        blocks.push(`${tag("ASSISTANT")}
 ${escapeForPrompt(turn.text)}`);
+      blocks.push(`${tag("TOOL-CALLS")}
+${escapeForPrompt(JSON.stringify(turn.toolCalls.map((call) => ({ id: call.id, name: call.name, arguments: call.arguments }))))}`);
       continue;
     }
     blocks.push(`${tag(turn.role === "assistant" ? "ASSISTANT" : "USER")}
 ${escapeForPrompt(turn.text)}`);
-    if (turn.role === "assistant" && turn.toolCalls && turn.toolCalls.length > 0) {
-      blocks.push(`${tag("TOOL-CALLS")}
-${escapeForPrompt(JSON.stringify(turn.toolCalls.map((call) => ({ id: call.id, name: call.name, arguments: call.arguments }))))}`);
-    }
   }
-  blocks.push(tag("END-CONVERSATION"));
-  const last = turns[turns.length - 1];
-  blocks.push(last?.role === "assistant" ? "Continue the last assistant message." : "Reply to the last user message.");
+  // 不再附加 END-CONVERSATION 标签与 "Reply to the last user message." 之类的固定指令；
+  // Capy 自己的 agent 提示词已经包含这些要求，重复提示只会稀释用户指令。
   if (trimmedInstruction)
     blocks.push(escapeForPrompt(toolInstruction));
   const prompt = blocks.join(`
@@ -111,7 +113,7 @@ ${escapeForPrompt(JSON.stringify(turn.toolCalls.map((call) => ({ id: call.id, na
 export function buildDeltaPrompt(messages, sentCount = 0) {
   const list = Array.isArray(messages) ? messages : [];
   const start = Number.isInteger(sentCount) && sentCount >= 0 && sentCount <= list.length ? sentCount : 0;
-  const lines = ["客户端新增了以下消息（补充在你上一轮回答之后）："];
+  const lines = [];
   for (const message of list.slice(start)) {
     const text = textOfContent(message.content).trim();
     if (message.role === "tool") {
@@ -135,7 +137,6 @@ export function buildDeltaPrompt(messages, sentCount = 0) {
         lines.push(`- [system] ${truncate(text, 800)}`);
     }
   }
-  lines.push("", "请基于这些新消息继续：该调用工具就调用，能回答就直接回答。");
   return lines.join("\n");
 }
 function truncate(text, limit) {
@@ -143,7 +144,7 @@ function truncate(text, limit) {
   return chars.length > limit ? `${chars.slice(0, limit).join("")}…（已截断）` : text;
 }
 export function escapeForPrompt(text) {
-  return text.replaceAll("<<<CAPY:", "<<<CAPY-ESCAPED:");
+  return text.replaceAll("<<<CAPY:", "<<<CAPY-ESCAPED:").replaceAll("[CAPY ", "[CAPY-ESCAPED ");
 }
 function promptError(message) {
   return new CapyError("invalid_request", message);

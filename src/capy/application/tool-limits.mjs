@@ -9,8 +9,9 @@ const LIMIT_PATTERNS = [
 
 export function parseArgLimit(text) {
   const s = String(text ?? "");
-  // 只在明确的客户端参数报错中学上限，避免把 read/grep 返回正文里的普通描述误当成约束。
-  if (!/^(?:\s*(?:error|invalid arguments|tool args error)\b|\S.*\b(?:must be less than or equal to|must be at most|exceeds? (?:the )?maximum of)\b)/i.test(s))
+  // 只在明确的客户端错误文本中学上限；成功工具输出里的普通描述（如源码注释
+  // "limit must be less than or equal to 50"）绝不能被当成客户端约束。
+  if (!/^\s*(?:error\b|invalid arguments\b|tool args error\b|tool arguments error\b|bad request\b)/i.test(s))
     return null;
   for (const re of LIMIT_PATTERNS) {
     const m = re.exec(s);

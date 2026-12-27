@@ -1,48 +1,26 @@
 {
   "name": "magpie-capy-plus",
-  "version": "0.4.1",
-  "description": "Community-enhanced Capy AI provider plugin for magpie: Capy 1214-ads and dynamic free-model discovery, desktop 0.14.0 alignment, real context usage, multi-turn tool fixes, and same-proxy WebSockets.",
+  "version": "0.4.2",
+  "description": "Original community bridge plugin for Magpie: exposes Capy models to OpenAI-compatible agents (DSH-first), with native tool bridging, image read-back, thread reuse and proxy-aware transport.",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",
-  "bin": {
-    "magpie-plugin": "./scripts/cli.mjs"
-  },
   "files": [
     "index.mjs",
     "src",
-    "docs",
     "README.md",
-    "README-TEMPLATE.md",
-    "AGENTS.md",
-    "CHECKLIST.md",
-    "HOOKS.md",
-    "UPDATING.md",
     "CHANGELOG.md",
-    "MULTI-PROVIDER.md",
-    "NOTICE.md",
     "LICENSE",
-    "extract-contract.py",
-    "registry-entry.json",
-    "tests",
-    "scripts",
-    "examples",
-    "ERROR-CODES.md",
-    "RECYCLING.md",
-    "GUIDE.md",
-    "OFFICIAL-SOURCES.md",
-    "SCORING.md",
-    "CONTRIBUTING.md"
+    "NOTICE.md",
+    "docs/internals.md"
   ],
   "keywords": [
     "magpie",
     "magpie-plugin",
-    "opencode",
-    "opencode-plugin",
-    "opencode-auth",
     "provider",
     "capy",
     "capy-ai",
+    "openai-compatible",
     "sse",
     "headless"
   ],
@@ -59,22 +37,14 @@
     "node": "^22.19.0 || >=24.0.0"
   },
   "magpie": {
-    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjggMTI4Ij48ZGVmcz48bGluZWFyR3JhZGllbnQgaWQ9ImciIHgxPSIwIiB5MT0iMCIgeDI9IjEiIHkyPSIxIj48c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiNmNTllMGIiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiNlYTU4MGMiLz48L2xpbmVhckdyYWRpZW50PjwvZGVmcz48cmVjdCB3aWR0aD0iMTI4IiBoZWlnaHQ9IjEyOCIgcng9IjI4IiBmaWxsPSIjMTExODI3Ii8+PGNpcmNsZSBjeD0iNjQiIGN5PSI2NCIgcj0iNDIiIGZpbGw9InVybCgjZykiLz48dGV4dCB4PSI2NCIgeT0iODIiIGZvbnQtc2l6ZT0iNTQiIGZvbnQtZmFtaWx5PSJzeXN0ZW0tdWksc2Fucy1zZXJpZiIgZm9udC13ZWlnaHQ9IjgwMCIgZmlsbD0iI2ZmZmZmZiIgdGV4dC1hbmNob3I9Im1pZGRsZSI+QzwvdGV4dD48L3N2Zz4=",
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjggMTI4Ij48ZGVmcz48bGluZWFyR3JhZGllbnQgaWQ9ImJnIiB4MT0iMCIgeTE9IjAiIHgyPSIxIiB5Mj0iMSI+PHN0b3Agb2Zmc2V0PSIwIiBzdG9wLWNvbG9yPSIjMTcyNTU0Ii8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjMEY3NjZFIi8+PC9saW5lYXJHcmFkaWVudD48L2RlZnM+PHJlY3Qgd2lkdGg9IjEyOCIgaGVpZ2h0PSIxMjgiIHJ4PSIyOCIgZmlsbD0idXJsKCNiZykiLz48cGF0aCBkPSJNMTggODBDMzQgNTAgOTQgNTAgMTEwIDgwIiBmaWxsPSJub25lIiBzdHJva2U9IiNGOEZBRkMiIHN0cm9rZS13aWR0aD0iOCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIi8+PHBhdGggZD0iTTE2IDgwSDExMiIgc3Ryb2tlPSIjOTlGNkU0IiBzdHJva2Utd2lkdGg9IjYiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIvPjxwYXRoIGQ9Ik00MCA4MFY5OE02NCA4MFY5OE04OCA4MFY5OCIgc3Ryb2tlPSIjRjhGQUZDIiBzdHJva2Utd2lkdGg9IjYiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIvPjxjaXJjbGUgY3g9Ijk2IiBjeT0iMzQiIHI9IjE3IiBmaWxsPSIjRjU5RTBCIi8+PHBhdGggZD0iTTk2IDI1VjQzTTg3IDM0SDEwNSIgc3Ryb2tlPSIjMTcyNTU0IiBzdHJva2Utd2lkdGg9IjUiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIvPjwvc3ZnPg==",
     "maxConcurrency": 2,
-    "name": "Capy Desktop 助手"
+    "name": "豚桥 CapyBridge 社区版"
   },
   "scripts": {
     "test": "node --test",
     "check": "node scripts/check.mjs",
-    "check:errors": "node scripts/check-error-codes.mjs .",
-    "check:ua": "node scripts/check-ua.mjs .",
-    "create": "node scripts/create.mjs",
-    "release": "node scripts/release.mjs",
-    "score": "node scripts/score.mjs",
-    "maintenance": "node scripts/check-maintenance.mjs",
-    "check:actions": "node scripts/check-actions.mjs",
-    "publish:npm": "node scripts/publish-npm.mjs",
-    "check:docs": "node scripts/check-docs.mjs",
-    "privacy": "node scripts/privacy-scan.mjs"
+    "privacy": "node scripts/privacy-scan.mjs",
+    "publish:npm": "node scripts/publish-npm.mjs"
   }
 }

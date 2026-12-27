@@ -1,8 +1,26 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { CapyAuthPlugin } from "../index.mjs";
 
 process.env.MAGPIE_CAPY_THREAD_PERSIST = "0";
+// 离线测试：模型目录只来自实时接口，用隔离的状态目录放一份实时快照夹具。
+const STATE_DIR = mkdtempSync(path.join(os.tmpdir(), "capy-responses-state-"));
+process.env.MAGPIE_CAPY_STATE_DIR = STATE_DIR;
+mkdirSync(STATE_DIR, { recursive: true });
+writeFileSync(path.join(STATE_DIR, "model-catalog.json"), JSON.stringify({
+  version: 1,
+  savedAt: "2026-12-26T00:00:00.000Z",
+  models: [
+    {
+      id: "anthropic/claude-fable-5", name: "Claude Fable 5", vendor: "anthropic", free: false,
+      contextLimit: 200000, outputLimit: 64000, reasoningModes: ["low", "medium", "high"],
+      capabilities: { text: true, image: false, pdf: false, attachment: false, tools: true },
+    },
+  ],
+}));
 
 function jsonResponse(value, status = 200) {
   return new Response(JSON.stringify(value), {

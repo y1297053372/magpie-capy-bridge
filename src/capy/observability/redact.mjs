@@ -26,7 +26,10 @@ const PATTERNS = [
     /([?&](?:X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|Signature|AWSAccessKeyId)=)[^&\s"']+/giu,
     "$1[redacted]"
   ],
-  [/eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/gu, "[jwt]"]
+  [/((?:x-api-key|api-key|x-auth-token|x-access-token)\s*[:=]\s*)[^\s"',}]+/giu, "$1[redacted]"],
+  [/\b((?:AWS_SECRET_ACCESS_KEY|AWS_ACCESS_KEY_ID|AWS_SESSION_TOKEN|GITHUB_TOKEN|GH_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|DEEPSEEK_API_KEY|EXA_API_KEY|TAVILY_API_KEY|MAGPIE_[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD))\s*[:=]\s*)[^\s"'`;,}]+/gu, "$1[redacted]"],
+  [/([A-Za-z]:\\Users\\)[^\\\s"']+/giu, "$1[user]"],
+  [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/gu, "[jwt]"]
 ];
 const SECRET_KEY = /(?:^|[-_.])(?:password|passphrase|secret|token|credential|credentials|authorization|cookie|session|api-?key|private-?key|signature|bearer|jwt|client-?secret)(?:$|[-_.])/u;
 const MAX_LENGTH = 512;

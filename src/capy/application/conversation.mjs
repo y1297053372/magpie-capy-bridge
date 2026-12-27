@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
 import { textOfContent } from "../domain/chat.mjs";
 
-export const DEFAULT_THREAD_TTL_MS = 30 * 60_000;
+export const DEFAULT_THREAD_TTL_MS = 6 * 60 * 60_000;
 export const DEFAULT_THREAD_MAX = 256;
+// 过期 entry 会被 onEvict 清理掉服务端 jam；6 小时覆盖一整天的工作间隔，
+// 只有真正跨天闲置才回收。活跃期间由 STALE_PROBE 确认线程状态。
 
 function clean(value) {
   return typeof value === "string" ? value.trim() : "";
@@ -12,8 +14,76 @@ function digest(value) {
   return createHash("sha256").update(value).digest("hex").slice(0, 32);
 }
 
+// DSH 会按每次请求的图片预算自动降采样、重编码或卸载历史图片（替换成
+// "[image omitted to fit request image limits; ...]" / "Image ...; request preview WxHpx." 文本），
+// 导致同一段对话的原始 JSON 每次都变。图片载荷已由工具桥的 media 结果交给 Capy 线程，
+// 历史里的图片与占位文本不参与前缀哈希，只保留角色、工具调用/结果与普通文本。
+const IMAGE_PLACEHOLDER_PATTERNS = [
+  /^Attached image\(s\) from tool result:\s*$/u,
+  /^\[image omitted to fit request image limits;/u,
+  /^Image .*; request preview \d+x\d+px\./u,
+];
+function stableHashContent(content) {
+  if (typeof content === "string")
+    return content;
+  if (!Array.isArray(content))
+    return "";
+  const parts = [];
+  for (const part of content) {
+    if (!part || typeof part !== "object")
+      continue;
+    if (part.type !== "text" && part.type !== "input_text" && part.type !== "output_text")
+      continue;
+    const text = typeof part.text === "string" ? part.text : "";
+    if (IMAGE_PLACEHOLDER_PATTERNS.some((pattern) => pattern.test(text)))
+      continue;
+    parts.push({ type: "text", text });
+  }
+  return parts;
+}
+// system/developer 消息只在建线程时作为初始提示词发送一次，续轮走 delta 不再重发；
+// 而 DSH 的 system/上下文提醒常带 Timeline 计划、记忆快照等每轮变动的段落，
+// 把它们算进前缀哈希会让正常多轮复用反复误判失效。sentCount 仍是原始消息下标。
+function isSystemRole(role) {
+  return role === "system" || role === "developer";
+}
+
+function messageDigest(message) {
+  if (!message || isSystemRole(message.role))
+    return "system";
+  return digest(JSON.stringify({
+    role: message.role,
+    ...message.toolCallId ? { toolCallId: message.toolCallId } : {},
+    ...message.name ? { name: message.name } : {},
+    ...Array.isArray(message.toolCalls) && message.toolCalls.length > 0
+      ? { toolCalls: message.toolCalls.map((call) => ({ id: call.id, name: call.name, arguments: call.arguments })) }
+      : {},
+    content: stableHashContent(message.content),
+  }));
+}
+
+export function messageDigestsOf(messages) {
+  return (messages ?? []).map(messageDigest);
+}
+
 export function hashMessages(messages) {
-  return digest(JSON.stringify(messages ?? []));
+  return digest(messageDigestsOf(messages).join("\n"));
+}
+
+// 定位前缀首个不一致位置，只返回下标与角色，不返回消息内容（避免敏感文本进日志）。
+export function findPrefixMismatch(messages, previousDigests, count) {
+  if (!Array.isArray(previousDigests))
+    return null;
+  const limit = Math.max(0, Number(count) || 0);
+  const current = messageDigestsOf((messages ?? []).slice(0, limit));
+  const common = Math.min(current.length, previousDigests.length);
+  for (let index = 0; index < common; index += 1) {
+    if (current[index] !== previousDigests[index])
+      return { index, role: String(messages[index]?.role ?? "") };
+  }
+  if (current.length !== previousDigests.length)
+    return { index: common, role: "length" };
+  return null;
 }
 
 export function derivedSeed(messages) {

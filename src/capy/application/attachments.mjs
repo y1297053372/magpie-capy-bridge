@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { CapyError } from "../domain/errors.mjs";
 import { isBlockedHostname } from "../domain/net.mjs";
 import { UA } from "../adapters/capy/client-version.mjs";
@@ -174,14 +175,31 @@ async function resolvePart(fetchImpl, part, index, signal, limits) {
   }
   throw new CapyError("invalid_request", "附件内容不是 data URL / http(s) URL / base64");
 }
+// DSH 的 read_image 工具结果会在 role:tool 文本之后追加一条合成的 user 消息，
+// 内容为 "Attached image(s) from tool result:" + image_url(data:...)。这张图属于
+// 工具结果回传，应交给工具桥 settle 成 Capy 的 media 结果，而不是当成用户上传附件。
+function isToolImageEcho(message) {
+  if (message?.role !== "user" || !Array.isArray(message.content))
+    return false;
+  const firstText = message.content.find((part) => part?.type === "text" || part?.type === "input_text")?.text ?? "";
+  return /^Attached image\(s\) from tool result:\s*$/u.test(String(firstText).trim());
+}
+
+function sha256OfBytes(bytes) {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+// 每个附件带上 messageIndex（属于哪条消息）与 sha256（内容指纹）：
+// 前者让续轮只投递本轮新增消息的附件，后者让相同内容不重复上传。
 export async function collectAttachments(messages, options) {
   const limits = limitsOf(options.limits);
   const directFetch = options.directFetch ?? options.fetchImpl;
   const cleaned = [];
   const attachments = [];
   let totalBytes = 0;
-  for (const message of messages) {
-    if (typeof message.content === "string") {
+  for (let messageIndex = 0; messageIndex < messages.length; messageIndex += 1) {
+    const message = messages[messageIndex];
+    if (typeof message.content === "string" || isToolImageEcho(message)) {
       cleaned.push(message);
       continue;
     }
@@ -200,6 +218,8 @@ export async function collectAttachments(messages, options) {
         if (totalBytes > limits.maxTotalBytes) {
           throw new CapyError("invalid_request", "附件总大小超过上限（128 MiB）");
         }
+        attachment.messageIndex = messageIndex;
+        attachment.sha256 = sha256OfBytes(attachment.bytes);
         attachments.push(attachment);
         const image = /^image\//u.test(attachment.mediaType);
         parts.push({

@@ -40,6 +40,7 @@ export class PromptToolBridge {
       "Do not wrap the JSON in a code fence. Do not add text before or after it.",
       parallel ? "If you need several independent tools, put multiple items in the tool_calls array (at most 16) so they can run in parallel." : "Call at most one tool in this response.",
       "If the client reports an invalid-argument error, correct the arguments according to the error message and retry once; do not repeat the exact same call.",
+      "Do not proactively scan or read framework instruction files in the host worktree (such as AGENTS.md, CLAUDE.md, or similar) unless the user explicitly asks for them. Do not call Capy's native execute or any other built-in tool to inspect the environment; use only the client's declared tools above.",
       "If no client tool is needed, answer normally in text."
     ];
     if (forced)

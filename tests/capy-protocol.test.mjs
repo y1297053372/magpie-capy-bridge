@@ -4,6 +4,9 @@
 
 import test from "node:test"
 import assert from "node:assert/strict"
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 
 import {
   CAPY_APP_ORIGIN,
@@ -29,6 +32,7 @@ import {
   desktopSecChUa,
   desktopUserAgent,
   parseDesktopVersion,
+  rememberDesktopVersion,
 } from "../src/capy/adapters/capy/client-version.mjs"
 import { CapyAppClient } from "../src/capy/adapters/capy/app-client.mjs"
 import { ClerkClient } from "../src/capy/adapters/capy/clerk-client.mjs"
@@ -56,7 +60,7 @@ import {
   retryAfterSeconds,
   toOpenAiError,
 } from "../src/capy/domain/errors.mjs"
-import { encodeErrorResponse } from "../src/capy/protocol/openai.mjs"
+import { encodeErrorResponse, parseChatRequest } from "../src/capy/protocol/openai.mjs"
 
 function fakeJwt(payload) {
   const header = Buffer.from(JSON.stringify({ alg: "none", typ: "JWT" })).toString("base64url")
@@ -103,6 +107,55 @@ test("桌面版本探测不阻塞首个请求，后台更新后续 UA", async ()
   resolveFetch(new Response("<div>Version 0.14.0</div>", { status: 200 }));
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(await probe.currentVersion(), "0.14.0");
+})
+
+test("桌面版本探测：manifest 超时不污染下载页请求的独立超时信号", async () => {
+  const warnings = []
+  let downloadSignalAbortedAtCall = null
+  const fetchImpl = (url, init = {}) => {
+    if (String(url).includes("latest.yml")) {
+      return new Promise((resolve, reject) => {
+        init.signal?.addEventListener("abort", () => reject(new Error("manifest aborted")), { once: true })
+      })
+    }
+    downloadSignalAbortedAtCall = init.signal?.aborted
+    return Promise.resolve(new Response("<div>Version 0.14.1</div>", { status: 200 }))
+  }
+  try {
+    const probe = createDesktopVersionProbe({ fetchImpl, manifestTimeoutMs: 20, timeoutMs: 500, onWarn: (m) => warnings.push(m) })
+    void probe.currentVersion()
+    for (let i = 0; i < 50 && probe.cachedVersion() !== "0.14.1"; i += 1)
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    assert.equal(probe.cachedVersion(), "0.14.1")
+    assert.equal(downloadSignalAbortedAtCall, false)
+    assert.deepEqual(warnings, [])
+  } finally {
+    rememberDesktopVersion(FALLBACK_DESKTOP_VERSION)
+  }
+})
+
+test("桌面版本探测：成功版本落盘，重启后探测失败仍回退最近已知版本", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "capy-ver-cache-"))
+  const cachePath = join(dir, "desktop-version.json")
+  try {
+    const fetchOk = async (url) => String(url).includes("latest.yml")
+      ? new Response("version: 0.14.1\n", { status: 200 })
+      : new Response("<div>Version 0.14.1</div>", { status: 200 })
+    const first = createDesktopVersionProbe({ fetchImpl: fetchOk, stateDir: dir })
+    void first.currentVersion()
+    for (let i = 0; i < 50 && !existsSync(cachePath); i += 1)
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    assert.ok(existsSync(cachePath), "版本文件应写入 stateDir")
+    assert.equal(JSON.parse(readFileSync(cachePath, "utf8")).version, "0.14.1")
+
+    const fetchFail = async () => { throw new Error("offline") }
+    const second = createDesktopVersionProbe({ fetchImpl: fetchFail, stateDir: dir })
+    assert.equal(second.cachedVersion(), "0.14.1", "重启后立即拿到上次已知版本")
+    assert.equal(await second.currentVersion(), "0.14.1")
+  } finally {
+    rememberDesktopVersion(FALLBACK_DESKTOP_VERSION)
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test("client features 始终是完整五项，不按广告模型裁剪", () => {
@@ -745,4 +798,25 @@ test("mapUpstream 分类：401/402/403/429/404/400/409/5xx/未知", () => {
   assert.equal(internal.error.status, 502)
   assert.equal(CAPY_PUBLIC, "https://api.capy.ai/api/v1")
   assert.equal(CAPY_SIGN_IN_URL, "https://capy.ai/sign-in")
+})
+
+test("parseChatRequest 不再限制 200 条消息：DSH 长会话 250 条仍可解析", () => {
+  const messages = Array.from({ length: 250 }, (_, index) => ({
+    role: index % 2 === 0 ? "user" : "assistant",
+    content: `m${index}`,
+  }))
+  const parsed = parseChatRequest({ model: "capy/deepseek/deepseek-v4.1-flash-1214-ads", messages })
+  assert.equal(parsed.messages.length, 250)
+  assert.equal(parsed.messages[0].content, "m0")
+  assert.equal(parsed.messages[249].content, "m249")
+})
+
+test("客户端画像统一：rememberDesktopVersion 同步更新所有通道共用的 UA", async () => {
+  const m = await import("../src/capy/adapters/capy/client-version.mjs")
+  const before = m.UA
+  m.rememberDesktopVersion("0.15.0")
+  assert.equal(m.activeDesktopVersion(), "0.15.0")
+  assert.ok(m.UA.includes("Capy/0.15.0"))
+  m.rememberDesktopVersion("0.14.0")
+  assert.equal(m.UA, before)
 })

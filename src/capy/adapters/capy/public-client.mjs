@@ -18,7 +18,11 @@ function rawModels(items) {
     return [{
       id,
       ...typeof record.name === "string" ? { name: record.name } : {},
-      ...modes ? { reasoningModes: modes } : {}
+      ...modes ? { reasoningModes: modes } : {},
+      // billing 是 Capy 公共模型列表对免费/付费的权威标记（如 "Free" / "Capy API"）。
+      ...typeof record.billing === "string" && record.billing.trim() ? { billing: record.billing.trim() } : {},
+      ...typeof record.contextLimit === "number" && record.contextLimit > 0 ? { contextLimit: record.contextLimit } : {},
+      ...typeof record.outputLimit === "number" && record.outputLimit > 0 ? { outputLimit: record.outputLimit } : {}
     }];
   });
 }

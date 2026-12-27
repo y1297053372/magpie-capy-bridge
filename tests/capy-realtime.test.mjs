@@ -257,3 +257,68 @@ test("RealtimeClient：缺少 WebSocket 时标记不可用，isAvailable 变 fal
   )
   assert.equal(client.isAvailable(), false)
 })
+
+test("RealtimeClient：step-finish usage 保留 cacheWriteTokens 与 reasoningTokens", async () => {
+  FakeWebSocket.instances = []
+  const client = new RealtimeClient({ WebSocketImpl: FakeWebSocket, settleMs: 5 })
+  const iterator = client.stream({ token: "jwt", jamId: "jam_1" })
+  const first = iterator.next()
+  const ws = FakeWebSocket.instances[0]
+  ws.open()
+  ws.message(delta("jam_1", { type: "llm-event", event: { type: "step-finish", usage: {
+    inputTokens: 120, outputTokens: 30, cacheReadTokens: 40, cacheWriteTokens: 15, reasoningTokens: 12,
+  } } }))
+  ws.message(delta("jam_1", { type: "llm-event", event: { type: "text-delta", id: "t1", text: "OK" } }))
+  ws.message(delta("jam_1", { type: "run-end", status: "done" }))
+  const events = []
+  events.push((await first).value)
+  for (;;) {
+    const step = await iterator.next()
+    if (step.done) break
+    events.push(step.value)
+  }
+  const usage = events.find((event) => event.type === "usage")?.usage
+  assert.ok(usage)
+  assert.equal(usage.inputTokens, 120)
+  assert.equal(usage.outputTokens, 30)
+  assert.equal(usage.cacheReadTokens, 40)
+  assert.equal(usage.cacheWriteTokens, 15)
+  assert.equal(usage.reasoningTokens, 12)
+})
+
+test("RealtimeClient：连续失败按指数退避封顶，成功收到 pong/subscribed 后清零", async () => {
+  FakeWebSocket.instances = []
+  const client = new RealtimeClient({ WebSocketImpl: FakeWebSocket, settleMs: 5 })
+  const originalNow = Date.now
+  let now = 1_700_000_000_000
+  Date.now = () => now
+  try {
+    client.noteUnavailable()
+    assert.equal(client.unavailableUntil, now + 8000)
+    client.noteUnavailable()
+    assert.equal(client.unavailableUntil, now + 16000)
+    client.noteUnavailable()
+    assert.equal(client.unavailableUntil, now + 32000)
+    for (let i = 0; i < 20; i += 1) client.noteUnavailable()
+    assert.equal(client.unavailableUntil, now + 300000, "退避上限 5 分钟")
+    assert.equal(client.isAvailable(), false)
+
+    // 成功订阅后清零：下一次失败重新从 8s 起算。
+    now = client.unavailableUntil + 1
+    const iterator = client.stream({ token: "jwt", jamId: "jam_1" })
+    const first = iterator.next()
+    const ws = FakeWebSocket.instances[0]
+    ws.open()
+    ws.message(JSON.stringify({ type: "subscribed", scopes: ["jam:jam_1"] }))
+    assert.equal(client.consecutiveFailures, 0)
+    assert.equal(client.isAvailable(), true)
+    ws.message(delta("jam_1", { type: "llm-event", event: { type: "text-delta", id: "t1", text: "ok" } }))
+    ws.message(delta("jam_1", { type: "run-end", status: "done" }))
+    assert.deepEqual(await first, { value: { type: "delta", text: "ok" }, done: false })
+    assert.deepEqual(await iterator.next(), { value: { type: "done" }, done: false })
+    client.noteUnavailable()
+    assert.equal(client.unavailableUntil, now + 8000, "成功后重新从 8s 起算")
+  } finally {
+    Date.now = originalNow
+  }
+})

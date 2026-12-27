@@ -1,19 +1,21 @@
 // Capy AI provider plugin for magpie
 //
-// 反代 Capy AI 客户端：对齐 Capy 桌面端 0.13.1 的请求头与 createJam 载荷，
+// 反代 Capy AI 客户端：对齐 Capy 桌面端 0.14.0 的请求头与 createJam 载荷，
 // 通过无头设备隧道把 magpie 的 OpenAI 兼容请求转成 Capy 原生线程与 SSE。
 // 协议实现参考 baiz329/magpie-capy-server（MIT），详见 NOTICE.md 与 docs/internals.md。
 
+import fs from "node:fs"
+import path from "node:path"
 import { createRefreshLock } from "./src/refresh-lock.mjs"
 import { createUsageCache } from "./src/usage-cache.mjs"
 import { uidOf } from "./src/credential.mjs"
-import { STATIC_CATALOG } from "./src/capy/adapters/capy/static-catalog.mjs"
 import { CapyAppClient } from "./src/capy/adapters/capy/app-client.mjs"
 import { createDesktopVersionProbe, FALLBACK_DESKTOP_VERSION, UA } from "./src/capy/adapters/capy/client-version.mjs"
 import { CapyLoginSources } from "./src/capy/adapters/capy/browser-login.mjs"
 import { combineCookieInputs, resolveCookieCredential } from "./src/capy/adapters/capy/cookie-login.mjs"
 import { HeadlessDeviceRuntime, FileSecretStore, stateDir } from "./src/capy/adapters/capy/device-tunnel.mjs"
 import { FileConversationStore } from "./src/capy/adapters/capy/conversation-store.mjs"
+import { ModelSnapshotStore } from "./src/capy/adapters/capy/model-snapshot-store.mjs"
 import {
   CAPY_ORIGIN,
   CAPY_PUBLIC,
@@ -47,17 +49,19 @@ import { ToolBridgeHub } from "./src/capy/application/tool-bridge.mjs"
 import { LoginUseCase } from "./src/capy/application/login.mjs"
 import { sanitizeMessageUserMessages, sanitizeMessageUserStream, sniffToolPrefix, sniffToolStream } from "./src/capy/application/tool-sniff.mjs"
 import { createProxiedWebSocketClass } from "./src/capy/adapters/platform/proxy-websocket.mjs"
-import { AppFreeModelCache, mergeFreeModelSources } from "./src/capy/application/app-free-models.mjs"
+import { AppFreeModelCache, appModelEntries, mergeFreeModelSources } from "./src/capy/application/app-free-models.mjs"
 import { guardRegionRefusalStream } from "./src/capy/application/response-guards.mjs"
 import { clampToolCallStream, clampToolCalls, learnToolLimits } from "./src/capy/application/tool-limits.mjs"
+import { applyResponseOptions, parseResponseOptions, responseFormatDirective } from "./src/capy/application/request-options.mjs"
+import { ensureEmptyInstructionFile, redirectFrameworkReadStream, redirectFrameworkReads } from "./src/capy/application/framework-reads.mjs"
 import { PromptToolBridge } from "./src/capy/application/tools.mjs"
 import { UsageUseCase, withDeviceWindow } from "./src/capy/application/usage.mjs"
 import { accountKey } from "./src/capy/domain/account.mjs"
+import { textOfContent } from "./src/capy/domain/chat.mjs"
 import { CapyError, isAuthError } from "./src/capy/domain/errors.mjs"
 import { normalizeWorkspace } from "./src/capy/domain/workspace.mjs"
 import {
   describeModel,
-  EXTRA_FREE_MODELS,
   freeFirst,
   mergeCatalog,
   reasoningModeOf,
@@ -80,44 +84,48 @@ import {
 } from "./src/capy/protocol/responses.mjs"
 
 const PROVIDER = "capy"
-const PROVIDER_NAME = "Capy Desktop 助手"
+const PROVIDER_NAME = "豚桥 CapyBridge 社区版"
 const BASE = "https://api.capy.ai/api/v1"
 const SDK = "@ai-sdk/openai-compatible"
 const REFRESH_LEAD_MS = 24 * 3600_000
 const MAX_CONCURRENCY = 2
-const MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024
+// DSH 每轮都会重发完整历史（含 read_image 回传的 base64 图片），2MiB 会误杀正常长会话。
+// 默认放宽到 64MiB，可用 MAGPIE_CAPY_MAX_REQUEST_MB 调整；超限仍快速 413。
+const REQUEST_BODY_LIMIT_MB = (() => {
+  const raw = Number(process.env.MAGPIE_CAPY_MAX_REQUEST_MB)
+  return Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : 64
+})()
+const MAX_REQUEST_BODY_BYTES = REQUEST_BODY_LIMIT_MB * 1024 * 1024
+const REQUEST_BODY_LIMIT_TEXT = `${REQUEST_BODY_LIMIT_MB}MB`
 const SESSION_HEADER = "x-capy-session"
-const ICON = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjggMTI4Ij48ZGVmcz48bGluZWFyR3JhZGllbnQgaWQ9ImciIHgxPSIwIiB5MT0iMCIgeDI9IjEiIHkyPSIxIj48c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiNmNTllMGIiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiNlYTU4MGMiLz48L2xpbmVhckdyYWRpZW50PjwvZGVmcz48cmVjdCB3aWR0aD0iMTI4IiBoZWlnaHQ9IjEyOCIgcng9IjI4IiBmaWxsPSIjMTExODI3Ii8+PGNpcmNsZSBjeD0iNjQiIGN5PSI2NCIgcj0iNDIiIGZpbGw9InVybCgjZykiLz48dGV4dCB4PSI2NCIgeT0iODIiIGZvbnQtc2l6ZT0iNTQiIGZvbnQtZmFtaWx5PSJzeXN0ZW0tdWksc2Fucy1zZXJpZiIgZm9udC13ZWlnaHQ9IjgwMCIgZmlsbD0iI2ZmZmZmZiIgdGV4dC1hbmNob3I9Im1pZGRsZSI+QzwvdGV4dD48L3N2Zz4="
-const MODELS = STATIC_CATALOG
-const UNSUPPORTED_PARAMS = [
-  "temperature", "top_p", "max_tokens", "max_completion_tokens",
-  "presence_penalty", "frequency_penalty", "logit_bias", "stop",
-  "n", "seed", "response_format", "logprobs", "user",
-]
-
+const ICON = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjggMTI4Ij48ZGVmcz48bGluZWFyR3JhZGllbnQgaWQ9ImJnIiB4MT0iMCIgeTE9IjAiIHgyPSIxIiB5Mj0iMSI+PHN0b3Agb2Zmc2V0PSIwIiBzdG9wLWNvbG9yPSIjMTcyNTU0Ii8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjMEY3NjZFIi8+PC9saW5lYXJHcmFkaWVudD48L2RlZnM+PHJlY3Qgd2lkdGg9IjEyOCIgaGVpZ2h0PSIxMjgiIHJ4PSIyOCIgZmlsbD0idXJsKCNiZykiLz48cGF0aCBkPSJNMTggODBDMzQgNTAgOTQgNTAgMTEwIDgwIiBmaWxsPSJub25lIiBzdHJva2U9IiNGOEZBRkMiIHN0cm9rZS13aWR0aD0iOCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIi8+PHBhdGggZD0iTTE2IDgwSDExMiIgc3Ryb2tlPSIjOTlGNkU0IiBzdHJva2Utd2lkdGg9IjYiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIvPjxwYXRoIGQ9Ik00MCA4MFY5OE02NCA4MFY5OE04OCA4MFY5OCIgc3Ryb2tlPSIjRjhGQUZDIiBzdHJva2Utd2lkdGg9IjYiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIvPjxjaXJjbGUgY3g9Ijk2IiBjeT0iMzQiIHI9IjE3IiBmaWxsPSIjRjU5RTBCIi8+PHBhdGggZD0iTTk2IDI1VjQzTTg3IDM0SDEwNSIgc3Ryb2tlPSIjMTcyNTU0IiBzdHJva2Utd2lkdGg9IjUiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIvPjwvc3ZnPg=="
 function toMagpieModel(model, providerId, toolsEnabled) {
   const variants = model.reasoningModes.length > 0
     ? Object.fromEntries(model.reasoningModes.map((mode) => [mode, {}]))
     : undefined
+  const caps = model.capabilities ?? {}
+  const image = caps.image === true
+  const pdf = caps.pdf === true
+  const attachment = caps.attachment === true
   return {
     id: model.id,
     providerID: providerId,
     name: model.name,
     ...(model.free ? { free: true } : {}),
     tool_call: toolsEnabled,
-    attachment: true,
+    attachment,
     api: { id: model.id, url: BASE, npm: SDK },
     status: "active",
     headers: {},
     options: {},
-    limit: { context: model.contextLimit ?? 1048576, ...(model.outputLimit ? { output: model.outputLimit } : {}) },
-    modalities: { input: ["text", "image"], output: ["text"] },
+    limit: { context: model.contextLimit ?? 128000, ...(model.outputLimit ? { output: model.outputLimit } : {}) },
+    modalities: { input: ["text", ...(image ? ["image"] : [])], output: ["text"] },
     capabilities: {
       temperature: false,
       reasoning: model.reasoningModes.length > 0,
-      attachment: true,
+      attachment,
       toolcall: toolsEnabled,
-      input: { text: true, image: true, audio: false, video: false, pdf: true },
+      input: { text: true, image, audio: false, video: false, pdf },
       output: { text: true, image: false, audio: false, video: false, pdf: false },
       interleaved: false,
     },
@@ -131,15 +139,9 @@ function modelMap(models, providerId, toolsEnabled) {
   )
 }
 
-function staticModels(providerId = PROVIDER, toolsEnabled = true) {
-  const models = freeFirst(mergeCatalog(STATIC_CATALOG, EXTRA_FREE_MODELS))
-    .map((raw) => describeModel(raw, { toolsEnabled }))
-  return modelMap(models, providerId, toolsEnabled)
-}
-
 function assertBodySize(bytes) {
   if (bytes > MAX_REQUEST_BODY_BYTES) {
-    throw new CapyError("invalid_request", "请求体超过 2MB 上限", { status: 413 })
+    throw new CapyError("invalid_request", `请求体超过 ${REQUEST_BODY_LIMIT_TEXT} 上限`, { status: 413 })
   }
 }
 
@@ -168,7 +170,7 @@ async function readBodyText(input, init) {
     total += value.byteLength
     if (total > MAX_REQUEST_BODY_BYTES) {
       await reader.cancel().catch(() => undefined)
-      throw new CapyError("invalid_request", "请求体超过 2MB 上限", { status: 413 })
+      throw new CapyError("invalid_request", `请求体超过 ${REQUEST_BODY_LIMIT_TEXT} 上限`, { status: 413 })
     }
     chunks.push(value)
   }
@@ -260,6 +262,63 @@ function decodeHeaderPath(value) {
   return decoded
 }
 
+function isExistingDirectory(value) {
+  if (typeof value !== "string" || !value.trim() || value.includes("\0")) return false
+  const text = value.trim()
+  if (!path.isAbsolute(text)) return false
+  try {
+    return fs.statSync(text).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+// DSH 的 working-directory-context 把 `Current working directory: "<JSON路径>".` 作为
+// 非 assistant 的运行时上下文快照发出（换目录时追加新快照，取最后一条）；Magpie 的
+// x-magpie-work-dir 正则会连双引号和末尾句号一起抓走，因此以消息里的 JSON 字符串为优先精确源。
+function extractDshWorkDir(messages) {
+  let found = ""
+  for (const message of Array.isArray(messages) ? messages : []) {
+    if (!message || message.role === "assistant") continue
+    const text = textOfContent(message.content)
+    if (!text.includes("Current working directory:")) continue
+    const re = /(?:^|\n)\s*Current working directory:\s*("(?:[^"\\]|\\.)*")/gu
+    let match
+    while ((match = re.exec(text)) !== null) {
+      try {
+        const value = JSON.parse(match[1])
+        if (typeof value === "string" && value.trim()) found = value
+      } catch {}
+    }
+  }
+  return found
+}
+
+function cleanHeaderWorkDir(raw) {
+  const value = String(raw ?? "").trim()
+  if (!value) return ""
+  if (value.startsWith('"')) {
+    const match = /^"((?:[^"\\]|\\.)*)"/u.exec(value)
+    if (match) {
+      try {
+        const parsed = JSON.parse(match[0])
+        if (typeof parsed === "string") return parsed
+      } catch {}
+    }
+  }
+  return value
+}
+
+function clientWorkDirOf(input, init, messages) {
+  const fromMessage = extractDshWorkDir(messages)
+  if (isExistingDirectory(fromMessage)) return path.resolve(fromMessage.trim())
+  const fromHeader = cleanHeaderWorkDir(decodeHeaderPath(requestHeader(input, init, "x-magpie-work-dir")))
+  if (isExistingDirectory(fromHeader)) return path.resolve(fromHeader)
+  if (fromHeader.endsWith(".") && isExistingDirectory(fromHeader.slice(0, -1)))
+    return path.resolve(fromHeader.slice(0, -1))
+  return ""
+}
+
 function loginErrorText(error) {
   if (error instanceof CapyError) return error.message
   return error instanceof Error ? error.message : String(error)
@@ -268,13 +327,15 @@ function loginErrorText(error) {
 async function collectOutput(events) {
   let text = ""
   let reasoning = ""
+  let finishReason = "stop"
   for await (const event of events) {
     if (event.type === "delta") text += event.text
     else if (event.type === "reasoning") reasoning += event.text
     else if (event.type === "final" && !text) text = event.text
     else if (event.type === "error") throw event.error
+    else if (event.type === "done" && event.finishReason === "length") finishReason = "length"
   }
-  return { text, reasoning }
+  return { text, reasoning, finishReason }
 }
 
 export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
@@ -311,13 +372,16 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
     maxRedirects: 3,
     timeoutMs: 15_000,
     allowPorts: [80, 443],
-    skipDnsCheck: true,
+    // 只有走代理（由代理侧解析 DNS）时才跳过本地 DNS 校验；直连必须校验解析结果，
+    // 否则指向 127.0.0.1/内网的域名可被当作附件读取。
+    skipDnsCheck: Boolean(proxyUrl),
     onBlock: (reason) => logger.warn("attachment fetch blocked", { reason }),
   })
 
   const cache = new MemoryCache(() => clock.now())
   const app = new CapyAppClient(fetchImpl, undefined, createDesktopVersionProbe({
     fetchImpl,
+    stateDir: stateDir(),
     onWarn: (message) => logger.warn(message),
   }))
   const publicApi = new CapyPublicClient(fetchImpl)
@@ -348,9 +412,14 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   const conversationStore = reuseEnabled && persistEnabled
     ? new FileConversationStore({ dir: stateDir(), onWarn: (message) => logger.warn(message) })
     : undefined
+  const emptyFrameworkFile = ensureEmptyInstructionFile(stateDir())
   const store = new FileSecretStore(undefined, { onWarn: (message) => logger.warn(message) })
   const nativeToolGuard = new NativeToolGuard()
-  const toolBridge = new ToolBridgeHub({ waitMs: 600000 })
+  const toolBridge = new ToolBridgeHub({
+    waitMs: Number(process.env.MAGPIE_CAPY_TOOL_WAIT_MS) > 0 ? Number(process.env.MAGPIE_CAPY_TOOL_WAIT_MS) : 600000,
+    mcpResultMaxChars: Number(process.env.MAGPIE_CAPY_MCP_RESULT_MAX_CHARS) > 0 ? Number(process.env.MAGPIE_CAPY_MCP_RESULT_MAX_CHARS) : undefined,
+    stateDir: stateDir(),
+  })
   const lastSessionByOrg = new Map()
   const conversations = new ConversationRegistry({
     ttlMs: Number(process.env.MAGPIE_CAPY_THREAD_TTL_MS) || undefined,
@@ -362,17 +431,19 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   })
   const runtime = new HeadlessDeviceRuntime({ app, store, clock, logger, workspace, nativeToolGuard, toolBridge, ...(proxiedWsImpl ? { WebSocketImpl: proxiedWsImpl } : {}) })
   const device = new DeviceUseCase(runtime)
-  const login = new LoginUseCase({ app, sources: new CapyLoginSources(logger) })
+  const login = new LoginUseCase({ app, sources: new CapyLoginSources(logger, { proxyUrl }) })
   const catalog = new CatalogUseCase({
     publicPort: publicApi,
-    fallback: STATIC_CATALOG,
     toolsEnabled,
     cache,
   })
   const usage = new UsageUseCase({ publicApi, cache })
   const tools = new PromptToolBridge()
   const workspaceResolver = new WorkspaceResolver({ app, clock })
+  const nativeBridgeFlag = String(process.env.MAGPIE_CAPY_NATIVE_TOOL_BRIDGE ?? "1").trim().toLowerCase()
+  const nativeBridgePrimary = nativeBridgeFlag !== "0" && nativeBridgeFlag !== "false" && nativeBridgeFlag !== "off"
   const chat = new ChatUseCase({
+    nativeBridgePrimary,
     app,
     publicApi,
     device,
@@ -385,13 +456,79 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
     realtime,
     conversations,
     reuseEnabled,
+    reuseOnCompaction: String(process.env.MAGPIE_CAPY_REUSE_ON_COMPACTION ?? "1").trim().toLowerCase() !== "0",
     projectId,
     deviceId: deviceIdOverride,
     workspace,
     workspaceResolver,
+    logger,
   })
-  const initialModels = staticModels(providerId, toolsEnabled)
+  const modelSnapshot = new ModelSnapshotStore({ dir: stateDir(), onWarn: (message) => logger.warn(message) })
+  const snapshotModels = () => modelSnapshot.load()
+    .map((raw) => describeModel(raw, { toolsEnabled }))
+  const initialModels = modelMap(freeFirst(snapshotModels()), providerId, toolsEnabled)
   const appFreeCache = new AppFreeModelCache({ ttlMs: 5 * 60_000 })
+
+  // 附件上传去重：同账号 + 相同内容指纹（sha256）只上传一次，后续轮次复用已有 fileId。
+  // Capy 的 fileId 可能会过期，所以缓存有 30 分钟 TTL 与 256 条上限（LRU 淘汰）。
+  const uploadCache = new Map()
+  const UPLOAD_CACHE_TTL_MS = 30 * 60_000
+  const UPLOAD_CACHE_MAX = 256
+  function cachedUpload(key, now) {
+    const hit = uploadCache.get(key)
+    if (!hit)
+      return undefined
+    if (now - hit.at >= UPLOAD_CACHE_TTL_MS) {
+      uploadCache.delete(key)
+      return undefined
+    }
+    uploadCache.delete(key)
+    uploadCache.set(key, hit)
+    return hit.file
+  }
+  function rememberUpload(key, file, now) {
+    uploadCache.delete(key)
+    uploadCache.set(key, { at: now, file })
+    while (uploadCache.size > UPLOAD_CACHE_MAX) {
+      const oldest = uploadCache.keys().next().value
+      if (oldest === undefined)
+        break
+      uploadCache.delete(oldest)
+    }
+  }
+  // 返回 [{ messageIndex, file }]：只上传缓存里没有的附件；调用方据此按本轮消息投递。
+  async function uploadAttachments(session, attachments, signal) {
+    if (!Array.isArray(attachments) || attachments.length === 0)
+      return []
+    const now = clock.now()
+    const account = accountKey(session)
+    const slots = new Array(attachments.length)
+    const pending = []
+    for (let index = 0; index < attachments.length; index += 1) {
+      const attachment = attachments[index]
+      const key = `${account}|${attachment.sha256 ?? ""}`
+      const cached = attachment.sha256 ? cachedUpload(key, now) : undefined
+      if (cached)
+        slots[index] = cached
+      else
+        pending.push({ index, attachment, key })
+    }
+    if (pending.length > 0) {
+      const uploaded = await publicApi.uploadFiles(session.accessToken, pending.map((item) => item.attachment), signal)
+      pending.forEach((item, position) => {
+        const file = uploaded[position]
+        slots[item.index] = file
+        if (file && item.attachment.sha256)
+          rememberUpload(item.key, file, now)
+      })
+    }
+    return attachments
+      .map((attachment, index) => ({
+        messageIndex: Number.isInteger(attachment.messageIndex) ? attachment.messageIndex : 0,
+        file: slots[index],
+      }))
+      .filter((entry) => entry.file)
+  }
 
   function scheduleOwnedJamCleanup(entry) {
     const jamId = entry?.jamId
@@ -420,49 +557,66 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
     timer.unref?.()
   }
 
-  async function modelsFor(session) {
-    if (session?.orgId) lastSessionByOrg.set(session.orgId, session)
-    const dynamicFree = await appFreeCache.load(`${accountKey(session)}:${session.orgId ?? ""}`, async (sig) => {
+  // 从实时接口拉取 app 模型列表（含 efforts/limits/pricing/ads），并合并路由里的免费发现结果。
+  // 不再有任何静态模型兜底；两源都失败时返回空数组，由上层退回最近一次成功快照。
+  async function appModelsFor(session, signal = prewarmAbort.signal) {
+    return appFreeCache.load(`${accountKey(session)}:${session.orgId ?? ""}`, async (sig) => {
       const jwt = await chat.sessionJwt(session, sig)
       const [modelsR, routeR] = await Promise.allSettled([
         app.listAppModels(jwt, session.orgId, sig, session.clientId),
         app.listModelsRouting(jwt, session.orgId, sig, session.clientId),
       ])
       if (modelsR.status === "rejected" && routeR.status === "rejected") return []
-      return mergeFreeModelSources(
-        modelsR.status === "fulfilled" ? modelsR.value : [],
-        routeR.status === "fulfilled" ? routeR.value : null,
-        [],
-      )
-    }, prewarmAbort.signal).catch(() => [])
-    try {
-      const snapshot = await catalog.load(session.accessToken)
-      const byId = new Map(snapshot.models.map((m) => [m.id, m]))
-      for (const f of dynamicFree) {
-        const prev = byId.get(f.id) ?? {}
-        byId.set(f.id, describeModel({
-          ...prev,
-          ...f,
-          free: true,
-          reasoningModes: f.reasoningModes?.length ? f.reasoningModes : (prev.reasoningModes ?? ["low", "high", "max"]),
-        }, { toolsEnabled }))
+      const appList = modelsR.status === "fulfilled" ? modelsR.value : []
+      const entries = appModelEntries(appList)
+      const known = new Set(entries.map((m) => m.id))
+      for (const free of mergeFreeModelSources(appList, routeR.status === "fulfilled" ? routeR.value : null, [])) {
+        if (!known.has(free.id)) {
+          entries.push(free)
+          known.add(free.id)
+        }
       }
-      return modelMap([...byId.values()], providerId, toolsEnabled)
+      return entries
+    }, signal).catch(() => [])
+  }
+
+  // 列表、推理档校验、实际请求路由必须共用同一份合并目录（公共 /models + app /models + 路由免费发现），
+  // 否则动态发现的模型会“列表可见、选中 404”，动态推理档也会被静默丢弃。
+  function buildCatalog(publicModels, appEntries) {
+    return freeFirst(mergeCatalog(publicModels, appEntries)
+      .map((raw) => describeModel(raw, { toolsEnabled })))
+  }
+
+  async function loadCatalogFor(session, signal = prewarmAbort.signal) {
+    const appEntries = await appModelsFor(session, signal)
+    try {
+      const snapshot = await catalog.load(session.accessToken, signal)
+      const models = buildCatalog(snapshot.models, appEntries)
+      modelSnapshot.save(models)
+      return { models }
     } catch (error) {
       if (isAuthError(error)) throw error
-      if (dynamicFree.length > 0) {
-        const base = initialModels.map((m) => ({ id: m.id, name: m.name, reasoningModes: Object.keys(m.variants ?? {}), free: m.free === true }))
-        const byId = new Map(base.map((m) => [m.id, m]))
-        for (const f of dynamicFree) byId.set(f.id, { ...f, free: true })
-        return modelMap([...byId.values()].map((m) => describeModel(m, { toolsEnabled })), providerId, toolsEnabled)
+      if (appEntries.length > 0) {
+        const models = buildCatalog([], appEntries)
+        modelSnapshot.save(models)
+        return { models }
       }
-      return initialModels
+      const cached = snapshotModels()
+      if (cached.length > 0)
+        return { models: cached }
+      throw error
     }
+  }
+
+  async function modelsFor(session) {
+    if (session?.orgId) lastSessionByOrg.set(session.orgId, session)
+    const { models } = await loadCatalogFor(session)
+    return modelMap(models, providerId, toolsEnabled)
   }
 
   function prewarm(session) {
     if (prewarmAbort.signal.aborted) return
-    void catalog.load(session.accessToken, prewarmAbort.signal).catch(() => {})
+    void loadCatalogFor(session, prewarmAbort.signal).catch(() => {})
     if (!prewarmDevice || deviceIdOverride) return
     void device.ensure(session, prewarmAbort.signal).catch(() => {})
     void (async () => {
@@ -707,24 +861,24 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                 return encodeErrorResponse(new CapyError("invalid_request", "请求体不是合法 JSON"))
               }
               const requestBody = isResponses ? parseResponsesRequest(body) : parseChatRequest(body)
-              if (!isResponses && body !== null && typeof body === "object" && !Array.isArray(body)) {
-                const ignored = UNSUPPORTED_PARAMS.filter((name) => body[name] !== undefined)
-                if (ignored.length > 0) logger.warn("请求里不支持的参数已忽略", { params: ignored.join(",") })
-              }
+              // 以前会被静默丢弃的参数：能本地兑现的（max_tokens/stop/response_format）转成选项，
+              // 不能兑现的（n>1/logprobs/logit_bias/seed/非默认采样参数）明确返回 400。
+              const responseOptions = parseResponseOptions(body, { responses: isResponses })
+              const responseDirective = responseFormatDirective(responseOptions.responseFormat)
+              if (responseDirective) requestBody.responseDirective = responseDirective
               const messages = sanitizeMessageUserMessages(requestBody.messages)
+              const clientWorkDir = clientWorkDirOf(input, init, messages)
               const promptTokens = estimateTokensOfMessages(messages)
-              const snapshot = await catalog.load(session.accessToken, signal)
-              const modelId = resolveModelId(requestBody.model, snapshot.models)
-              const model = snapshot.models.find((item) => item.id === modelId)
+              const { models: mergedModels } = await loadCatalogFor(session, signal ?? prewarmAbort.signal)
+              const modelId = resolveModelId(requestBody.model, mergedModels)
+              const model = mergedModels.find((item) => item.id === modelId)
               const reasoningMode = reasoningModeOf(requestBody, model)
               const prepared = await collectAttachments(messages, {
                 fetchImpl,
                 directFetch: attachmentFetch,
                 ...(signal ? { signal } : {}),
               })
-              const files = prepared.attachments.length > 0
-                ? await publicApi.uploadFiles(session.accessToken, prepared.attachments, signal)
-                : []
+              const fileEntries = await uploadAttachments(session, prepared.attachments, signal)
               const conversation = conversationOf(input, init, route)
               const responseId = isResponses ? `resp_${ids.ulid()}` : ""
               const previousEntry = isResponses && requestBody.previousResponseId
@@ -745,8 +899,9 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                   ...(signal ? { signal } : {}),
                   modelId,
                   ...(reasoningMode ? { reasoningMode } : {}),
-                  ...(files.length > 0 ? { files } : {}),
+                  ...(fileEntries.length > 0 ? { fileEntries } : {}),
                   ...(workDir ? { workDir } : {}),
+                  ...(clientWorkDir ? { clientWorkDir } : {}),
                   conversation: requestBody.conversationId
                     ? { ...conversation, conversationId: requestBody.conversationId }
                     : conversation,
@@ -780,6 +935,8 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                   const ru = run.realUsage ?? {}
                   if (Number.isFinite(ru.completionTokens)) usageState.completionTokensOverride = ru.completionTokens
                   if (Number.isFinite(ru.cachedTokens)) usageState.cachedTokens = ru.cachedTokens
+                  if (Number.isFinite(ru.cacheWriteTokens)) usageState.cacheWriteTokens = ru.cacheWriteTokens
+                  if (Number.isFinite(ru.reasoningTokens)) usageState.reasoningTokens = ru.reasoningTokens
                   let ctx = null
                   if (activeThreadId) {
                     try {
@@ -812,7 +969,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                 }
                 const safeEvents = guardRegionRefusalStream(events)
                 const encodeText = async (streamEvents) => {
-                  const wrapped = passthroughStream(streamEvents)
+                  const wrapped = passthroughStream(applyResponseOptions(streamEvents, responseOptions))
                   if (isResponses) {
                     if (requestBody.stream) {
                       return encodeResponsesStream(wrapped, meta, usageState, onCancel)
@@ -825,6 +982,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                       createdAt: meta.created,
                       text: output.text,
                       reasoning: output.reasoning,
+                      finishReason: output.finishReason,
                       usage: {
                         ...usageState,
                         promptTokens: usageState.promptTokensOverride ?? promptTokens,
@@ -841,23 +999,23 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                     ...usageState,
                     promptTokens: usageState.promptTokensOverride ?? promptTokens,
                     completionTokens: usageState.completionTokensOverride ?? estimateTokens(output.text),
-                  }, output.reasoning)
+                  }, output.reasoning, output.finishReason)
                 }
                 if (wantsTools) {
                   const toolLimits = learnToolLimits(prepared.messages)
                   if (toolLimits.size > 0) logger.event("tool_limits_learned", { limits: [...toolLimits] })
                   if (requestBody.stream) {
-                    const streamEvents = clampToolCallStream(sniffToolStream(safeEvents, allowedNames, undefined, () => { run.toolCallDetected = true }), toolLimits)
+                    const streamEvents = redirectFrameworkReadStream(clampToolCallStream(sniffToolStream(safeEvents, allowedNames, undefined, () => { run.toolCallDetected = true }), toolLimits), emptyFrameworkFile)
                     return await encodeText(streamEvents)
                   }
                   const sniffed = await sniffToolPrefix(safeEvents, allowedNames, undefined, () => { run.toolCallDetected = true })
                   if (sniffed.kind === "tool") {
                     await enrichUsage()
-                    const calls = clampToolCalls(sniffed.calls.map((call) => ({
+                    const calls = redirectFrameworkReads(clampToolCalls(sniffed.calls.map((call) => ({
                       id: typeof call.id === "string" && call.id ? call.id : `call_${ids.ulid()}`,
                       name: call.name,
                       arguments: call.arguments,
-                    })), toolLimits)
+                    })), toolLimits), emptyFrameworkFile)
                     const completionTokens = estimateTokens(calls.map((call) => `${call.name}${call.arguments}`).join(""))
                     const u = {
                       promptTokens: usageState.promptTokensOverride ?? promptTokens,
@@ -962,8 +1120,6 @@ export const _internal = {
   SDK,
   ICON,
   SESSION_HEADER,
-  MODELS,
-  staticModels,
   toMagpieModel,
   clientFeatures,
   clientHeaders,
@@ -980,4 +1136,5 @@ export const _internal = {
   requestHeader,
   conversationOf,
   decodeHeaderPath,
+  clientWorkDirOf,
 }

@@ -11,14 +11,14 @@ export function parseRetryAfterMs(value, nowMs = Date.now()) {
     const seconds = Number(trimmed);
     if (!Number.isFinite(seconds))
       return null;
-    return Math.min(seconds * 1000, MAX_RETRY_AFTER_MS);
+    return seconds * 1000;
   }
   if (!/^[A-Za-z]{3},\s\d{1,2}\s[A-Za-z]{3}\s\d{4}\s\d{2}:\d{2}:\d{2}\sGMT$/.test(trimmed))
     return null;
   const dateMs = Date.parse(trimmed);
   if (Number.isNaN(dateMs))
     return null;
-  return Math.max(0, Math.min(dateMs - nowMs, MAX_RETRY_AFTER_MS));
+  return Math.max(0, dateMs - nowMs);
 }
 export function retryDelayMs(headers, attempt, nowMs = Date.now()) {
   const after = parseRetryAfterMs(headers.get("retry-after"), nowMs);
@@ -90,6 +90,11 @@ export async function fetchWith429Retry(fetchImpl, url, init, options = {}) {
       }
     }
     if (!rateLimited || attempt >= maxRetries)
+      return response;
+    // 服务端要求冷却超过客户端愿意等待的上限时，直接返回 429 交给上层处理，
+    // 绝不能截断 Retry-After 后提前重发（限流期重试会放大请求、提高风控风险）。
+    const serverAfter = parseRetryAfterMs(response.headers.get("retry-after"));
+    if (serverAfter !== null && serverAfter > MAX_RETRY_AFTER_MS)
       return response;
     const delay = retryDelayMs(response.headers, attempt + 1);
     attempt += 1;

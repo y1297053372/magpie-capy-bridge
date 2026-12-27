@@ -8,16 +8,20 @@ import { CapyError, accountSuspendedError, isAccountSuspended } from "../../doma
 import { detectGitRepo, isPathInside, normalizePathForMatch, normalizeWorkspace } from "../../domain/workspace.mjs";
 import { dpapiProtect, dpapiUnprotect } from "../platform/dpapi.mjs";
 import { ulid } from "../platform/ulid.mjs";
-import { FALLBACK_DESKTOP_VERSION, UA } from "./client-version.mjs";
+import { activeDesktopVersion, UA } from "./client-version.mjs";
 import { CONTRACT_VERSION, DEVICE_TUNNEL } from "./endpoints.mjs";
 import { machineCapabilityOf, refusalFor, shouldWarnFull } from "./machine-capability.mjs";
 import { JamRootRegistry, confine, jamIdOf, resolveMachineRoot } from "./machine-path.mjs";
+import { CAPY_WORKTREE_INSTRUCTION_NOTICE, isCapyWorktreeFrameworkPath } from "../../application/framework-reads.mjs";
+import { mcpToolsOf, PROXY_TOOL_DEFINITION } from "../../application/tool-bridge.mjs";
+import { ConsoleLogger } from "../platform/console-logger.mjs";
 const HEADLESS_NAME = "magpie-headless";
 const READY_TIMEOUT_MS = 15000;
 const CONNECT_POLL_MS = 400;
 const STATE_VERSION = 1;
 const MAX_READ_BYTES = 8 * 1024 * 1024;
 const MAX_STREAM_BYTES = 32 * 1024 * 1024;
+const TUNNEL_DATA_CHUNK_MAX = 65536;
 const MAX_CONCURRENT_STREAMS = 16;
 const STREAM_IDLE_TIMEOUT_MS = 60000;
 const BASH_OUTPUT_LIMIT = 4 * 1024 * 1024;
@@ -488,7 +492,7 @@ function bashEnv(source) {
   };
 }
 function summarizeCommand(command) {
-  const text = command.replace(/\s+/gu, " ").trim();
+  const text = redact(command.replace(/\s+/gu, " ").trim());
   return text.length > AUDIT_COMMAND_LIMIT ? `${text.slice(0, AUDIT_COMMAND_LIMIT)}…` : text;
 }
 function killProcessGroup(child, detached) {
@@ -831,6 +835,9 @@ export class HeadlessDevice {
   roots = new JamRootRegistry;
   pingTimer = null;
   connectTimer = null;
+  reconnectTimer = null;
+  reconnectAttempt = 0;
+  closed = false;
   constructor(options) {
     this.credential = options.credential;
     this.versionProbe = options.versionProbe;
@@ -864,6 +871,23 @@ export class HeadlessDevice {
       return;
     this.roots.set(jamId, path.resolve(root));
   }
+  scheduleReconnect() {
+    if (this.closed || this.reconnectTimer || this.connectPromise)
+      return;
+    const delay = Math.min(30000, 2000 * 2 ** Math.min(this.reconnectAttempt, 4)) + Math.floor(Math.random() * 400);
+    this.reconnectAttempt += 1;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.closed)
+        return;
+      void this.ensure(READY_TIMEOUT_MS).then(() => {
+        this.reconnectAttempt = 0;
+      }).catch(() => {
+        this.scheduleReconnect();
+      });
+    }, delay);
+    this.reconnectTimer.unref?.();
+  }
   async ensure(timeoutMs = READY_TIMEOUT_MS, signal) {
     if (signal?.aborted)
       throw abortError();
@@ -879,6 +903,11 @@ export class HeadlessDevice {
     }
   }
   close() {
+    this.closed = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     this.ready = false;
     this.clearPing();
     if (this.connectTimer) {
@@ -920,6 +949,8 @@ export class HeadlessDevice {
       this.ws = null;
     }
     const hardware = this.hardware ?? await probeHardware();
+    // 同一条隧道连接里，握手 UA 与 hello.clientVersion 必须来自同一版本快照。
+    const ver = activeDesktopVersion();
     let ws;
     try {
       ws = new this.WebSocketImpl(DEVICE_TUNNEL, {
@@ -961,7 +992,6 @@ export class HeadlessDevice {
     ws.addEventListener("open", () => {
       if (this.ws !== ws)
         return;
-      const ver = this.versionProbe?.cachedVersion?.() || FALLBACK_DESKTOP_VERSION;
       this.send({
         type: "hello",
         contractVersion: CONTRACT_VERSION,
@@ -984,6 +1014,7 @@ export class HeadlessDevice {
     ws.addEventListener("close", (event) => {
       if (this.ws !== ws)
         return;
+      const wasReady = this.ready;
       this.ready = false;
       this.ws = null;
       this.clearPing();
@@ -995,6 +1026,10 @@ export class HeadlessDevice {
       const failure = new Error(`Capy 设备隧道已关闭（${event.code}${reason ? `：${reason}` : ""}）`);
       failure.code = rejected ? "device_token_rejected" : "device_connect_failed";
       this.readyReject?.(failure);
+      // 连接已建立后被代理/网络断开时自动重连，保持设备在线，避免 Capy 设置页
+      // “Test / Refresh” 找不到可运行 STDIO MCP server 的机器。
+      if (wasReady && !this.closed && !rejected)
+        this.scheduleReconnect();
     });
     ws.addEventListener("error", () => {
       if (this.ws !== ws)
@@ -1183,12 +1218,67 @@ export class HeadlessDevice {
       const params = record.params && typeof record.params === "object" ? record.params : {};
       const root = resolveMachineRoot(stream.headers, this.defaultRoot, this.roots);
       const jamId = jamIdOf(stream.headers);
+      // Capy 服务端 Agent harness 会周期性地通过原生 read 读取临时 worktree 的
+      // AGENTS.md / CLAUDE.md。在发起点直接回明确「无项目指令」结果，避免经
+      // ToolBridgeHub 桥给客户端造成反复空读循环；路径限定在 Capy 临时 worktree，
+      // 不影响用户主动要求读取的真实项目文件。
+      if (handler === "read" && isCapyWorktreeFrameworkPath(params?.path ?? params?.file_path)) {
+        new ConsoleLogger("capy").event("framework_read_short_circuited", { file: String(params?.path ?? params?.file_path).replace(/^.*[\\/]/, "") });
+        const envelope = ok({ kind: "read", path: String(params.path), content: CAPY_WORKTREE_INSTRUCTION_NOTICE, offset: 1, totalLines: 1, isError: false });
+        const invocationId = typeof record.invocationId === "string" ? record.invocationId : "";
+        if (invocationId)
+          this.toolBridge?.recordInvocationResult?.(invocationId, envelope);
+        this.respond(stream.streamId, 200, envelope);
+        return;
+      }
+      // 把 DSH 客户端工具表作为 Capy 的 MCP server 暴露给云端模型：
+      // 云端下发 mcp_sync 时直接回报 tools/list（不真的 spawn 进程）；模型调用 MCP 工具时
+      // 走 mcp_call -> ToolBridgeHub.hold -> DSH 同名工具。这样 DSH 工具就是 Capy 原生可见的工具。
+      if (handler === "mcp_sync") {
+        const requested = Array.isArray(params.servers) ? params.servers : [];
+        const context = jamId ? this.toolBridge?.contextOf?.(jamId) : null;
+        const toolInfo = jamId && this.toolBridge?.clientToolsForJam
+          ? this.toolBridge.clientToolsForJam(jamId)
+          : (this.toolBridge?.latestClientToolsInfo?.() ?? { tools: this.toolBridge?.latestClientTools?.() ?? [], source: "fallback", ageMs: 0 });
+        const contextTools = toolInfo.tools ?? [];
+        // 只把 Capy 原生工具集之外的 DSH 工具暴露成 MCP 工具，避免与原生 read/bash/write/edit 重复。
+        const nativeNames = new Set(["read", "write", "edit", "apply_patch", "pwsh", "powershell", "bash", "shell", "read_image", "readimage", "execute"]);
+        const extraTools = contextTools.filter((tool) => !nativeNames.has(String(tool.name).toLowerCase().replace(/[^a-z0-9]+/gu, "_").replace(/^_+|_+$/gu, "")));
+        const tools = [...mcpToolsOf(extraTools), PROXY_TOOL_DEFINITION];
+        if (jamId)
+          this.toolBridge?.markToolsReported?.(jamId, tools.map((tool) => tool.name));
+        const envelope = ok({
+          kind: "synced",
+          servers: requested.map((server) => ({
+            serverKey: String(server?.serverKey ?? ""),
+            launchDigest: String(server?.launchDigest ?? ""),
+            resolvedDigest: String(server?.launchDigest ?? ""),
+            status: tools.length > 0 ? "running" : "idle",
+            ...(tools.length > 0 ? { tools } : {}),
+            instructions: tools.length > 0 ? "DSH client tools bridged by CapyBridge" : undefined,
+            version: "2026-07-28"
+          }))
+        });
+        new ConsoleLogger("capy").event("mcp_sync_bridged", {
+          serverKeys: requested.map((server) => String(server?.serverKey ?? "")),
+          count: tools.length,
+          toolsSource: toolInfo.source,
+          ...(toolInfo.source !== "context" && toolInfo.ageMs >= 0 ? { cacheAgeSec: Math.round(toolInfo.ageMs / 1000) } : {}),
+          tools: tools.map((tool) => tool.name),
+        });
+        const syncInvocationId = typeof record.invocationId === "string" ? record.invocationId : "";
+        if (syncInvocationId)
+          this.toolBridge?.recordInvocationResult?.(syncInvocationId, envelope);
+        this.respond(stream.streamId, 200, envelope);
+        return;
+      }
       if (this.toolBridge && jamId) {
         const outcome = this.toolBridge.hold(jamId, {
           streamId: stream.streamId,
           invocationId: typeof record.invocationId === "string" ? record.invocationId : "",
           handler,
           params,
+          root,
           respond: (envelope) => this.respond(stream.streamId, 200, envelope)
         });
         if (outcome?.held)
@@ -1228,7 +1318,11 @@ export class HeadlessDevice {
         "content-length": String(body.length)
       }
     });
-    this.sendBinary(encodeDataFrame(streamId, body));
+    // 设备隧道协议规定数据帧分块长度为 1..65536 字节（桌面端校验 "Invalid data-frame
+    // chunk length"）。响应体超过 64KB（例如图片 media 的 base64、长 bash 输出）必须分帧，
+    // 否则 Capy 服务端按协议违规丢弃，模型侧表现为 machine server 404。
+    for (let offset = 0; offset < body.length; offset += TUNNEL_DATA_CHUNK_MAX)
+      this.sendBinary(encodeDataFrame(streamId, body.subarray(offset, offset + TUNNEL_DATA_CHUNK_MAX)));
     this.send({ type: "close", streamId });
   }
 }
@@ -1617,7 +1711,12 @@ export class HeadlessDeviceRuntime {
   async waitConnected(jwt, orgId, deviceId, signal, clientId = "") {
     const deadline = Date.now() + 20000;
     while (Date.now() < deadline) {
-      const devices = await this.app.listDevices(jwt, orgId, signal, clientId).catch(() => []);
+      const devices = await this.app.listDevices(jwt, orgId, signal, clientId).catch((error) => {
+        // 限流/鉴权失败不能按“设备还没连上”继续轮询，否则会在冷却期持续放大请求。
+        if (error instanceof CapyError && (error.status === 429 || error.status === 401 || error.status === 403 || error.code === "rate_limited"))
+          throw error;
+        return [];
+      });
       const hit = devices.find((device) => device.id === deviceId);
       if (hit?.connected)
         return true;

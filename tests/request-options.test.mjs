@@ -1,0 +1,167 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { CapyError } from "../src/capy/domain/errors.mjs";
+import { applyResponseOptions, parseResponseOptions, responseFormatDirective } from "../src/capy/application/request-options.mjs";
+import { encodeChatStream, encodeCompletion } from "../src/capy/protocol/openai.mjs";
+import { encodeResponsesCompletion, encodeResponsesStream } from "../src/capy/protocol/responses.mjs";
+
+async function* eventsOf(list) {
+  for (const event of list) yield event;
+}
+
+async function collect(events) {
+  const out = [];
+  for await (const event of events) out.push(event);
+  return out;
+}
+
+function invalid(message) {
+  return (error) => error instanceof CapyError && error.kind === "invalid_request" && message.test(error.message);
+}
+
+test("parseResponseOptions：默认值/默认参数接受，不产生任何约束", () => {
+  const options = parseResponseOptions({
+    temperature: 1, top_p: 1, presence_penalty: 0, frequency_penalty: 0,
+    n: 1, logprobs: false, user: "u1", stop: null,
+  });
+  assert.equal(options.maxOutputTokens, undefined);
+  assert.deepEqual(options.stopSequences, []);
+  assert.equal(options.responseFormat, undefined);
+});
+
+test("parseResponseOptions：不能兑现的采样/结构参数明确 400 拒绝，而不是静默丢弃", () => {
+  assert.throws(() => parseResponseOptions({ temperature: 0.7 }), invalid(/temperature/));
+  assert.throws(() => parseResponseOptions({ top_p: 0.9 }), invalid(/top_p/));
+  assert.throws(() => parseResponseOptions({ presence_penalty: 0.5 }), invalid(/presence_penalty/));
+  assert.throws(() => parseResponseOptions({ frequency_penalty: 0.5 }), invalid(/frequency_penalty/));
+  assert.throws(() => parseResponseOptions({ n: 2 }), invalid(/n=1/));
+  assert.throws(() => parseResponseOptions({ logprobs: true }), invalid(/logprobs/));
+  assert.throws(() => parseResponseOptions({ top_logprobs: 3 }), invalid(/logprobs/));
+  assert.throws(() => parseResponseOptions({ logit_bias: { "1": 2 } }), invalid(/logit_bias/));
+  assert.throws(() => parseResponseOptions({ seed: 42 }), invalid(/seed/));
+  assert.throws(() => parseResponseOptions({ response_format: { type: "weird" } }), invalid(/response_format/));
+  assert.throws(() => parseResponseOptions({ max_tokens: 0 }), invalid(/max_tokens/));
+});
+
+test("parseResponseOptions：max_tokens/max_completion_tokens/stop/response_format 转成可执行选项", () => {
+  assert.equal(parseResponseOptions({ max_tokens: 64 }).maxOutputTokens, 64);
+  assert.equal(parseResponseOptions({ max_tokens: 64, max_completion_tokens: 32 }).maxOutputTokens, 32);
+  assert.deepEqual(parseResponseOptions({ stop: "END" }).stopSequences, ["END"]);
+  assert.deepEqual(parseResponseOptions({ stop: ["a", "b", ""] }).stopSequences, ["a", "b"]);
+  assert.deepEqual(parseResponseOptions({ response_format: { type: "json_object" } }).responseFormat, { type: "json_object" });
+  const schema = { type: "object", properties: { ok: { type: "boolean" } } };
+  assert.deepEqual(parseResponseOptions({ response_format: { type: "json_schema", json_schema: { name: "x", schema } } }).responseFormat, { type: "json_schema", schema });
+  assert.equal(parseResponseOptions({ response_format: { type: "text" } }).responseFormat, undefined);
+  assert.equal(parseResponseOptions({ max_output_tokens: 50 }, { responses: true }).maxOutputTokens, 50);
+  assert.deepEqual(parseResponseOptions({ text: { format: { type: "json_object" } } }, { responses: true }).responseFormat, { type: "json_object" });
+  assert.match(responseFormatDirective({ type: "json_object" }), /JSON 对象/);
+  assert.match(responseFormatDirective({ type: "json_schema", schema }), /JSON Schema/);
+  assert.equal(responseFormatDirective(undefined), "");
+});
+
+test("applyResponseOptions：stop 序列跨分片命中后截断并以 finishReason=stop 收尾，且关闭上游", async () => {
+  let closed = false;
+  async function* source() {
+    try {
+      yield { type: "delta", text: "hello WO" };
+      yield { type: "delta", text: "RLD tail" };
+      yield { type: "done" };
+      await new Promise(() => {});
+    } finally {
+      closed = true;
+    }
+  }
+  const out = await collect(applyResponseOptions(source(), { stopSequences: ["WORLD"] }));
+  const text = out.filter((e) => e.type === "delta").map((e) => e.text).join("");
+  assert.equal(text, "hello ");
+  const last = out[out.length - 1];
+  assert.equal(last.type, "done");
+  assert.equal(last.finishReason, "stop");
+  assert.equal(closed, true);
+});
+
+test("applyResponseOptions：未命中 stop 时尾缓冲会在 done 前完整吐出", async () => {
+  const out = await collect(applyResponseOptions(eventsOf([
+    { type: "delta", text: "abc" },
+    { type: "delta", text: "def" },
+    { type: "done" },
+  ]), { stopSequences: ["ZZZZ"] }));
+  assert.equal(out.filter((e) => e.type === "delta").map((e) => e.text).join(""), "abcdef");
+  assert.equal(out[out.length - 1].type, "done");
+  assert.equal(out[out.length - 1].finishReason, undefined);
+});
+
+test("applyResponseOptions：maxOutputTokens 近似截断文本并以 finishReason=length 收尾", async () => {
+  const out = await collect(applyResponseOptions(eventsOf([
+    { type: "delta", text: "aaaa bbbb cccc dddd eeee" },
+    { type: "delta", text: "more text" },
+    { type: "done" },
+  ]), { maxOutputTokens: 3 }));
+  const text = out.filter((e) => e.type === "delta").map((e) => e.text).join("");
+  assert.ok(text.length > 0 && text.length < "aaaa bbbb cccc dddd eeee".length);
+  assert.ok(text.length <= 12, "3 tokens 的非 CJK 文本不应超过 12 个字符");
+  const last = out[out.length - 1];
+  assert.equal(last.type, "done");
+  assert.equal(last.finishReason, "length");
+});
+
+test("applyResponseOptions：没有约束时原样透传；工具事件前会先吐出暂存文本", async () => {
+  const plain = [{ type: "delta", text: "hi" }, { type: "done" }];
+  assert.deepEqual(await collect(applyResponseOptions(eventsOf(plain), {})), plain);
+  const out = await collect(applyResponseOptions(eventsOf([
+    { type: "delta", text: "abc" },
+    { type: "tool", calls: [{ id: "call_1", name: "read", arguments: "{}" }] },
+  ]), { stopSequences: ["ZZZZ"] }));
+  assert.deepEqual(out.map((e) => e.type), ["delta", "tool"]);
+  assert.equal(out[0].text, "abc");
+});
+
+function sseData(text) {
+  return text.split("\n\n").filter((block) => block.startsWith("data: ")).map((block) => block.slice(6)).filter((data) => data !== "[DONE]").map((data) => JSON.parse(data));
+}
+
+test("协议层：finishReason=length 映射为 chat 的 finish_reason=length 与 Responses 的 incomplete", async () => {
+  const meta = { id: "x", model: "m", created: 1 };
+  const chat = encodeChatStream(eventsOf([
+    { type: "delta", text: "hi" },
+    { type: "done", finishReason: "length" },
+  ]), meta, { promptTokens: 1, estimateCompletionTokens: () => 1 });
+  const chunks = sseData(await chat.text());
+  const finish = chunks.find((chunk) => chunk.choices?.[0]?.finish_reason);
+  assert.equal(finish.choices[0].finish_reason, "length");
+
+  const completion = await encodeCompletion("x", "m", 1, "hi", undefined, "", "length").json();
+  assert.equal(completion.choices[0].finish_reason, "length");
+
+  const resp = await encodeResponsesCompletion({ id: "r", model: "m", createdAt: 1, text: "hi", finishReason: "length" }).json();
+  assert.equal(resp.status, "incomplete");
+  assert.equal(resp.incomplete_details.reason, "max_output_tokens");
+
+  const rs = encodeResponsesStream(eventsOf([
+    { type: "delta", text: "hi" },
+    { type: "done", finishReason: "length" },
+  ]), { id: "r", model: "m", created: 1 }, { estimateCompletionTokens: () => 1 });
+  const raw = await rs.text();
+  assert.match(raw, /event: response\.incomplete/);
+  assert.match(raw, /"status":"incomplete"/);
+  assert.match(raw, /"reason":"max_output_tokens"/);
+});
+
+test("usage 输出：Chat Completions 与 Responses 都带上 cache write 与 reasoning tokens", async () => {
+  const chat = await encodeCompletion("x", "m", 1, "hi", { promptTokens: 100, completionTokens: 20, cachedTokens: 30, cacheWriteTokens: 12, reasoningTokens: 7 }).json();
+  assert.deepEqual(chat.usage, {
+    prompt_tokens: 100,
+    completion_tokens: 20,
+    total_tokens: 120,
+    prompt_tokens_details: { cached_tokens: 30, cache_write_tokens: 12 },
+    completion_tokens_details: { reasoning_tokens: 7 },
+  });
+  const chatPlain = await encodeCompletion("x", "m", 1, "hi", { promptTokens: 100, completionTokens: 20 }).json();
+  assert.equal(chatPlain.usage.prompt_tokens_details, undefined);
+  assert.equal(chatPlain.usage.completion_tokens_details, undefined);
+
+  const resp = await encodeResponsesCompletion({ id: "r", model: "m", createdAt: 1, text: "hi", usage: { promptTokens: 100, completionTokens: 20, cachedTokens: 30, cacheWriteTokens: 12, reasoningTokens: 7 } }).json();
+  assert.equal(resp.usage.input_tokens_details.cached_tokens, 30);
+  assert.equal(resp.usage.input_tokens_details.cache_write_tokens, 12);
+  assert.equal(resp.usage.output_tokens_details.reasoning_tokens, 7);
+});

@@ -6,14 +6,19 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 
 import {
   buildClientCall,
   forcedToolName,
+  rewritePatchPaths,
   matchClientTool,
+  mcpToolsOf,
   parseClientTools,
   shapeClientResult,
+  PROXY_TOOL_NAME,
+  PROXY_TOOL_DEFINITION,
+  redirectWorktreePathInCommand,
   ToolBridgeHub,
 } from "../src/capy/application/tool-bridge.mjs"
 import { JamSession } from "../src/capy/application/jam-session.mjs"
@@ -165,6 +170,18 @@ test("tool-bridge：解析客户端工具、强制工具名与映射", () => {
   const mcpMatch = matchClientTool("mcp_call", { name: "github.search", arguments: { q: "x" } }, parseClientTools([{ type: "function", function: { name: "github.search", parameters: { type: "object", properties: {} } } }]))
   assert.equal(mcpMatch.tool.name, "github.search")
   assert.equal(mcpMatch.kind, "mcp")
+
+  const dshMcp = matchClientTool("mcp_call", { name: "github.get_me", arguments: {} }, parseClientTools([{ type: "function", function: { name: "mcp__github__get_me", parameters: { type: "object", properties: {} } } }]))
+  assert.equal(dshMcp.tool.name, "mcp__github__get_me", "Capy server.tool 应匹配 DSH mcp__server__tool")
+  assert.equal(dshMcp.kind, "mcp")
+
+  const generic = matchClientTool("mcp_call", { name: "client.todo_write", arguments: { todos: [] } }, parseClientTools([{ type: "function", function: { name: "todo_write", parameters: { type: "object", properties: {} } } }]))
+  assert.equal(generic.tool.name, "todo_write", "Capy 原生工具集之外的 DSH 工具可通过 client.<name> 调用")
+  assert.equal(generic.kind, "mcp")
+
+  const prefixed = matchClientTool("mcp_call", { serverKey: "dsh", name: "dsh.todo_write", arguments: {} }, parseClientTools([{ type: "function", function: { name: "todo_write", parameters: { type: "object", properties: {} } } }]))
+  assert.equal(prefixed.tool.name, "todo_write", "MCP 工具名带 serverKey 前缀时也应匹配")
+  assert.equal(prefixed.kind, "mcp")
 
   assert.equal(matchClientTool("bash", { command: "ls" }, parseClientTools([readTool])), null)
 })
@@ -757,3 +774,337 @@ test("ChatUseCase：原生工具回退后流报错保留映射，重试复用同
   assert.equal(harness.calls.sendMessage.length, 1)
   assert.equal(harness.calls.sendMessage[0].jamId, jamId)
 })
+
+test("mcpToolsOf：把 DSH 客户端工具表投影成 MCP tools/list 形状（name/description/inputSchema）", () => {
+  const tools = mcpToolsOf(parseClientTools([
+    { type: "function", function: { name: "todo_write", description: "Record todos", parameters: { type: "object", properties: { todos: { type: "array" } }, required: ["todos"] } } },
+    { type: "function", function: { name: "mcp__github__get_me", description: "", parameters: { type: "object", properties: {} } } },
+  ]))
+  assert.deepEqual(tools[0], { name: "todo_write", description: "Record todos", inputSchema: { type: "object", properties: { todos: { type: "array" } }, required: ["todos"] } })
+  assert.equal(tools[1].name, "mcp__github__get_me")
+  assert.equal(tools[1].description, "mcp__github__get_me", "空描述回退为工具名")
+  assert.equal(tools[1].inputSchema.type, "object")
+})
+
+test("mcpToolsOf：剥离 DSH 的 x-mcp-header 传输标注，保留普通参数", () => {
+  const tools = mcpToolsOf(parseClientTools([{ type: "function", function: { name: "mcp__github__get_commit", description: "Get commit", parameters: { type: "object", properties: { owner: { type: "string", "x-mcp-header": "owner" }, repo: { type: "string", "x-mcp-header": "repo" }, sha: { type: "string" } }, required: ["owner", "repo", "sha"] } } }]))
+  assert.equal(JSON.stringify(tools[0].inputSchema).includes("x-mcp-header"), false)
+  assert.deepEqual(tools[0].inputSchema.properties.owner, { type: "string" })
+  assert.deepEqual(tools[0].inputSchema.properties.sha, { type: "string" })
+  assert.deepEqual(tools[0].inputSchema.required, ["owner", "repo", "sha"])
+})
+
+test("ToolBridgeHub 持久化客户端工具表：重载后 latestClientTools 仍可用于 mcp_sync", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "capybridge-tools-"))
+  try {
+    const first = new ToolBridgeHub({ stateDir: dir })
+    first.register("jam_1", { clientTools: parseClientTools([{ type: "function", function: { name: "todo_write", description: "Record todos", parameters: { type: "object", properties: {} } } }]) })
+    assert.equal(first.latestClientTools()[0].name, "todo_write")
+    await first.flushClientTools()
+    const second = new ToolBridgeHub({ stateDir: dir })
+    assert.deepEqual(second.latestClientTools().map((tool) => tool.name), ["todo_write"], "插件重载后仍能回放最近客户端工具表")
+    assert.deepEqual(second.contextOf("jam_new")?.clientTools ?? [], [])
+    const merged = second.register("jam_new", {})
+    assert.equal(merged.clientTools[0].name, "todo_write", "新 jam 未显式给工具表时继承持久化工具表")
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("ToolBridgeHub：unregister 后非对话 mcp_sync 回退仍使用最近工具表，异步落盘可重载", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "capybridge-tools-recent-"))
+  try {
+    const hub = new ToolBridgeHub({ stateDir: dir, persistDelayMs: 10 })
+    const toolsA = parseClientTools([{ type: "function", function: { name: "glob", parameters: { type: "object" } } }])
+    const toolsB = parseClientTools([{ type: "function", function: { name: "extra_search", parameters: { type: "object" } } }])
+    hub.register("jam_a", { clientTools: toolsA })
+    await hub.flushClientTools()
+    hub.unregister("jam_a")
+    hub.register("jam_b", { clientTools: toolsB })
+    hub.unregister("jam_b")
+    assert.equal(hub.contextOf("jam_b"), undefined)
+    const info = hub.latestClientToolsInfo()
+    assert.equal(info.source, "recent")
+    assert.deepEqual(info.tools.map((tool) => tool.name), ["extra_search"])
+    await hub.flushClientTools()
+    const reloaded = new ToolBridgeHub({ stateDir: dir })
+    assert.deepEqual(reloaded.latestClientTools().map((tool) => tool.name), ["extra_search"])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("shapeClientResult：mcp_call 超长文本保留头尾并标注截断，未超限不动", () => {
+  const short = shapeClientResult("mcp_call", {}, "short result", false)
+  assert.equal(short.content[0].text, "short result")
+  const longText = "A".repeat(1000) + "B".repeat(1000) + "C".repeat(1000)
+  const shaped = shapeClientResult("mcp_call", {}, longText, false, 500)
+  const out = shaped.content[0].text
+  assert.ok(out.startsWith("A".repeat(350)))
+  assert.ok(out.endsWith("C".repeat(140)))
+  assert.match(out, /已省略中间 \d+ 字符输出/u)
+  assert.ok(out.length < longText.length)
+})
+
+test("ToolBridgeHub：桥接默认根目录优先用客户端会话目录 clientRoot，绝对/显式 cwd 不被覆盖", () => {
+  const rootDir = mkdtempSync(join(tmpdir(), "capy-bridge-root-"))
+  const scratch = join(tmpdir(), "capy-scratch-root")
+  try {
+    const hub = new ToolBridgeHub({ batchMs: 5, waitMs: 2000 })
+    const clientTools = parseClientTools([
+      { type: "function", function: { name: "pwsh", parameters: { type: "object", properties: { command: { type: "string" }, workdir: { type: "string" }, description: { type: "string" } }, required: ["command"] } } },
+      { type: "function", function: { name: "write", parameters: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } }, required: ["path", "content"] } } },
+      { type: "function", function: { name: "apply_patch", parameters: { type: "object", properties: { patch: { type: "string" } }, required: ["patch"] } } },
+    ])
+    hub.register("jam_root", { clientTools, clientRoot: rootDir })
+    const takeOne = (handler, params) => {
+      hub.flushHeld("jam_root")
+      const res = hub.hold("jam_root", { handler, params, root: scratch })
+      assert.equal(res.held, true)
+      const calls = hub.flushHeld("jam_root")
+      assert.equal(calls.length, 1)
+      return JSON.parse(calls[0].arguments)
+    }
+    assert.equal(takeOne("bash", { command: "echo hi" }).workdir, resolve(rootDir))
+    assert.equal(takeOne("bash", { command: "echo hi", cwd: "sub" }).workdir, resolve(rootDir, "sub"))
+    assert.equal(takeOne("write", { path: "src/a.txt", content: "hi" }).path, resolve(rootDir, "src/a.txt"))
+    const patch = takeOne("apply_patch", { patch: "*** Begin Patch\n*** Add File: docs/x.md\n+ok\n*** End Patch" }).patch
+    assert.ok(patch.includes(resolve(rootDir, "docs/x.md")))
+
+    hub.register("jam_no_client_root", { clientTools })
+    const fallback = hub.hold("jam_no_client_root", { handler: "bash", params: { command: "echo ok" }, root: rootDir })
+    assert.equal(fallback.held, true)
+    assert.equal(JSON.parse(hub.flushHeld("jam_no_client_root")[0].arguments).workdir, resolve(rootDir))
+  } finally {
+    rmSync(rootDir, { recursive: true, force: true })
+  }
+})
+
+test("ChatUseCase：run.clientWorkDir 注册进工具桥上下文供 hold 使用；failAll 提示勿盲目重试", async () => {
+  const rootDir = mkdtempSync(join(tmpdir(), "capy-chat-clientroot-"))
+  try {
+    const hub = new ToolBridgeHub({ batchMs: 5, waitMs: 2000 })
+    const clientTools = parseClientTools([{ type: "function", function: { name: "pwsh", parameters: { type: "object", properties: { command: { type: "string" }, workdir: { type: "string" } }, required: ["command"] } } }])
+    const originalRegister = hub.register.bind(hub)
+    const registeredRoots = []
+    const registeredJamIds = []
+    hub.register = (jamId, context) => {
+      registeredRoots.push(context?.clientRoot ?? "")
+      registeredJamIds.push(jamId)
+      return originalRegister(jamId, context)
+    }
+    const chat = new ChatUseCase({
+      app: {
+        async sessionJwt() { return "jwt" },
+        async createJam(jwt, orgId, input) { return { id: input.jamId, primaryMachine: { kind: "device" } } },
+        async sendMessage() { return { id: "m1" } },
+        async getJam(jwt, orgId, jamId) { return { id: jamId, status: "idle" } },
+        async getJamEvents() { return [] },
+        async interruptJam() {},
+      },
+      publicApi: { async* streamThread() {} },
+      device: { async ensure() { return { id: "dev_1" } }, async owns() { return true } },
+      ids: { ulid: () => "01J00000000000000000000CR1", uuid: () => "uuid-cr1" },
+      clock: { now: () => Date.now() },
+      tools: { instruction() { return "" } },
+      toolsEnabled: true,
+      realtime: { async* stream() { yield { type: "delta", text: "ok" }; yield { type: "done" } } },
+      toolBridge: hub,
+      nativeBridgePrimary: true,
+    })
+    const events = []
+    for await (const ev of chat.stream({ accountId: "tester", uid: "user_1", orgId: "org_1", clientId: "0123456789abcdef0123456789abcdef", accessToken: "t", clerk: { sessionId: "s1" } }, {
+      model: "m",
+      messages: [{ role: "user", content: "hi" }],
+      tools: clientTools.map((t) => ({ type: "function", function: t })),
+    }, { modelId: "m", clientWorkDir: rootDir }))
+      events.push(ev)
+    assert.ok(registeredRoots.length >= 1)
+    assert.equal(registeredRoots[0], rootDir)
+    const activeJamId = registeredJamIds[0]
+    hub.register(activeJamId, { clientTools, clientRoot: rootDir })
+    const responses = []
+    const held = hub.hold(activeJamId, { handler: "bash", params: { command: "sleep 100" }, root: "C:\\scratch", respond: (env) => responses.push(env) })
+    assert.equal(held.held, true)
+    const heldCalls = hub.flushHeld(activeJamId)
+    assert.equal(JSON.parse(heldCalls[0].arguments).workdir, rootDir, "经 ChatUseCase 注册的 clientRoot 在 hold 中生效")
+    hub.unregister(activeJamId, "工具桥已关闭")
+    assert.equal(responses.length, 1)
+    assert.ok(JSON.stringify(responses[0]).includes("不要盲目原样重试"))
+  } finally {
+    rmSync(rootDir, { recursive: true, force: true })
+  }
+})
+
+test("ToolBridgeHub：clientToolsForJam 优先本 jam 上下文、其次本 jam 缓存，不串其他 jam 的工具", () => {
+  let now = 10_000
+  const hub = new ToolBridgeHub({ now: () => now, jamCacheTtlMs: 60_000 })
+  const toolsA = parseClientTools([{ type: "function", function: { name: "glob", parameters: { type: "object" } } }])
+  const toolsB = parseClientTools([{ type: "function", function: { name: "skill", parameters: { type: "object" } } }])
+  hub.register("jam_a", { clientTools: toolsA })
+  assert.equal(hub.clientToolsForJam("jam_a").source, "context")
+  hub.unregister("jam_a")
+  hub.register("jam_b", { clientTools: toolsB })
+  const infoA = hub.clientToolsForJam("jam_a")
+  assert.equal(infoA.source, "jam-cache")
+  assert.deepEqual(infoA.tools.map((t) => t.name), ["glob"], "jam_a 回退不能拿 jam_b 正在用的工具")
+  assert.equal(hub.clientToolsForJam("jam_new").tools[0].name, "skill")
+  now += 61_000
+  assert.notEqual(hub.clientToolsForJam("jam_a").source, "jam-cache", "jam 缓存过期后退回全局最近缓存")
+})
+
+test("ToolBridgeHub：自动超时只结算已到期项，其余并行调用继续挂起；全部到期才走完整超时", () => {
+  let now = 100_000
+  const hub = new ToolBridgeHub({ batchMs: 5, waitMs: 100_000, now: () => now })
+  hub.register("jam_t", { clientTools: parseClientTools([bashTool]) })
+  const results = []
+  const h1 = hub.hold("jam_t", { handler: "bash", params: { command: "first-cmd" }, respond: (env) => results.push(["first", env]) })
+  now = 150_000
+  const h2 = hub.hold("jam_t", { handler: "bash", params: { command: "second-cmd" }, respond: (env) => results.push(["second", env]) })
+  now = 200_100
+  hub.sweepToolTimeouts("jam_t")
+  assert.equal(results.length, 1)
+  assert.equal(results[0][0], "first")
+  assert.equal(results[0][1].result.isError, true)
+  assert.ok(JSON.stringify(results[0][1]).includes("first-cmd"))
+  assert.ok(JSON.stringify(results[0][1]).includes("不要盲目原样重试"))
+  assert.equal(hub.pendingFor("jam_t").length, 1, "未到期调用仍保留")
+  assert.ok(hub.contextOf("jam_t"), "部分超时不注销桥上下文")
+  assert.equal(h2.held, true)
+
+  now = 250_100
+  hub.sweepToolTimeouts("jam_t")
+  assert.equal(results.length, 2)
+  assert.equal(hub.contextOf("jam_t"), undefined, "全部超时后仍按原契约清理上下文")
+  void h1
+  hub.closeSession?.("jam_t")
+})
+
+test("shapeClientResult：load_tools 结果附可直接调用指引，普通 MCP 结果不附", () => {
+  const loader = shapeClientResult("mcp_call", { name: "mcp__github__load_tools" }, "Loaded: search_code", false)
+  assert.ok(loader.content[0].text.includes("可直接用准确的工具名经 mcp_call 调用"))
+  const normal = shapeClientResult("mcp_call", { name: "glob" }, "a.txt", false)
+  assert.equal(normal.content[0].text, "a.txt")
+})
+
+test("capy_bridge_call 代理工具：describe 查询参数、按名执行当前客户端工具并回传 mcp result", () => {
+  const hub = new ToolBridgeHub({ batchMs: 5, waitMs: 5000 })
+  const clientTools = parseClientTools([
+    { type: "function", function: { name: "client_magic", description: "Magic tool", parameters: { type: "object", properties: { value: { type: "string" } }, required: ["value"] } } },
+  ])
+  hub.register("jam_proxy", { clientTools })
+
+  const describeRes = []
+  const dOut = hub.hold("jam_proxy", {
+    invocationId: "inv_desc",
+    handler: "mcp_call",
+    params: { name: PROXY_TOOL_NAME, serverKey: "dsh", arguments: { name: "client_magic", describe: true } },
+    respond: (env) => describeRes.push(env),
+  })
+  assert.equal(dOut.held, true)
+  assert.equal(dOut.immediate, true)
+  assert.equal(describeRes.length, 1)
+  const descBody = JSON.parse(describeRes[0].result.content[0].text)
+  assert.equal(descBody.name, "client_magic")
+  assert.equal(descBody.inputSchema.required[0], "value")
+
+  const execRes = []
+  const eOut = hub.hold("jam_proxy", {
+    invocationId: "inv_exec",
+    handler: "mcp_call",
+    params: { name: PROXY_TOOL_NAME, arguments: { name: "client_magic", arguments: { value: "abc" } } },
+    respond: (env) => execRes.push(env),
+  })
+  assert.equal(eOut.held, true)
+  assert.equal(execRes.length, 0, "执行类调用挂起等待 DSH settle")
+  const calls = hub.flushHeld("jam_proxy")
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "client_magic")
+  assert.deepEqual(JSON.parse(calls[0].arguments), { value: "abc" })
+  hub.settle("jam_proxy", calls[0].id, { content: "magic-done" })
+  assert.equal(execRes.length, 1)
+  assert.equal(execRes[0].result.kind, "result")
+  assert.ok(execRes[0].result.content[0].text.includes("magic-done"))
+
+  const missingRes = []
+  hub.hold("jam_proxy", { handler: "mcp_call", params: { name: PROXY_TOOL_NAME, arguments: { name: "no_such_tool" } }, respond: (env) => missingRes.push(env) })
+  assert.equal(missingRes[0].result.isError, true)
+})
+
+test("capy_bridge_call 新工具通知：mcp_sync 后 DSH 新解锁的工具在结果里只通知一次并可用代理调用", () => {
+  const hub = new ToolBridgeHub({ batchMs: 5, waitMs: 5000 })
+  const initialTools = parseClientTools([
+    { type: "function", function: { name: "bcdp_help", parameters: { type: "object", properties: {} } } },
+  ])
+  hub.register("jam_bcdp", { clientTools: initialTools })
+  hub.markToolsReported("jam_bcdp", ["bcdp_help", PROXY_TOOL_NAME])
+
+  const responses = []
+  const first = hub.hold("jam_bcdp", { handler: "mcp_call", params: { name: "bcdp_help", arguments: {} }, respond: (env) => responses.push(env) })
+  assert.equal(first.held, true)
+  const firstCalls = hub.flushHeld("jam_bcdp")
+
+  // 模拟 DSH 下一轮模型请求带来了 lazy 解锁后的新工具表，同时把上一轮 bcdp_help 结果送来回填。
+  const updatedTools = [...initialTools, ...parseClientTools([
+    { type: "function", function: { name: "bcdp_navigate", parameters: { type: "object", properties: { url: { type: "string" } }, required: ["url"] } } },
+  ])]
+  hub.register("jam_bcdp", { clientTools: updatedTools })
+  assert.equal(hub.settle("jam_bcdp", firstCalls[0].id, { content: "navigate topic desc" }), true)
+  assert.equal(responses.length, 1)
+  assert.ok(responses[0].result.content[0].text.includes("bcdp_navigate"), "结果附带新解锁工具通知")
+  assert.ok(responses[0].result.content[0].text.includes(PROXY_TOOL_NAME))
+
+  const execRes = []
+  hub.hold("jam_bcdp", { handler: "mcp_call", params: { name: PROXY_TOOL_NAME, arguments: { name: "bcdp_navigate", arguments: { url: "https://example.com" } } }, respond: (env) => execRes.push(env) })
+  const navCalls = hub.flushHeld("jam_bcdp")
+  assert.equal(navCalls[0].name, "bcdp_navigate")
+  hub.settle("jam_bcdp", navCalls[0].id, { content: "navigated" })
+  assert.ok(!execRes[0].result.content[0].text.includes("客户端工具已更新"), "已通知过的工具不重复刷屏")
+  assert.equal(PROXY_TOOL_DEFINITION.inputSchema.required[0], "name")
+})
+
+test("Capy 临时 worktree 绝对路径在 bash 命令与 cwd 中重定向到 clientRoot，不碰其他路径", () => {
+  const worktreeRoot = "C:\\Users\\u\\.capy\\worktrees\\jam_abc"
+  const clientRoot = "D:\\Development\\DSH"
+  const cmd = `git -C '${worktreeRoot}' rev-parse --show-toplevel && ls 'C:\\Users\\u\\.capy\\worktrees\\jam_abc/.agents/skills'`
+  const redirected = redirectWorktreePathInCommand(cmd, worktreeRoot, clientRoot)
+  assert.ok(!redirected.includes(worktreeRoot))
+  assert.equal(redirected.split(clientRoot).length - 1 >= 2, true)
+  const untouched = redirectWorktreePathInCommand("git -C 'D:\\other' status", worktreeRoot, clientRoot)
+  assert.equal(untouched, "git -C 'D:\\other' status")
+
+  const built = buildClientCall("bash", { command: cmd, cwd: worktreeRoot }, { name: "pwsh", parameters: { type: "object", properties: { command: {}, workdir: {}, description: {} }, required: ["command", "description"] } }, { root: clientRoot, worktreeRoot, kind: "run" })
+  const args = JSON.parse(built.call.arguments)
+  assert.equal(args.workdir, clientRoot)
+  assert.ok(!args.command.includes(worktreeRoot.replaceAll("\\", "/")), "POSIX 包装后命令内不再含 worktree 路径")
+})
+
+test("apply_patch 相对路径按 Capy worktree 根解析；绝对路径原样保留；Move to 同步改写", () => {
+  const root = process.platform === "win32" ? "C:\\work\\repo" : "/work/repo";
+  const patchText = [
+    "*** Begin Patch",
+    "*** Update File: src/a.js",
+    "@@",
+    "-old",
+    "+new",
+    "*** Add File: docs/b.md",
+    "+hello",
+    "*** Delete File: " + (process.platform === "win32" ? "C:\\work\\repo\\tmp\\c.txt" : "/work/repo/tmp/c.txt"),
+    "*** Update File: old/name.txt",
+    "*** Move to: new/name.txt",
+    "*** End Patch",
+  ].join("\n");
+  const patch = buildClientCall("apply_patch", { patch: patchText }, parseClientTools([patchTool])[0], { root });
+  const out = JSON.parse(patch.call.arguments).patch;
+  assert.match(out, new RegExp("\\*\\*\\* Update File: " + resolve(root, "src/a.js").replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")));
+  assert.match(out, /\*\*\* Add File: .*docs[\\/]b\.md/u);
+  assert.match(out, /\*\*\* Move to: .*new[\\/]name\.txt/u);
+  assert.match(out, /\*\*\* Delete File: .*tmp[\\/]c\.txt/u);
+  assert.equal(out.includes("*** Update File: src/a.js"), false, "相对路径不应原样留给客户端 cwd 解析");
+});
+
+test("apply_patch 无 root 时保持补丁文本不变", () => {
+  const patchText = "*** Begin Patch\n*** Update File: src/a.js\n@@\n+x\n*** End Patch";
+  const patch = buildClientCall("apply_patch", { patchText }, parseClientTools([patchTool])[0], {});
+  assert.equal(JSON.parse(patch.call.arguments).patch, patchText);
+});

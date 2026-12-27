@@ -2,11 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ChatUseCase } from "../src/capy/application/chat.mjs";
 import {
+  DEFAULT_THREAD_TTL_MS,
   ConversationRegistry,
   conversationKeyOf,
   derivedSeed,
+  findPrefixMismatch,
   hashMessages,
   lastUserText,
+  messageDigestsOf,
 } from "../src/capy/application/conversation.mjs";
 import { sniffToolPrefix } from "../src/capy/application/tool-sniff.mjs";
 import { PromptToolBridge } from "../src/capy/application/tools.mjs";
@@ -204,7 +207,7 @@ test("buildDeltaPrompt：包含新增 user / assistant 工具调用 / tool 结�
   assert.match(prompt, /\[assistant 发起了工具调用\] weather/);
   assert.match(prompt, /\[tool 结果\] tool_call_id=c1：晴/);
   assert.match(prompt, /\[user\] 那明天呢/);
-  assert.match(prompt, /请基于这些新消息继续/);
+  assert.doesNotMatch(prompt, /请基于这些新消息继续/);
 });
 
 test("ChatUseCase：同一会话第二次请求复用线程并只发送增量", async () => {
@@ -267,6 +270,145 @@ test("ChatUseCase：历史前缀变化时放弃复用并新建线程", async () 
   }, { modelId: "m", conversation: { sessionId: "s1" } }));
   assert.equal(calls.create.length, 2);
   assert.equal(calls.send.length, 0);
+});
+
+test("前缀哈希忽略 system/developer 变化，保留按消息摘要的差异位置诊断", () => {
+  const a = [
+    { role: "system", content: "Timeline plan: step 1" },
+    { role: "developer", content: "env A" },
+    { role: "user", content: "hi" },
+    { role: "assistant", content: "hello" },
+  ];
+  const b = [
+    { role: "system", content: "Timeline plan: step 2 (updated)" },
+    { role: "developer", content: "env B" },
+    { role: "user", content: "hi" },
+    { role: "assistant", content: "hello" },
+  ];
+  assert.equal(hashMessages(a), hashMessages(b));
+  assert.equal(DEFAULT_THREAD_TTL_MS, 6 * 60 * 60_000);
+  const digests = messageDigestsOf(a);
+  assert.equal(findPrefixMismatch(b, digests, 4), null);
+  const changed = [...b.slice(0, 3), { role: "assistant", content: "different" }];
+  assert.deepEqual(findPrefixMismatch(changed, digests, 4), { index: 3, role: "assistant" });
+  assert.equal(findPrefixMismatch(changed, undefined, 4), null);
+  assert.deepEqual(findPrefixMismatch(a.slice(0, 2), digests.slice(0, 4), 4), { index: 2, role: "length" });
+});
+
+test("ChatUseCase：DSH system 上下文每轮变化（Timeline/记忆快照）仍复用同一线程", async () => {
+  const { app, calls } = makeApp();
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  const { chat } = makeChat({ app, realtime: makeRealtime(), conversations });
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [{ role: "system", content: "Current Timeline plan: []" }, { role: "user", content: "hi" }],
+  }, { modelId: "m", conversation: { sessionId: "s-system" } }));
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [
+      { role: "system", content: "Current Timeline plan: [task-a active]" },
+      { role: "user", content: "hi" },
+      { role: "assistant", content: "ok" },
+      { role: "user", content: "continue please" },
+    ],
+  }, { modelId: "m", conversation: { sessionId: "s-system" } }));
+  assert.equal(calls.create.length, 1, "system 文本变动不应重开 jam");
+  assert.equal(calls.send.length, 1);
+  assert.equal(calls.send[0].jamId, "jam_1");
+  assert.equal(calls.send[0].input.text, "continue please");
+});
+
+test("previous_response_id 复用时线程状态探测与 device.ensure 并行发起", async () => {
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  const bound = conversations.bind("conv:k", {
+    jamId: "jam_par",
+    accountKey: "user_1@org_1",
+    orgId: "org_1",
+    modelId: "m",
+    targetKey: "",
+    useHeadless: true,
+    needsProbe: true,
+  });
+  let ensureDone = false;
+  let getJamStartedBeforeEnsureDone = false;
+  const app = {
+    async sessionJwt() { return "jwt" },
+    async getJam(jwt, orgId, jamId) {
+      getJamStartedBeforeEnsureDone = !ensureDone;
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      return { id: jamId, status: "idle" };
+    },
+    async sendMessage() { return { id: "m1", deduped: false } },
+  };
+  const chat = new ChatUseCase({
+    app,
+    publicApi: { async* streamThread() {} },
+    device: {
+      async ensure() { await new Promise((resolve) => setTimeout(resolve, 60)); ensureDone = true; return { id: "device_1" } },
+      async owns() { return true },
+    },
+    ids: makeIds(),
+    clock: { now: () => 1_700_000_000_000 },
+    tools: new PromptToolBridge(),
+    toolsEnabled: false,
+    realtime: makeRealtime(),
+    conversations,
+    reuseEnabled: true,
+  });
+  await collect(chat.stream(session, { model: "m", messages: [{ role: "user", content: "ping" }] }, { modelId: "m", reuseEntry: bound }));
+  assert.equal(ensureDone, true, "测试路径应实际调用了 device.ensure");
+  assert.equal(getJamStartedBeforeEnsureDone, true, "探测应在等待 device.ensure 完成前就发起");
+});
+
+test("previous_response_id 客户端误传全量历史时只发送增量部分，不重复贴历史", async () => {
+  const { app, calls } = makeApp();
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  const { chat } = makeChat({ app, realtime: makeRealtime(), conversations });
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "first" }],
+  }, { modelId: "m", conversation: { sessionId: "s-prid" }, responseId: "resp_full_1" }));
+  const entry = conversations.getResponse("resp_full_1");
+  assert.ok(entry);
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [
+      { role: "user", content: "first" },
+      { role: "assistant", content: "ok" },
+      { role: "user", content: "second-only-please" },
+    ],
+  }, { modelId: "m", conversation: { sessionId: "s-prid" }, reuseEntry: entry, responseId: "resp_full_2" }));
+  assert.equal(calls.create.length, 1);
+  assert.equal(calls.send[0].input.text, "second-only-please");
+});
+
+test("compaction 导致前缀失配且线程空闲时原地接续同一 jam（附上下文说明，不换线程）", async () => {
+  const { app, calls } = makeApp();
+  app.getJam = async (jwt, orgId, jamId) => ({ id: jamId, status: "idle" });
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  const { chat } = makeChat({ app, realtime: makeRealtime(), conversations });
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [
+      { role: "user", content: "q1" },
+      { role: "assistant", content: "a1" },
+      { role: "user", content: "q2" },
+      { role: "assistant", content: "a2" },
+    ],
+  }, { modelId: "m", conversation: { sessionId: "s-compact" } }));
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [
+      { role: "user", content: "[summary] 此前对话已摘要压缩" },
+      { role: "assistant", content: "明白" },
+      { role: "user", content: "brand-new-after-compact" },
+    ],
+  }, { modelId: "m", conversation: { sessionId: "s-compact" } }));
+  assert.equal(calls.create.length, 1, "compaction 失配不再新建 jam 重发全历史");
+  assert.equal(calls.send.length, 1);
+  assert.equal(calls.send[0].jamId, "jam_1");
+  assert.ok(calls.send[0].input.text.includes("brand-new-after-compact"));
+  assert.ok(calls.send[0].input.text.includes("已压缩或整理"));
 });
 
 test("ChatUseCase：lead 与子代理、嵌套子代理各自复用独立线程", async () => {
@@ -1106,4 +1248,84 @@ test("ChatUseCase：原生工具后流报错保留映射，重试复用同一线
   assert.equal(calls.create.length, 1);
   assert.equal(calls.send.length, 1);
   assert.equal(calls.send[0].jamId, "jam_1");
+});
+
+test("附件按消息归属投递：新建线程发送全部附件，复用线程只发送本轮新增消息的附件", async () => {
+  const { app, calls } = makeApp();
+  const realtime = makeRealtime();
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  const { chat } = makeChat({ app, realtime, conversations });
+  const oldFile = { fileId: "f_old", name: "old.png", mediaType: "image/png", sizeBytes: 4 };
+  const newFile = { fileId: "f_new", name: "new.png", mediaType: "image/png", sizeBytes: 5 };
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi [图片: old.png]" }],
+  }, {
+    modelId: "m",
+    conversation: { sessionId: "s1" },
+    fileEntries: [{ messageIndex: 0, file: oldFile }],
+  }));
+  assert.equal(calls.create.length, 1);
+  assert.deepEqual(calls.create[0].input.files, [oldFile], "新线程首条消息要带上全部附件");
+
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [
+      { role: "user", content: "hi [图片: old.png]" },
+      { role: "assistant", content: "ok" },
+      { role: "user", content: "again [图片: new.png]" },
+    ],
+  }, {
+    modelId: "m",
+    conversation: { sessionId: "s1" },
+    fileEntries: [{ messageIndex: 0, file: oldFile }, { messageIndex: 2, file: newFile }],
+  }));
+  assert.equal(calls.create.length, 1);
+  assert.equal(calls.send.length, 1);
+  assert.deepEqual(calls.send[0].input.files, [newFile], "复用线程只应投递本轮新增消息的附件");
+});
+
+test("附件按消息归属投递：复用线程本轮没有新附件时不传 files", async () => {
+  const { app, calls } = makeApp();
+  const realtime = makeRealtime();
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  const { chat } = makeChat({ app, realtime, conversations });
+  const oldFile = { fileId: "f_old", name: "old.png", mediaType: "image/png", sizeBytes: 4 };
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi [图片: old.png]" }],
+  }, { modelId: "m", conversation: { sessionId: "s1" }, fileEntries: [{ messageIndex: 0, file: oldFile }] }));
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [
+      { role: "user", content: "hi [图片: old.png]" },
+      { role: "assistant", content: "ok" },
+      { role: "user", content: "just text" },
+    ],
+  }, { modelId: "m", conversation: { sessionId: "s1" }, fileEntries: [{ messageIndex: 0, file: oldFile }] }));
+  assert.equal(calls.send.length, 1);
+  assert.equal(calls.send[0].input.files, undefined);
+});
+
+test("ChatUseCase：复用线程的新用户消息直接发原文，不再带 assistant 回声与列表包装", async () => {
+  const { app, calls } = makeApp();
+  const realtime = makeRealtime();
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  const { chat } = makeChat({ app, realtime, conversations });
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi" }],
+  }, { modelId: "m", conversation: { sessionId: "s1" } }));
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [
+      { role: "user", content: "hi" },
+      { role: "assistant", content: "上一轮很长的回答…" },
+      { role: "user", content: "again" },
+    ],
+  }, { modelId: "m", conversation: { sessionId: "s1" } }));
+  assert.equal(calls.create.length, 1);
+  assert.equal(calls.send.length, 1);
+  assert.equal(calls.send[0].input.text, "again");
+  assert.doesNotMatch(calls.send[0].input.text, /上一轮|\[user\]|发起了工具调用|CAPY/);
 });

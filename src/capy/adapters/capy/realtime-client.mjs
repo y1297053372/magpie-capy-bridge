@@ -3,12 +3,13 @@ import { CAPY_APP_ORIGIN, CAPY_REALTIME } from "./endpoints.mjs";
 import { UA } from "./client-version.mjs";
 
 const JAM_ONLY_TABLES = ["ledger", "machine", "machine_backing", "mobile_session"];
-const CONNECT_TIMEOUT_MS = 5000;
+const CONNECT_TIMEOUT_MS = 12000;
 const PING_INTERVAL_MS = 15000;
 const PONG_TIMEOUT_MS = 10000;
 const SETTLE_MS = 1500;
 const AUTH_RENEW_FALLBACK_MS = 45000;
-const UNAVAILABLE_BACKOFF_MS = 60000;
+const UNAVAILABLE_BACKOFF_MS = 8000;
+const MAX_UNAVAILABLE_BACKOFF_MS = 5 * 60_000;
 
 export class RealtimeUnavailableError extends Error {
   constructor(message, options = {}) {
@@ -196,6 +197,7 @@ function usageFromRecord(raw) {
   const inputTokens = num("inputTokens", "input_tokens", "promptTokens", "prompt_tokens");
   const outputTokens = num("outputTokens", "output_tokens", "completionTokens", "completion_tokens");
   const cacheReadTokens = num("cacheReadTokens", "cacheReadInputTokens", "cache_read_tokens", "cachedTokens");
+  const cacheWriteTokens = num("cacheWriteTokens", "cacheWriteInputTokens", "cache_creation_input_tokens", "cacheCreationInputTokens", "cache_write_tokens", "cacheWrite");
   const reasoningTokens = num("reasoningTokens", "reasoning_tokens");
   if (inputTokens === undefined && outputTokens === undefined)
     return null;
@@ -203,6 +205,7 @@ function usageFromRecord(raw) {
     ...inputTokens !== undefined ? { inputTokens } : {},
     ...outputTokens !== undefined ? { outputTokens } : {},
     ...cacheReadTokens !== undefined ? { cacheReadTokens } : {},
+    ...cacheWriteTokens !== undefined ? { cacheWriteTokens } : {},
     ...reasoningTokens !== undefined ? { reasoningTokens } : {}
   };
 }
@@ -216,6 +219,7 @@ export class RealtimeClient {
   settleMs;
   nativeToolSettleMs;
   unavailableUntil = 0;
+  consecutiveFailures = 0;
   constructor(options = {}) {
     this.WebSocketImpl = options.WebSocketImpl ?? globalThis.WebSocket;
     this.url = options.url ?? CAPY_REALTIME;
@@ -434,12 +438,16 @@ export class RealtimeClient {
       }, this.pingIntervalMs);
       pingTimer.unref?.();
     };
+    const markHealthy = () => {
+      this.unavailableUntil = 0;
+      this.consecutiveFailures = 0;
+    };
     const emitDelta = (text) => {
       if (!text || finalMessageSeen)
         return;
       emittedText += text;
       emitted = true;
-      this.unavailableUntil = 0;
+      markHealthy();
       push({ type: "delta", text });
     };
     const emitFinalText = (text) => {
@@ -453,7 +461,7 @@ export class RealtimeClient {
           return;
         emittedText = text;
         emitted = true;
-        this.unavailableUntil = 0;
+        markHealthy();
         push({ type: "delta", text: suffix });
         return;
       }
@@ -461,13 +469,13 @@ export class RealtimeClient {
         return;
       emittedText = text;
       emitted = true;
-      this.unavailableUntil = 0;
+      markHealthy();
       push({ type: "delta", text });
     };
     const emitReasoning = (text) => {
       if (!text || finalMessageSeen)
         return;
-      this.unavailableUntil = 0;
+      markHealthy();
       push({ type: "reasoning", text });
     };
     const handleDelta = (delta) => {
@@ -597,11 +605,12 @@ export class RealtimeClient {
           clearTimeout(pongTimer);
           pongTimer = null;
         }
+        markHealthy();
         return;
       }
       if (type === "subscribed") {
         subscribed = true;
-        this.unavailableUntil = 0;
+        markHealthy();
         try {
           onSubscribed?.();
         } catch {}
@@ -703,6 +712,9 @@ export class RealtimeClient {
   }
 
   noteUnavailable() {
-    this.unavailableUntil = Date.now() + UNAVAILABLE_BACKOFF_MS;
+    // 连续失败时指数退避（8s → 16s → 32s … 封顶 5 分钟），成功收到 pong/subscribed/数据即清零。
+    this.consecutiveFailures = Math.min(this.consecutiveFailures + 1, 16);
+    const delay = Math.min(UNAVAILABLE_BACKOFF_MS * 2 ** (this.consecutiveFailures - 1), MAX_UNAVAILABLE_BACKOFF_MS);
+    this.unavailableUntil = Date.now() + delay;
   }
 }

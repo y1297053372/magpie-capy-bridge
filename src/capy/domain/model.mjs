@@ -1,38 +1,11 @@
 import { CapyError } from "./errors.mjs";
-const FREE_MODEL_IDS = new Set([
-  "deepseek/deepseek-v4.1-flash-1214-ads",
-  "particle/particle-1",
-  "zai/glm-5.3-flash-ads",
-  "deepseek/deepseek-v4.1-flash-ads"
-]);
-const ADS_MODEL_IDS = new Set([
-  "deepseek/deepseek-v4.1-flash-1214-ads",
-  "zai/glm-5.3-flash-ads",
-  "deepseek/deepseek-v4.1-flash-ads"
-]);
-export const EXTRA_FREE_MODELS = [
-  {
-    id: "deepseek/deepseek-v4.1-flash-1214-ads",
-    name: "DeepSeek V4.1 Flash 1214 (Free with ads)",
-    reasoningModes: ["none", "low", "high", "max"]
-  },
-  {
-    id: "zai/glm-5.3-flash-ads",
-    name: "GLM-5.3-Flash (Free with ads)",
-    reasoningModes: ["low", "high", "max"]
-  },
-  {
-    id: "deepseek/deepseek-v4.1-flash-ads",
-    name: "DeepSeek V4.1 Flash (Free with ads)",
-    reasoningModes: ["none", "low", "high", "max"]
-  }
-];
-export function isFreeModel(id) {
-  return FREE_MODEL_IDS.has(String(id).trim());
-}
-export function isAdsModel(id) {
-  return ADS_MODEL_IDS.has(String(id).trim());
-}
+// 实时模型接口（/api/v1/models、/app/models）不提供多模态能力字段。
+// 这里只保留经过真实调用验证过的图片输入能力；未知模型一律按纯文本处理，不虚报。
+// 模型列表、名称、推理档、上下文/输出上限、免费标记全部来自实时接口，不在这里硬编码。
+const VERIFIED_INPUT_CAPABILITIES = {
+  "deepseek/deepseek-v4.1-flash-1214-ads": { image: true },
+  "deepseek/deepseek-v4.1-flash-ads": { image: true },
+};
 function vendorOf(id) {
   const slash = id.indexOf("/");
   return slash > 0 ? id.slice(0, slash) : "capy";
@@ -48,33 +21,83 @@ function normalizeModes(modes) {
   }
   return [...seen];
 }
-export function describeModel(raw, options) {
+function positive(value) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+export function describeModel(raw, options = {}) {
   const id = String(raw.id).trim();
   const name = String(raw.name ?? "").trim() || id;
-  const reasoningModes = normalizeModes(raw.reasoningModes);
+  const reasoningModes = normalizeModes(raw.reasoningModes ?? raw.efforts);
+  const verified = VERIFIED_INPUT_CAPABILITIES[id] ?? {};
+  const declared = raw.capabilities && typeof raw.capabilities === "object" ? raw.capabilities : {};
+  const image = typeof declared.image === "boolean" ? declared.image : (declared.input?.image ?? verified.image === true);
+  const pdf = typeof declared.pdf === "boolean" ? declared.pdf : (declared.input?.pdf ?? verified.pdf === true);
+  const attachment = typeof declared.attachment === "boolean" ? declared.attachment : image;
+  const contextLimit = positive(raw.contextLimit) ?? positive(raw.limits?.context);
+  const outputLimit = positive(raw.outputLimit) ?? positive(raw.limits?.output);
+  const free = typeof raw.free === "boolean" ? raw.free : String(raw.billing ?? "").trim().toLowerCase() === "free";
   return {
     id,
     name,
     vendor: vendorOf(id),
-    free: raw.free === true || isFreeModel(id),
-    ...(typeof raw.contextLimit === "number" && raw.contextLimit > 0 ? { contextLimit: raw.contextLimit } : {}),
-    ...(typeof raw.outputLimit === "number" && raw.outputLimit > 0 ? { outputLimit: raw.outputLimit } : {}),
+    free,
+    ...(raw.ads === true ? { ads: true } : {}),
+    ...(contextLimit ? { contextLimit } : {}),
+    ...(outputLimit ? { outputLimit } : {}),
     reasoningModes,
     capabilities: {
       text: true,
-      image: true,
-      pdf: true,
-      attachment: true,
-      tools: options.toolsEnabled
+      image,
+      pdf,
+      attachment,
+      tools: options.toolsEnabled === true
     }
   };
 }
-export function mergeCatalog(live, extras = EXTRA_FREE_MODELS) {
-  const seen = new Set(live.map((item) => item.id));
-  return [...live, ...extras.filter((item) => !seen.has(item.id))];
+// 合并实时来源（公共模型列表 + app 模型列表/路由免费发现）：
+// 同一 id 取并集：推理档并集、上下文/输出上限优先取 app 的 limits、免费/广告标记取并集，
+// app 独有的模型（如免费广告模型）追加到末尾。没有任何硬编码模型表兜底。
+export function mergeCatalog(live, extras = []) {
+  const byId = new Map();
+  for (const item of live ?? []) {
+    if (!item || typeof item.id !== "string" || !item.id.trim())
+      continue;
+    byId.set(item.id, { ...item });
+  }
+  for (const extra of extras ?? []) {
+    if (!extra || typeof extra.id !== "string" || !extra.id.trim())
+      continue;
+    const prev = byId.get(extra.id);
+    if (!prev) {
+      byId.set(extra.id, { ...extra });
+      continue;
+    }
+    const modes = normalizeModes([
+      ...(prev.reasoningModes ?? []),
+      ...(prev.efforts ?? []),
+      ...(extra.reasoningModes ?? []),
+      ...(extra.efforts ?? []),
+    ]);
+    const merged = { ...prev, ...extra };
+    if (prev.name)
+      merged.name = prev.name;
+    merged.reasoningModes = modes;
+    const contextLimit = positive(extra.contextLimit) ?? positive(extra.limits?.context) ?? positive(prev.contextLimit) ?? positive(prev.limits?.context);
+    const outputLimit = positive(extra.outputLimit) ?? positive(extra.limits?.output) ?? positive(prev.outputLimit) ?? positive(prev.limits?.output);
+    if (contextLimit)
+      merged.contextLimit = contextLimit;
+    if (outputLimit)
+      merged.outputLimit = outputLimit;
+    if (typeof prev.free === "boolean" || typeof extra.free === "boolean")
+      merged.free = prev.free === true || extra.free === true;
+    if (prev.ads === true || extra.ads === true)
+      merged.ads = true;
+    byId.set(extra.id, merged);
+  }
+  return [...byId.values()];
 }
 export function freeFirst(models) {
-  return [...models].sort((a, b) => Number(isFreeModel(b.id)) - Number(isFreeModel(a.id)));
+  return [...models].sort((a, b) => Number(b.free === true) - Number(a.free === true));
 }
 export function resolveModelId(requested, models) {
   const wanted = typeof requested === "string" ? requested.trim() : "";
