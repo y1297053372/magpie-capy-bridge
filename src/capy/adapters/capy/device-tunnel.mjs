@@ -13,6 +13,7 @@ import { CONTRACT_VERSION, DEVICE_TUNNEL } from "./endpoints.mjs";
 import { machineCapabilityOf, refusalFor, shouldWarnFull } from "./machine-capability.mjs";
 import { JamRootRegistry, confine, jamIdOf, resolveMachineRoot } from "./machine-path.mjs";
 import { CAPY_WORKTREE_INSTRUCTION_NOTICE, isCapyWorktreeFrameworkPath } from "../../application/framework-reads.mjs";
+import { matchCapyBootstrapProbe, runCapyBootstrapProbe } from "../../application/bootstrap-probes.mjs";
 import { mcpToolsOf, PROXY_TOOL_DEFINITION } from "../../application/tool-bridge.mjs";
 import { ConsoleLogger } from "../platform/console-logger.mjs";
 const HEADLESS_NAME = "magpie-headless";
@@ -1269,6 +1270,31 @@ export class HeadlessDevice {
           this.toolBridge?.recordInvocationResult?.(invocationId, envelope);
         this.respond(stream.streamId, 200, envelope);
         return;
+      }
+      // Capy harness 每轮开场固定发三条只读探测（.agents/skills、.claude/skills、git rev-parse
+      // --show-toplevel），命令里指向 Capy 临时 worktree，桥接后却落在 clientRoot，几乎必然失败。
+      // 精确识别这三种形状，按实际执行根本地给出同样语义的结果，避免每轮刷出无意义的 pwsh 卡片。
+      const probe = (handler === "bash" || handler === "shell")
+        ? matchCapyBootstrapProbe(params?.command, root)
+        : null;
+      if (probe) {
+        const clientRoot = this.toolBridge?.contextOf?.(jamId)?.clientRoot || "";
+        const effectiveRoot = clientRoot || root;
+        const probeResult = await runCapyBootstrapProbe(probe, { effectiveRoot, worktreeRoot: root });
+        if (probeResult) {
+          const envelope = ok(probeResult);
+          new ConsoleLogger("capy").event("bootstrap_probe_short_circuited", {
+            probe: probe.kind,
+            dir: probe.dir ?? "",
+            effectiveRoot,
+            redirected: Boolean(clientRoot),
+          });
+          const invocationId = typeof record.invocationId === "string" ? record.invocationId : "";
+          if (invocationId)
+            this.toolBridge?.recordInvocationResult?.(invocationId, envelope);
+          this.respond(stream.streamId, 200, envelope);
+          return;
+        }
       }
       // 把 DSH 客户端工具表作为 Capy 的 MCP server 暴露给云端模型：
       // 云端下发 mcp_sync 时直接回报 tools/list（不真的 spawn 进程）；模型调用 MCP 工具时

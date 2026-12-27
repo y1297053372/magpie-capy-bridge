@@ -3,6 +3,14 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 每个版本记录新增、修复与升级注意；历史条目保留当时名称。
 
+## 未发布
+
+- 修复 DSH `pwsh` 命令卡片的说明：`description` 改为从重定向后的真实命令合成（跳过 Capy 云端前置的 `__capy_co_author` git guard、取首个非空行、压空白、超长用省略号），不再显示 `__capy_co_author=…` 或从未被使用的 Capy worktree 路径；超时提示里的命令摘要同步清洗。
+- Capy 每轮开场的三条只读环境探测（`ls -1Ap '<worktree>/.agents/skills'`、`ls -1Ap '<worktree>/.claude/skills'`、`git -C '<worktree>' rev-parse --show-toplevel`）在设备隧道 `/v1/invocations` 入口本地短路：按重定向后的客户端目录返回真实结果（`ls` 目录列表或 `git` 退出码），记录 `bootstrap_probe_short_circuited`，不再每轮产生三张失败的 `pwsh` 卡片；普通命令照常走工具桥。
+- 新增可选 `MAGPIE_CAPY_STRIP_COAUTHOR_GUARD=1`（默认关）：剥离 Capy 前置的 git co-author guard，命令更干净，但经桥接执行的 `git commit` 不再自动追加 `Co-authored-by: capy-ai[bot]` 尾注。
+- 广告赞助模型的复用线程在发送新消息前先 `GET /app/orgs/{org}/jams/{jam}/ad` 预检一次线程广告（尽力而为、失败不阻断，只记 `thread_ad_preflight` 日志，不记录广告内容）；用于验证「客户端加载广告」能否避免上游的广告未加载拦截。
+- 识别 Capy 广告未加载拦截（`Ads pay for this free model… has not loaded them for your recent messages`）：映射为 `ads_not_loaded`（HTTP 403、不可重试）的中文提示，引导用官方 Capy 网页/桌面端打开该线程看到广告卡片，或改用非广告模型；不再以 502 触发 Magpie 对同一线程的自动重试。
+
 ## 0.5.0 — 2026-12-27
 
 **CapyBridge 定稿：新品牌与原生图标、动态工具桥、长会话/设备隧道稳定性、额度卡片可读性**
@@ -272,4 +280,3 @@
 - OpenAI 兼容层：`/models`、`/chat/completions`、原生 SSE 归一化、工具调用前缀嗅探与严格 JSON 信封、图片/PDF 附件上传、模型目录（62 条静态快照 + 2 条免费广告模型，免费仅按厂商声明）、余额/Token/无头设备额度窗口、错误码词表映射与 `x-magpie-sign-in` / `retry-after` 头。
 - 安全：附件 URL SSRF 防护（DNS/私网/端口/userinfo/逐跳重定向）、预签名上传独立约束、代理默认 fail-closed、日志与错误脱敏、路径约束防符号链接与 Windows UNC/设备路径逃逸、请求体 2MB 上限。
 - 参考源：`baiz329/magpie-capy-server`（MIT）协议实现转写；`miludeerforest/Capy2API` 仅作 Clerk 会话发现等协议行为参考；完整声明见 [NOTICE.md](./NOTICE.md)。
-

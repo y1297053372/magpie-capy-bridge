@@ -1,6 +1,6 @@
 import { accountKey } from "../domain/account.mjs";
 import { buildDeltaPrompt, buildPrompt, PROMPT_CHAR_LIMIT, textOfContent } from "../domain/chat.mjs";
-import { CapyError, isAccountSuspended } from "../domain/errors.mjs";
+import { CapyError, adsNotLoadedError, isAccountSuspended, isAdsNotLoadedMessage } from "../domain/errors.mjs";
 import { DeviceUseCase } from "./device.mjs";
 import { conversationKeyOf, findPrefixMismatch, hashMessages, lastUserText, messageDigestsOf } from "./conversation.mjs";
 import { PublicSseNormalizer } from "./stream.mjs";
@@ -132,6 +132,7 @@ export class ChatUseCase {
     };
     const account = accountKey(session);
     const modelId = run.modelId ?? request.model;
+    const adsModel = run.adsModel === true || /-ads$/iu.test(modelId);
     const realtimeClient = this.options.realtime;
     const realtimeAvailable = Boolean(realtimeClient)
       && (typeof realtimeClient.isAvailable !== "function" || realtimeClient.isAvailable());
@@ -701,6 +702,11 @@ export class ChatUseCase {
       } else {
         nativeToolGuard?.unblock(entry.jamId);
       }
+      // 广告赞助模型的免费额度要求客户端“加载”线程广告。复用线程发新消息前先按官方客户端
+      // 同样的方式 GET 一次线程广告（/jams/{jam}/ad），尽力而为：失败不阻断发送，只记日志。
+      // 目的：避免官方客户端未打开该线程时，上游以「广告未加载」502 拦截最近的消息。
+      if (adsModel)
+        await this.preflightThreadAd(session, jwt, entry.jamId, run.signal);
       try {
         await this.options.app.sendMessage(jwt, session.orgId, entry.jamId, {
           text: prompt,
@@ -1427,6 +1433,24 @@ export class ChatUseCase {
     }
     return new CapyError("upstream_error", "Capy 线程失败，但没有返回错误详情");
   }
+  // 读取线程广告（广告赞助模型的展示凭据），对应官方客户端打开线程时的 GET /ad。
+  // 只用于广告模型的复用线程预检；结果只记是否成功与字段数，不记录广告内容。
+  async preflightThreadAd(session, jwt, jamId, signal) {
+    const app = this.options.app;
+    if (!app || typeof app.getThreadAd !== "function")
+      return null;
+    try {
+      const ad = await app.getThreadAd(jwt, session.orgId, jamId, signal, session.clientId);
+      const fields = ad && typeof ad === "object" && !Array.isArray(ad) ? Object.keys(ad).length : 0;
+      this.options.logger?.event?.("thread_ad_preflight", { jamId, ok: true, fields });
+      return ad;
+    } catch (error) {
+      if (isAbort(error))
+        throw error;
+      this.options.logger?.event?.("thread_ad_preflight", { jamId, ok: false, error: errorMessage(error).slice(0, 200) });
+      return null;
+    }
+  }
   async cancel(session, jamId) {
     try {
       this.options.toolBridge?.cancel(jamId);
@@ -1507,6 +1531,8 @@ function isEmptyReplyError(error) {
   return /empty reply|answered nothing|empty[_-]?(?:turn|reply)/iu.test(parts.join(" "));
 }
 function mapJamError(code, message) {
+  if (isAdsNotLoadedMessage(message))
+    return adsNotLoadedError();
   if (code === "region_unsupported")
     return new CapyError("region_unsupported", message, { detail: code });
   if (code === "unauthorized")

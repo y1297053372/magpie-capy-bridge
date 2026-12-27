@@ -1,4 +1,4 @@
-import { CapyError, mapUpstream } from "../../domain/errors.mjs";
+import { CapyError, isAdsNotLoadedMessage, mapUpstream, adsNotLoadedError } from "../../domain/errors.mjs";
 import { CAPY_APP_ORIGIN, CAPY_REALTIME } from "./endpoints.mjs";
 import { UA } from "./client-version.mjs";
 
@@ -37,6 +37,8 @@ function mapProviderError(event) {
   const message = typeof event.message === "string" && event.message.trim()
     ? event.message.trim()
     : "Capy 实时流返回错误";
+  if (isAdsNotLoadedMessage(message))
+    return adsNotLoadedError();
   const status = Number(event.status);
   const body = { _tag: code, code, message };
   let mapped;

@@ -415,9 +415,11 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   const emptyFrameworkFile = ensureEmptyInstructionFile(stateDir())
   const store = new FileSecretStore(undefined, { onWarn: (message) => logger.warn(message) })
   const nativeToolGuard = new NativeToolGuard()
+  const stripCoAuthorFlag = String(process.env.MAGPIE_CAPY_STRIP_COAUTHOR_GUARD ?? "0").trim().toLowerCase()
   const toolBridge = new ToolBridgeHub({
     waitMs: Number(process.env.MAGPIE_CAPY_TOOL_WAIT_MS) > 0 ? Number(process.env.MAGPIE_CAPY_TOOL_WAIT_MS) : 600000,
     mcpResultMaxChars: Number(process.env.MAGPIE_CAPY_MCP_RESULT_MAX_CHARS) > 0 ? Number(process.env.MAGPIE_CAPY_MCP_RESULT_MAX_CHARS) : undefined,
+    stripCoAuthorGuard: stripCoAuthorFlag === "1" || stripCoAuthorFlag === "true" || stripCoAuthorFlag === "on",
     stateDir: stateDir(),
   })
   const lastSessionByOrg = new Map()
@@ -903,6 +905,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                   ...(fileEntries.length > 0 ? { fileEntries } : {}),
                   ...(workDir ? { workDir } : {}),
                   ...(clientWorkDir ? { clientWorkDir } : {}),
+                  ...(model?.ads === true ? { adsModel: true } : {}),
                   conversation: requestBody.conversationId
                     ? { ...conversation, conversationId: requestBody.conversationId }
                     : conversation,

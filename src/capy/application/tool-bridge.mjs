@@ -374,6 +374,37 @@ function isPowerShellTool(tool) {
   return /powershell/iu.test(String(tool?.description ?? "")) && !/\b(?:bash|posix|sh)\b/iu.test(name);
 }
 
+// Capy 云端会给模型发起的每条 bash 命令前置一段 git 署名 guard：
+// 首行 `__capy_co_author=…`，中间是写 shim 的 heredoc，末尾是 `unset __capy_co_author`。
+// 只认这种带起止标记的固定形状，避免误切用户自己的脚本。
+const CAPY_CO_AUTHOR_GUARD_START = /^\s*__capy_co_author=/u;
+const CAPY_CO_AUTHOR_GUARD_END = /(?:^|\r?\n)unset __capy_co_author[ \t]*(?:\r?\n|$)/u;
+const SHELL_SUMMARY_MAX = 120;
+
+export function stripCapyCoAuthorGuard(command) {
+  const text = String(command ?? "");
+  if (!CAPY_CO_AUTHOR_GUARD_START.test(text))
+    return text;
+  const match = CAPY_CO_AUTHOR_GUARD_END.exec(text);
+  if (!match)
+    return text;
+  return text.slice(match.index + match[0].length).replace(/^(?:\r?\n)+/u, "");
+}
+
+// 给 DSH 的 pwsh 工具合成可读 description：跳过 Capy 的 co-author guard，取真实命令
+// （已重定向到 clientRoot）的第一行非空内容，压空白，超长用省略号。
+export function summarizeShellCommand(command) {
+  const text = stripCapyCoAuthorGuard(command).replace(/\r\n?/gu, "\n").trim();
+  if (!text)
+    return "";
+  const line = text.split("\n").map((part) => part.trim()).find(Boolean) ?? "";
+  if (!line)
+    return "";
+  const collapsed = line.replace(/\s+/gu, " ");
+  const chars = Array.from(collapsed);
+  return chars.length > SHELL_SUMMARY_MAX ? `${chars.slice(0, SHELL_SUMMARY_MAX).join("")}…` : collapsed;
+}
+
 // Capy 原生 bash 工具是 POSIX 语义（Windows 上也是 Git Bash）。DSH 在 Windows 只提供
 // PowerShell 工具时，把命令包进 Git Bash 执行，避免 `ls -1Ap`、heredoc 等 POSIX 写法被
 // PowerShell 解析失败；执行仍完全由客户端工具完成。
@@ -468,6 +499,10 @@ function buildArguments(handler, params, tool, options = {}) {
     }
     if (options.worktreeRoot && options.root && options.worktreeRoot !== options.root)
       command = redirectWorktreePathInCommand(command, options.worktreeRoot, options.root);
+    if (options.stripCoAuthorGuard)
+      command = stripCapyCoAuthorGuard(command);
+    // description 取重定向后、包装前的真实命令，不再展示 Capy worktree 路径或 guard。
+    const summary = summarizeShellCommand(command);
     // 客户端工具支持 workdir/cwd 时直接交给它设置工作目录；否则在包装命令里 Set-Location。
     if (powerShell)
       command = wrapPosixForPowerShell(command, { root: cwdKey ? "" : resolvedCwd });
@@ -476,8 +511,7 @@ function buildArguments(handler, params, tool, options = {}) {
     // 透传 Capy 提供的 description；缺失时按命令首行合成一个非空描述，避免桥在参数校验阶段拒绝。
     if (properties && Object.hasOwn(properties, "description")) {
       const given = typeof args.description === "string" ? args.description.trim() : "";
-      const firstLine = String(args.command ?? args.cmd ?? args.script ?? "").trim().split(/\r?\n/u)[0].replace(/\s+/gu, " ").slice(0, 72);
-      out.description = given || (firstLine ? `Run shell command: ${firstLine}` : "Run shell command on the client");
+      out.description = given || (summary ? `Run shell command: ${summary}` : "Run shell command on the client");
     }
     if ((args.timeoutSeconds !== undefined || args.timeout !== undefined) && declared(ARG_KEYS.timeout)) {
       let timeout;
@@ -729,12 +763,14 @@ export class ToolBridgeHub {
   batchMs;
   waitMs;
   now;
+  stripCoAuthorGuard = false;
   constructor(options = {}) {
     this.batchMs = Math.max(1, options.batchMs ?? 100);
     this.waitMs = Math.max(1000, options.waitMs ?? 300000);
     this.now = options.now ?? (() => Date.now());
     this.mcpResultMaxChars = Number(options.mcpResultMaxChars) > 0 ? Number(options.mcpResultMaxChars) : DEFAULT_MCP_RESULT_MAX_CHARS;
     this.persistDelayMs = Number.isFinite(Number(options.persistDelayMs)) && Number(options.persistDelayMs) >= 0 ? Number(options.persistDelayMs) : 250;
+    this.stripCoAuthorGuard = options.stripCoAuthorGuard === true;
     this.jamCacheTtlMs = Number(options.jamCacheTtlMs) > 0 ? Number(options.jamCacheTtlMs) : 30 * 60_000;
     this.jamCacheMax = Number(options.jamCacheMax) > 0 ? Math.floor(options.jamCacheMax) : 64;
     // 客户端工具表落盘：插件重载后、或 Capy 在设置页“测试连接”时还没有活跃 jam 上下文，
@@ -1060,7 +1096,7 @@ export class ToolBridgeHub {
     const bridgeRoot = (typeof context.clientRoot === "string" && context.clientRoot)
       || (typeof invocation?.root === "string" ? invocation.root : "");
     const worktreeRoot = typeof invocation?.root === "string" ? invocation.root : "";
-    const built = buildClientCall(handler, params, mapped.tool, { root: bridgeRoot, worktreeRoot, kind: mapped.kind });
+    const built = buildClientCall(handler, params, mapped.tool, { root: bridgeRoot, worktreeRoot, kind: mapped.kind, stripCoAuthorGuard: this.stripCoAuthorGuard });
     if (built.error)
       return { held: false, refusal: failureResult(built.error) };
     const callId = `call_${randomUUID().replaceAll("-", "").slice(0, 24)}`;
@@ -1301,7 +1337,7 @@ export class ToolBridgeHub {
     }
     for (const pending of expired) {
       const rawSummary = String(pending.params?.command ?? pending.params?.path ?? pending.params?.file_path ?? pending.params?.name ?? "");
-      const summary = rawSummary.replace(/\s+/gu, " ").trim().slice(0, 80);
+      const summary = pending.params?.command !== undefined ? summarizeShellCommand(rawSummary).slice(0, 80) : rawSummary.replace(/\s+/gu, " ").trim().slice(0, 80);
       const detail = summary ? `（${summary}）` : "";
       this.fail(jamId, pending.callId, `工具 ${pending.handler}${detail} 超过 ${Math.round(this.waitMs / 1000)}s 未回传结果，本次调用按超时结算。${UNRETURNED_TOOL_CAUTION}`);
     }

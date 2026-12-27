@@ -1,6 +1,6 @@
 import os from "node:os";
 import { randomUUID } from "node:crypto";
-import { ACCOUNT_SUSPENDED_TAG, CapyError, isAccountSuspended, mapUpstream } from "../../domain/errors.mjs";
+import { ACCOUNT_SUSPENDED_TAG, CapyError, adsNotLoadedError, isAccountSuspended, isAdsNotLoadedMessage, mapUpstream } from "../../domain/errors.mjs";
 import { MAX_429_RETRIES, parseRetryAfterMs, requestJson } from "../platform/http.mjs";
 import { ClerkClient } from "./clerk-client.mjs";
 import { createDesktopVersionProbe, desktopUserAgent } from "./client-version.mjs";
@@ -421,6 +421,12 @@ export class CapyAppClient {
     return Number.isFinite(used) && used >= 0 ? { usedTokens: used, windowTokens: Number(body?.windowTokens) || undefined, compactAtTokens: Number(body?.compactAtTokens) || undefined } : null;
   }
 
+  // 读取线程广告（官方客户端打开线程时展示的广告凭据）。仅广告模型调用；失败由调用方决定是否忽略。
+  async getThreadAd(jwt, orgId, jamId, signal, clientId = "") {
+    const body = await this.json(jwt, `/orgs/${encodeURIComponent(orgId)}/jams/${encodeURIComponent(jamId)}/ad`, { method: "GET", ...signal ? { signal } : {} }, {}, { maxRetries: 0 }, clientId);
+    return body && typeof body === "object" && !Array.isArray(body) ? body : null;
+  }
+
   async deleteJams(jwt, orgId, jamIds, signal, clientId = "") {
     const ids = (Array.isArray(jamIds) ? jamIds : [jamIds]).map(String).filter(Boolean);
     if (!ids.length)
@@ -525,6 +531,8 @@ function frameError(frame) {
   const message = typeof frame.message === "string" && frame.message.trim()
     ? frame.message.trim()
     : `Capy 线程详情返回错误：${code || "unknown"}`;
+  if (isAdsNotLoadedMessage(message))
+    return adsNotLoadedError();
   const status = frameStatus(code);
   if (status === 0) {
     return new CapyError("upstream_error", message, {

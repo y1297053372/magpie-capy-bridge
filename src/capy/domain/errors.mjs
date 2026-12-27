@@ -8,6 +8,7 @@ const STATUS = {
   session_expired: 401,
   insufficient_quota: 402,
   region_unsupported: 403,
+  ads_not_loaded: 403,
   device_pair_failed: 403,
   rate_limited: 429,
   upstream_unavailable: 503,
@@ -32,6 +33,7 @@ const PUBLIC_CODES = new Set([
   "concurrency_conflict",
   "rate_limited",
   "region_unsupported",
+  "ads_not_loaded",
   "upstream_unavailable",
   "upstream_timeout",
   "upstream_error",
@@ -55,6 +57,7 @@ const PUBLIC_STATUS = {
   not_found: 502,
   insufficient_quota: 402,
   region_unsupported: 403,
+  ads_not_loaded: 403,
   device_pair_failed: 403
 };
 
@@ -95,10 +98,28 @@ export function isAuthError(value) {
   return isCapyError(value) && (value.kind === "sign_in_required" || value.kind === "session_expired");
 }
 
+export const ADS_NOT_LOADED_DETAIL = "ads_not_loaded";
+export const ADS_NOT_LOADED_MESSAGE = "Capy 广告模型被上游拦截（广告未加载）：请用官方 Capy 网页或桌面端打开这条线程并看到广告卡片后再试，或改用非广告模型（如 particle/particle-1）。";
+const ADS_NOT_LOADED_PATTERN = /ads pay for this free model|has not loaded them for your recent messages/iu;
+
+export function isAdsNotLoadedMessage(text) {
+  return ADS_NOT_LOADED_PATTERN.test(String(text ?? ""));
+}
+
+export function isAdsNotLoadedError(value) {
+  return isCapyError(value) && value.kind === "ads_not_loaded";
+}
+
+export function adsNotLoadedError() {
+  return new CapyError("ads_not_loaded", ADS_NOT_LOADED_MESSAGE, { detail: ADS_NOT_LOADED_DETAIL });
+}
+
 export function mapUpstream(status, body, fallback = "", retryAfterMs) {
   const tag = tagOf(body);
   const code = codeOf(body);
   const message = messageOf(body) || fallback || `Capy upstream error (HTTP ${status})`;
+  if (isAdsNotLoadedMessage(message))
+    return adsNotLoadedError();
   if (tag === ACCOUNT_SUSPENDED_TAG || code === ACCOUNT_SUSPENDED_TAG || code === "AccountSuspended") {
     return accountSuspendedError();
   }
