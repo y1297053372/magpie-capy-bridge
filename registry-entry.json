@@ -5,7 +5,7 @@
     "capy"
   ],
   "summary": {
-    "en": "Community-enhanced Capy provider for magpie: Capy 1214-ads, dynamic free-model discovery, desktop 0.14.0 alignment, real context usage, multi-turn tool fixes, and same-proxy WebSockets.",
-    "zh": "Capy 社区增强插件：支持 1214-ads 与动态免费模型发现、桌面 0.14.0 对齐、真实上下文用量、多轮工具链修复与 WebSocket 同代理出口。"
+    "en": "CapyBridge — community Capy provider for Magpie: 1214-ads & dynamic free-model discovery, native tool bridge + capy_bridge_call proxy, realtime thread reuse, self-healing device tunnel, readable quota cards (DSH-first).",
+    "zh": "CapyBridge（Capy 社区增强插件）：1214-ads 与动态免费模型发现、原生工具桥 + capy_bridge_call 动态代理、线程复用与 compaction 接续、设备隧道自愈、可读额度卡片，DSH 优先。"
   }
 }

@@ -1,7 +1,7 @@
 {
   "name": "magpie-capy-plus",
-  "version": "0.4.2",
-  "description": "Original community bridge plugin for Magpie: exposes Capy models to OpenAI-compatible agents (DSH-first), with native tool bridging, image read-back, thread reuse and proxy-aware transport.",
+  "version": "0.5.0",
+  "description": "CapyBridge — community Magpie provider plugin for Capy AI: free models, native tool bridging, dynamic tool proxy, thread reuse and resilient transport (DSH-first).",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",

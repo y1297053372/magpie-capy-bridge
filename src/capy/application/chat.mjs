@@ -174,7 +174,7 @@ export class ChatUseCase {
     const toolChoiceHint = nativeBridgePrimary && this.options.toolsEnabled ? toolChoiceDirective(request.toolChoice) : "";
     const responseDirective = typeof request.responseDirective === "string" ? request.responseDirective.trim() : "";
     const bridgeClientRoot = typeof run.clientWorkDir === "string" ? run.clientWorkDir.trim() : "";
-    // Capy 云端的环境说明仍会写它自己的临时 worktree 根目录；而桥接后的命令/相对路径按 0.4.2 起
+    // Capy 云端的环境说明仍会写它自己的临时 worktree 根目录；而桥接后的命令/相对路径按 0.5.0 起
     // 对齐到 DSH 客户端目录。实测模型发现 `pwd` 与环境说明不一致后会反复探测，这里直接说明事实。
     const cwdNote = bridgeClientRoot
       ? `工作目录说明：本会话的命令和文件相对路径实际以 ${bridgeClientRoot} 为根（DSH 客户端工作目录）；Capy 环境说明里若出现临时 worktree 根目录，桥接执行时已重定向到该目录。`

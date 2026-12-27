@@ -3,52 +3,52 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 每个版本记录新增、修复与升级注意；历史条目保留当时名称。
 
-## 0.4.2 — 2026-12-26
+## 0.5.0 — 2026-12-27
 
-**品牌独立、模板残留清理，以及 DSH 长会话/大图/并行工具链的一批修复（PR #2）**
+**CapyBridge 定稿：新品牌与原生图标、动态工具桥、长会话/设备隧道稳定性、额度卡片可读性**
 
-- 更名与换标：显示名改为「豚桥 CapyBridge 社区版」，启用原创「桥拱 + 加号」SVG 图标；不再沿用上游的「Capy Desktop 助手」与橙色 C。provider id `capy`、环境变量与协议头保持兼容。
-- 清理 28 个上游模板孤儿模块、对应模板测试、examples、模板脚手架/评分/发布脚本与无关大文档；包发布面收缩为运行时与许可证/README/CHANGELOG/internals；新增本项目自己的轻量门禁。
-- 修复 Capy 原生 `read` 读图片被映射到纯文本 read 的问题：命中 png/jpg/jpeg/webp/gif 且客户端声明 `read_image` 时改走 DSH `read_image`，并把回传图片还原成 Capy `kind:"media"` 结果。
-- 修复设备隧道响应体单帧超过 64KB 导致大图/长输出被 Capy 服务端判协议违规（模型侧 machine server 404）：按 65536 字节分帧。
+> 升级提示：`provider id` 仍为 `capy`，环境变量、协议头与状态目录不变。显示名/图标已改为 Capy 原生形态；Magpie 侧自定义的模型显示名保存在 `settings.json`，不受影响。
+
+### 品牌与界面
+
+- 插件名改为 `CapyBridge`，供应商卡片显示名改为 `Capy`；图标改用 Capy 桌面端原生 `resources/icon.png`（512×512 PNG，内嵌 PNG data URI），替换临时自绘的「桥拱 + 加号」SVG。`magpie.icon` 与 `index.mjs` 的 `ICON` 保持一致。
+- 额度卡片可读性：Capy 对纯免费/广告模型账号的 `/usage/balance` 返回全空金额字段（实测 `remainingDollars:null, grantedDollars:null, usedDollars:null`），旧版画成「余额 100% (余额未知)」像余额耗尽；改为 `used:0` + `未返回余额 · 免费模型可用`（仍保留可路由窗口）。「无头设备」未连接不再显示「无头设备 100%」，固定 `used:0` + `aside:true`，只用文本显示「已连接 · 设备名 / 未连接（点击对话后自动连接）」。
+- `Token` 额度窗口显示统计起点与缓存读写（实测 `from=2026-12-01`，显示如 `自 12/01 输入 183.3M（缓存读 168.2M / 写 202.4k） / 输出 1.1M tokens`）；`resetsAt` 统一 ISO，`aside` 窗口不写 `amount`/`limit`。
+
+### 工具桥与提示词
+
+- 原生工具桥主轨（默认 `MAGPIE_CAPY_NATIVE_TOOL_BRIDGE=1`）：让 Capy 直接使用它自己的原生工具（`read`/`bash`/`write`/`edit`/`apply_patch` 等），由设备隧道 `/v1/invocations` → `ToolBridgeHub.hold()` 映射成客户端（DSH 等）工具调用，结果再经 `settle()` 整形回 Capy 原生信封；不再把客户端工具表以 JSON 信封提示词注入。`0` 可回退旧 JSON 信封模式。Windows 上只有 PowerShell 工具时 `bash` 自动包进 Git Bash 并映射 `workdir`/`timeoutMs`。
+- 动态工具代理：`mcp_sync` 常驻投影桥接代理 `capy_bridge_call`（支持 `describe:true` 查参数与按名执行任意当前 DSH 工具）。Capy 云端只在新 run 开局同步一次 MCP 工具表，BCDP lazy 解锁或 `load_tools` 中途装载的新工具默认进不去；现在模型可在会话中途经代理调用新工具，不再卡在反复 `bcdp_help` 的死循环。
+- 新工具通知：`mcp_sync` 记录已报告工具名；每次 `settle` 回传非媒体结果时把新解锁/装载的工具名一次性附在结果末尾（最多 40 个名字 + 总数）。`newToolsNotice` 的 `capy_bridge_call` 提示同时注明在 Capy 工具面板里通常显示为 `tools.dsh.capyBridgeCall`。
+- 工作目录对齐：工具桥默认根目录优先取 DSH 会话目录 `clientRoot`（从工作目录快照精确提取，`x-magpie-work-dir` 兜底）；Capy 临时 worktree（`/.capy/worktrees/<jam>`）的绝对路径在 bash 命令、`cwd`/`workdir` 与 `apply_patch` 补丁路径中重定向到 `clientRoot`；绝对路径与显式 cwd 不覆盖。新建线程的 `promptInstruction` 与复用线程的增量提示都附「工作目录说明」，告诉模型实际执行根是 `clientRoot`、Capy 环境说明里的临时 worktree 根已被重定向。
+- `mcp_sync` 工具表按 jam 隔离回退（当前 jam 上下文 → 该 jam 缓存 → 其他活跃上下文 → 最近/落盘快照），并发会话不再互相串表；`client-tools.json` 防抖异步落盘，日志 `mcp_sync_bridged` 带 `toolsSource`/`cacheAgeSec`/计数。`mcp_call` 回传文本默认上限 120000 字符（`MAGPIE_CAPY_MCP_RESULT_MAX_CHARS`），超出保留头尾并标注省略。
+- 工具桥挂起调用被失败/超时/关闭结算时，统一附加「命令可能已在客户端本地继续运行，不要盲目原样重试，先检查文件或进程」；自动超时改为按各挂起调用的截止时间分别判断，部分超时只结算到期项，其余并行工具继续等待；工具等待总超时 `MAGPIE_CAPY_TOOL_WAIT_MS` 默认 10 分钟可调。
+- 原生工具 `read` 命中图片（`.png/.jpg/.jpeg/.webp/.gif`）且客户端声明 `read_image` 时改走 DSH `read_image`；DSH 回传的合成图片消息不当作附件上传，而是还原为 Capy `kind:"media"`（`mediaKind:"image"`、`bytes` base64），模型能真正看到图片。
+- 主轨 `tool_choice`：`required` 与指定工具名向提示词追加简短约束并在流结束时校验（只返回文本报 `invalid_request`）；`none` 禁止调用；指定工具名时桥拒绝其他工具。
+- 请求参数不再静默丢弃：`max_tokens`/`max_completion_tokens`/`max_output_tokens` 做本地近似输出上限（`finish_reason:"length"` / Responses `incomplete`）；`stop` 本地跨分片截断；`response_format` 支持 JSON 输出；非默认采样参数（`temperature`/`top_p`/`n>1`）返回 400。
+- 附件不再每轮重复上传：按内容 sha256 做 30 分钟/256 条 LRU 上传去重；新线程带全部附件，复用线程只挂本轮新增消息的附件。usage 补齐 `cache_write_tokens` 与 `reasoning_tokens`。
+- 精简发给 Capy 的提示词：角色标签改为 `[CAPY USER#8位nonce]` 紧凑格式（去 UUID 重复与 `CONVERSATION` 标记）；复用线程新用户消息直接发原文；主轨未映射工具阻断语与 hold 拒绝语更短；前缀哈希不纳入 `system`/`developer` 消息。
+
+### 长会话、线程复用与连接稳定性
+
+- 线程复用 TTL 从 30 分钟延长到 6 小时（`MAGPIE_CAPY_THREAD_TTL_MS`），状态探测间隔放宽到 5 分钟，`previous_response_id` 的探测与 `device.ensure`/会话锁并行；`/responses` + `previous_response_id` 在客户端传全量历史时只发增量。
+- Compaction 原地接续：DSH 压缩/裁剪历史导致前缀失配且线程空闲、无待回填挂起工具时，保留原 jam、只发最新用户回合并前置「客户端已压缩整理上下文」说明（`MAGPIE_CAPY_REUSE_ON_COMPACTION=0` 可关闭）。
+- 修复 compaction 对账把真实用户问题截掉的缺陷（实测 `session-d25f57bf` 第 2 轮「bcdp浏览器可以正常使用吗」被答成上一轮自检完成总结）：原先用 `findLastIndex(role==="user")` 只取最后一条，而 DSH 会在真实问题后追加 time-context、MNEMON 记忆等合成 user 快照，只把记忆快照发给 Capy；现改为取末尾连续整块 user 消息（真实问题 + 快照）。
 - 修复 `recoverStaleHeldTool` 被 `entry.busy` 守卫堵死导致重载后持续 503；修复并行工具调用后到被误 fail；前缀哈希忽略 DSH 图片降采样/卸载占位，线程复用不再反复换 jam。
+- 设备隧道：修复建连后断线不再自动重连的缺陷（`close` 处理器在 `readyResolve` 已清空时提前 return，跳过 `scheduleReconnect()`）：此后按 2s→4s→8s→16s→30s 退避重连，并记录 `capy device tunnel closed` / `device_tunnel_reconnected`。另加心跳自检：25 秒收不到云端任何控制帧主动关闭重连，防代理静默断开造成 TCP 半开。
+- 设备离线看门狗：Capy 判定设备掉线后把线程挂起、realtime 既无事件也无 `turn-end`/`run-end`（实测挂 11 分钟到用户取消、网关记 499）；设备确认离线且实时流静默超过 30 秒（`MAGPIE_CAPY_DEVICE_OFFLINE_GRACE_MS` 可调）后插件以明确错误结束本次请求并中断云端挂起线程；设备在线或模型回复慢不误判。
+- 修复设备隧道响应体单帧超过 64KB 被 Capy 服务端判协议违规（大图/长输出 404）：按 65536 字节分帧。
 - 去掉插件自带的 200 条 messages 上限；请求体上限从 2MiB 放宽到默认 64MiB（`MAGPIE_CAPY_MAX_REQUEST_MB` 可调）。
-- 修复主轨未桥接原生工具不计入熔断导致反复重试/30s 挂起；`parallel_tool_calls` 现被两协议正确解析；工具参数上限学习只认明确错误文本，不再把成功输出里的普通文字当约束。
-- 修复动态发现的免费模型只在列表可见、实际请求仍按静态快照解析的问题；app 明确收费/byok 的模型不再被 routing 或静态兜底洗白成免费。
-- 防封加固：Retry-After 超过客户端等待上限时直接返回 429 不再截断后提前重发；threadState 不再把 429/401/403 吞成 busy 重试 10 次；直连附件恢复 DNS 解析校验；脱敏规则补 X-Api-Key/AWS 等环境变量与 Windows 用户路径，machine_audit 记录先脱敏；新铸造 API key 标签改为 CapyBridge。
-- 浏览器登录继承同一代理（Chromium `--proxy-server`），登录页与 API/WS 不再出现出口 IP 跳变。
-- 统一客户端画像：版本探测成功后同步更新所有 HTTP/Clerk/公共 API/realtime/设备隧道的 UA 与 clientVersion，避免同进程多版本分裂。
-- DSH 独有工具（glob/grep/todo/skill/web_search 等）优先走已注册的 `dsh__*` 原生 MCP 工具；仅当 MCP 尚未注册/不可用时才退回客户端工具 JSON 信封；未桥接原生工具仍会触发熔断。
-- MCP 原生化第一步：设备隧道实现 `mcp_sync`，把 DSH 客户端工具表投影成 MCP `tools/list`（name/description/inputSchema）回报给 Capy；`mcp_call` 兼容 `serverKey` 前缀命名并映射回 DSH 同名工具，DSH 工具可像 Capy 原生 MCP 工具一样被模型调用（需在 Capy 项目 MCP 设置中登记一个 server 条目触发云端下发）。
-- 模型能力改为按已验证元数据声明：1214 声明图片与 1M 上下文、PDF 不再虚报；未知模型默认 128K 上下文、不假装多模态。
-- 模型目录改为完全实时获取：删除 62 条静态模型快照与硬编码免费/能力表，公共 `/api/v1/models`（billing/reasoningModes）与登录后的 `/app/models`（efforts/limits/pricing/ads）合并并叠加 routing 免费发现；免费只按实时 `billing === "Free"` 或 app 一方零消耗定价判定，app 明确收费/byok 的模型不再被洗白；最近一次成功目录落盘 `model-catalog.json` 仅作未登录初始声明与接口临时不可用兜底；仅保留两个实测支持图片的模型能力标记，其余按纯文本。
-- 主轨 `tool_choice`：`required` 与指定工具名向提示词追加简短约束，并在流结束时校验（只返回文本则以 `invalid_request` 报错）；`none` 禁止调用；指定工具名时桥拒绝其他工具。
-- 请求参数不再静默丢弃：`max_tokens`/`max_completion_tokens`/`max_output_tokens` 做本地近似输出上限（`finish_reason: "length"` / Responses `incomplete`）；`stop` 本地跨分片截断；`response_format` 的 `json_object`/`json_schema` 转提示词约束；`n>1`/`logprobs`/`logit_bias`/`seed`/非默认采样参数明确 400。
-- 附件不再每轮重复上传：按内容 sha256 做 30 分钟/256 条 LRU 上传去重；新线程带全部附件，复用线程只把本轮新增消息的附件挂到 `sendMessage`。
-- `apply_patch` 补丁内的相对路径按 Capy worktree 根解析为绝对路径。
-- usage 补齐 `cache_write_tokens` 与 `reasoning_tokens`（Chat Completions `prompt_tokens_details`/`completion_tokens_details`，Responses `input_tokens_details`/`output_tokens_details`）。
-- 实时连接连续失败改为指数退避（8s → 16s → … 封顶 5 分钟），成功收到 subscribed/pong/数据后清零。
-- 精简发给 Capy 的提示词：角色标签改为 `[CAPY USER#8位nonce]` 紧凑格式（去 UUID 重复、去 `CONVERSATION` 标记、去 assistant 文本里的 `[调用工具]` 后缀）；复用线程新用户消息直接发原文，不再附带被截断的 assistant 回声与列表包装；主轨未映射工具阻断语/hold 拒绝语不再列出全部客户端工具名，冷启动提示只留工具名。
-- 线程前缀哈希不再纳入 `system`/`developer` 消息（DSH 系统提示里的 Timeline 计划、记忆快照等每轮变化不再导致复用失效、新建 jam 重发全历史）；`reuse_invalid` 日志记录失配原因与内存内首个不一致消息下标/角色（不含正文）。
-- 线程复用默认 TTL 从 30 分钟延长到 6 小时（`MAGPIE_CAPY_THREAD_TTL_MS` 可调），减少短间隔闲置后 `deleteJams` 清理服务端线程导致的整段重发；状态探测间隔放宽到 5 分钟，`previous_response_id` 路径的探测与 `device.ensure`/会话锁并行发起。
-- `mcp_sync` 在非活跃 jam 上下文回退时优先使用最近使用的工具表（跨 `unregister` 保留），`client-tools.json` 改为防抖异步落盘并在卸载/桥关闭时刷新，日志 `mcp_sync_bridged` 增加 `toolsSource`/`cacheAgeSec` 与工具计数。
-- `mcp_call` 桥接回传给 Capy 的单条文本结果默认上限 12 万字符（`MAGPIE_CAPY_MCP_RESULT_MAX_CHARS` 可调），超出保留头尾并标注省略；工具等待超时（`MAGPIE_CAPY_TOOL_WAIT_MS`）默认 10 分钟可配置。
-- 桌面版本探测修复 manifest 与下载页共用 6 秒超时导致第二个请求立即 abort 的问题（各自独立超时），最近一次探测成功的版本持久化到 `desktop-version.json`，重启后优先按上次已知版本发 UA 并后台刷新。
-- 修复桥接命令/相对路径默认落到 Capy 空 worktree 的问题：工具桥默认根目录改为优先使用客户端会话目录（从 DSH 工作目录快照 JSON 行精确提取并校验本地存在目录，`x-magpie-work-dir` 兼容 Magpie 抓入引号/尾点的清洗作为兜底；绝对路径与显式 cwd 不变）。
-- 工具桥挂起调用被失败/超时/关闭结算时（`failAll`）统一附加「命令可能已在客户端本地继续运行，不要盲目原样重试，先检查文件或进程」提示，降低幽灵重跑概率。
-- `mcp_sync` 工具表改为按 jam 隔离回退（当前 jam 上下文 → 该 jam 30 分钟缓存 → 其他活跃上下文 → 最近/落盘缓存），并发会话之间不再互相串用工具表；修正日志 `toolsSource` 与 `cacheAgeSec` 对应关系。Capy 调 `load_tools` 的返回结果会附指引：列表未刷新时可直接按准确工具名经 `mcp_call` 调用。
-- 工具桥自动超时改为按各挂起调用的截止时间分别判断：部分超时只结算到期项（错误带命令/路径摘要），其余并行工具继续等待且保留桥上下文；全部超时才走原中断逻辑。显式 `handleTimeout` 行为不变。
-- 新增 `scripts/setup-dsh-mcp-on-demand.mjs`：用 DSH 官方 home 级 `~/.dsh/cordis.patch.yml` 补丁为 Magpie MCP 配置 `on-demand`，实时继承 Magpie 最新 config、不写 `node_modules`、不怕 DSH 升级与 Magpie 同步覆盖。
-- 根治 Capy 工具列表开局同步后冻结导致的死循环（真实复现：BCDP 在 `bcdp_help` 后已在 DSH 本地从 1 个 `bcdp_*` 解锁到 33 个，Capy 云端未再收到 `mcp_sync`，模型反复调 `bcdp_help` 30 余次）：`mcp_sync` 常驻投影桥接代理 MCP 工具 `capy_bridge_call`（支持 `describe` 查参数与按名执行任意当前 `clientTools`），并在工具结果里增量通知新解锁/新装载工具名单。MCP `load_tools` 与 BCDP lazy 在 Capy 侧均可直接使用。Capy 对 `mcp_call` 的官方参数结构 `{orgId,jamId,serverKey,launchDigest,name,arguments}` 已核对兼容。
-- Capy 临时 worktree（`/.capy/worktrees/`）绝对路径在桥接 bash 命令和 `cwd` 中映射到 `clientRoot`，消除开场探测 `git -C <worktree> rev-parse` 误报「非 git 仓库」。
-- 修复 `/responses` + `previous_response_id` 在客户端传全量历史时重复投递历史的问题（前缀匹配已发部分则只取增量）；新增 compaction 历史裁剪导致前缀失配时的原地接续（线程空闲且无挂起工具时保留原 jam、只发最新回合并附说明，可用 `MAGPIE_CAPY_REUSE_ON_COMPACTION=0` 关闭）。
-- 修复无头设备隧道在已建连后断开却不再自动重连的缺陷（`close` 处理器在 `readyResolve` 已清空时提前 return，跳过了 `scheduleReconnect()`）：此后断线会按 2s→4s→…→30s 退避重连，并记录 `capy device tunnel closed` / `device_tunnel_reconnected` 日志；另加心跳自检，25 秒收不到云端任何控制帧就主动关闭重连，防止代理静默断开造成的 TCP 半开。
-- 修复 Capy 判定设备掉线后把线程挂起导致 DSH 请求无限等待的问题（实测 `session-7b626035` 挂 11 分钟直到用户手动取消、网关记 499）：设备确认离线且实时流也静默超过 30 秒（`MAGPIE_CAPY_DEVICE_OFFLINE_GRACE_MS` 可调）后，插件主动以明确错误结束本次请求并中断云端挂起线程；设备在线或只是模型回复慢不会误判。
-- 额度卡片可读性：Capy 对纯免费/广告模型账号的 `/usage/balance` 返回全空金额字段（实测 `remainingDollars:null, grantedDollars:null, usedDollars:null`），旧版画成「余额 100% (余额未知)」像余额耗尽；改为 `used:0` + `未返回余额 · 免费模型可用`（仍保留可路由窗口）。无头设备未连接不再显示「无头设备 100% (未连接…)」，固定 `used:0` + `aside:true`，只显示「已连接 · 设备名 / 未连接（点击对话后自动连接）」。
-- 「Token」额度窗口扩展为显示统计起点与缓存读写（实测 `from=2026-12-01`，显示如 `自 12/01 输入 183.3M（缓存读 168.2M / 写 202.4k） / 输出 1.1M tokens`）。
-- 品牌调整：供应商显示名改为 `Capy`；插件名（`package.json` `magpie.name` / `registry-entry.json`）改为 `CapyBridge`（仅保留原「豚桥 CapyBridge 社区版」中的英文部分）；图标改用 Capy 桌面端原生图标 `resources/icon.png`（512×512 PNG，原样内嵌为 PNG data URI，副本 `assets/capy-icon.png`），替换原「桥拱 + 加号」SVG。`magpie.icon` 与 `index.mjs` 的 `ICON` 保持一致。
-- 修复 compaction 对账把真实用户问题截掉的缺陷（实测 `session-d25f57bf` 第 2 轮「bcdp浏览器可以正常使用吗」被答成上一轮自检完成总结）：`reuse_compaction_reconciled` 原先用 `findLastIndex(role==="user")` 只取最后一条，而 DSH 会在真实问题后追加 time-context、MNEMON 记忆等合成 user 快照，导致只把记忆快照发给 Capy；现改为取末尾连续整块 user 消息（真实问题 + 快照）。新增回归测试覆盖。
-- 桥接提示补充：新建与复用线程的提示词都带「工作目录说明」（实际根是 DSH clientRoot，Capy 环境说明里的临时 worktree 根在桥接执行时已重定向）；`newToolsNotice` 的 `capy_bridge_call` 提示同时注明在 Capy 工具面板里通常显示为 `tools.dsh.capyBridgeCall`。
+- realtime 连续失败改为指数退避（8s→16s→…→封顶 5 分钟），收到 subscribed/pong/数据后清零；孤儿 jam 在 TTL 过期、LRU 淘汰或解绑后按「无引用、无挂起、非运行中」校验后台 `jams/delete` 清理。
+- 桌面端版本探测修复 manifest 与下载页共用 6 秒超时导致第二个请求立即 abort 的问题；成功版本持久化到 `desktop-version.json`。版本探测成功后同步更新所有 HTTP/Clerk/公共 API/realtime/设备隧道的 UA 与 `clientVersion`。
+
+### 模型目录、协议与安全
+
+- 模型目录完全来自实时接口，不内置静态模型表：公共 `/api/v1/models`（`billing`/`reasoningModes`）与登录后 `/app/models`（`efforts`/`limits`/`pricing`/`ads`）合并，再叠加 routing 的 `-ads` 免费发现；最近成功快照写入 `model-catalog.json` 仅作未登录声明与接口失败兜底。
+- 免费判定只按实时数据：公共目录 `billing === "Free"` 或 app 明确零消耗（`auth=capy`、非 `byok`、非不可用、`pricing` 非空且各项为 0）；app 明确收费/BYOK 的模型不会被 routing 或静态兜底洗白成免费。
+- 模型能力只按已验证元数据声明：1214-ads 等已验证图片输入与 1M 上下文；未知模型默认纯文本、128K 上下文，不再虚报 PDF/图片。
+- 防封加固：`Retry-After` 超过客户端等待上限时直接返回 429 不再截断后提前重发；`threadState` 不再把 429/401/403 吞成 busy；直连附件恢复 DNS 解析校验；脱敏规则补 `X-Api-Key`/AWS 等环境变量与 Windows 用户路径；`machine_audit` 记录先脱敏。
+- 浏览器登录继承同一代理（Chromium `--proxy-server`）；远程附件下载与 WebSocket 也必须走同一代理出口，Magpie Bun 下代理 WS 适配失败即 fail-closed。
 
 ## 0.4.1 — 2026-12-26
 
@@ -272,3 +272,4 @@
 - OpenAI 兼容层：`/models`、`/chat/completions`、原生 SSE 归一化、工具调用前缀嗅探与严格 JSON 信封、图片/PDF 附件上传、模型目录（62 条静态快照 + 2 条免费广告模型，免费仅按厂商声明）、余额/Token/无头设备额度窗口、错误码词表映射与 `x-magpie-sign-in` / `retry-after` 头。
 - 安全：附件 URL SSRF 防护（DNS/私网/端口/userinfo/逐跳重定向）、预签名上传独立约束、代理默认 fail-closed、日志与错误脱敏、路径约束防符号链接与 Windows UNC/设备路径逃逸、请求体 2MB 上限。
 - 参考源：`baiz329/magpie-capy-server`（MIT）协议实现转写；`miludeerforest/Capy2API` 仅作 Clerk 会话发现等协议行为参考；完整声明见 [NOTICE.md](./NOTICE.md)。
+
