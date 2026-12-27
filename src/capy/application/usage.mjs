@@ -55,16 +55,21 @@ export function buildUsage(usageData, balance) {
       ...resetsAt ? { resetsAt } : {}
     }));
   } else {
+    // Capy 对纯免费/广告模型账号的 /usage/balance 返回 remainingDollars:null 等全空字段。
+    // 这里“没有返回余额”不是“余额用掉 100%”：以前写 used:100 会在 Magpie 额度页显示
+    // “余额 100% (余额未知)”，看起来像余额耗尽。改为 0% 的可用态并写明原因；窗口仍带
+    // used，保证 usage() 的路由判定不会把这个账号当成“无额度信息”。
     windows.push(usageWindow({
       name: "余额",
-      used: 100,
-      display: "余额未知",
+      used: 0,
+      display: "未返回余额（免费模型可用）",
+      unit: currency,
       ...resetsAt ? { resetsAt } : {}
     }));
   }
-  const tokens = tokensText(data.tokens);
+  const tokens = tokensText(data.tokens, data.from);
   if (tokens) {
-    windows.push(usageWindow({ name: "Token", used: 0, aside: true, display: tokens, unit: "tokens" }));
+    windows.push(usageWindow({ name: "本期 Token", used: 0, aside: true, display: tokens, unit: "tokens" }));
   }
   return buildUsageShape({
     windows,
@@ -74,9 +79,11 @@ export function buildUsage(usageData, balance) {
 }
 
 export function withDeviceWindow(snapshot, device) {
+  // 设备在线状态不是额度：aside 窗口不参与路由，used 固定 0。以前未连接时写 used:100
+  // 会让 Magpie 显示“无头设备 100% (未连接…)”，看起来像额度用尽。
   const deviceWindow = usageWindow({
     name: "无头设备",
-    used: device.connected ? 0 : 100,
+    used: 0,
     aside: true,
     display: device.connected ? `已连接${device.name ? ` · ${device.name}` : ""}` : "未连接（点击对话后自动连接）"
   });
@@ -96,7 +103,7 @@ export function money(value, currency = "USD") {
   return `${sign}${symbol}${body}`;
 }
 
-function tokensText(tokens) {
+function tokensText(tokens, from) {
   const input = Number(tokens?.inputTokens);
   const output = Number(tokens?.outputTokens);
   if (!Number.isFinite(input) && !Number.isFinite(output))
@@ -110,7 +117,23 @@ function tokensText(tokens) {
       return `${(value / 1000).toFixed(1)}k`;
     return String(value);
   };
-  return `输入 ${compact(input)} / 输出 ${compact(output)} tokens`;
+  const cacheRead = Number(tokens?.cacheReadTokens);
+  const cacheWrite = Number(tokens?.cacheWriteTokens);
+  const inputText = Number.isFinite(cacheRead) && cacheRead > 0
+    ? `输入 ${compact(input)}（缓存读 ${compact(cacheRead)}${Number.isFinite(cacheWrite) && cacheWrite > 0 ? ` / 写 ${compact(cacheWrite)}` : ""}）`
+    : `输入 ${compact(input)}`;
+  const period = periodLabel(from);
+  return `${period}${inputText} / 输出 ${compact(output)} tokens`;
+}
+
+// usage.from 是当前统计周期的起点（实测为当月 1 日 00:00 UTC），显示成“本期（12/01 起）”。
+function periodLabel(from) {
+  if (!from) return "";
+  const date = new Date(from);
+  if (Number.isNaN(date.getTime())) return "";
+  const month = String(date.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(date.getUTCDate()).padStart(2, "0");
+  return `本期（${month}/${day} 起）`;
 }
 
 function isoOf(value) {
