@@ -62,14 +62,14 @@ export function buildUsage(usageData, balance) {
     windows.push(usageWindow({
       name: "余额",
       used: 0,
-      display: "未返回余额（免费模型可用）",
+      display: "未返回余额 · 免费模型可用",
       unit: currency,
       ...resetsAt ? { resetsAt } : {}
     }));
   }
   const tokens = tokensText(data.tokens, data.from);
   if (tokens) {
-    windows.push(usageWindow({ name: "本期 Token", used: 0, aside: true, display: tokens, unit: "tokens" }));
+    windows.push(usageWindow({ name: "Token", used: 0, aside: true, display: tokens, unit: "tokens" }));
   }
   return buildUsageShape({
     windows,
@@ -126,14 +126,14 @@ function tokensText(tokens, from) {
   return `${period}${inputText} / 输出 ${compact(output)} tokens`;
 }
 
-// usage.from 是当前统计周期的起点（实测为当月 1 日 00:00 UTC），显示成“本期（12/01 起）”。
+// usage.from 是当前统计周期的起点（实测为当月 1 日 00:00 UTC），显示成“自 12/01”。
 function periodLabel(from) {
   if (!from) return "";
   const date = new Date(from);
   if (Number.isNaN(date.getTime())) return "";
   const month = String(date.getUTCMonth() + 1).padStart(2, "0");
   const day = String(date.getUTCDate()).padStart(2, "0");
-  return `本期（${month}/${day} 起）`;
+  return `自 ${month}/${day} `;
 }
 
 function isoOf(value) {

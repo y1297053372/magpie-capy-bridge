@@ -534,11 +534,11 @@ test("buildUsage / withDeviceWindow：余额、Token、无头设备窗口，rese
   assert.equal(unlimited.windows[0].name, "余额")
   assert.equal(unlimited.windows[0].used, 0)
   assert.equal(unlimited.windows[0].display, "无限额度")
-  assert.equal(unlimited.windows[1].name, "本期 Token")
+  assert.equal(unlimited.windows[1].name, "Token")
   assert.equal(unlimited.windows[1].aside, true)
   assert.equal(unlimited.windows[1].amount, undefined)
   assert.equal(unlimited.windows[1].limit, undefined)
-  assert.match(unlimited.windows[1].display, /^本期（12\/01 起）输入 1\.2k \/ 输出 300 tokens$/u)
+  assert.match(unlimited.windows[1].display, /^自 12\/01 输入 1\.2k \/ 输出 300 tokens$/u)
 
   const withCache = buildUsage({ from: "2026-12-01T00:00:00.000Z", tokens: { inputTokens: 182_260_054, outputTokens: 1_100_599, cacheReadTokens: 167_153_847, cacheWriteTokens: 202_399 } }, { remainingDollars: 1 })
   assert.match(withCache.windows[1].display, /输入 182\.3M（缓存读 167\.2M \/ 写 202\.4k） \/ 输出 1\.1M tokens$/u)
@@ -556,7 +556,7 @@ test("buildUsage / withDeviceWindow：余额、Token、无头设备窗口，rese
   const unknown = buildUsage({}, {})
   // 真实接口对纯免费账号返回 remainingDollars:null 等全空字段；不能显示成“余额 100%”。
   assert.equal(unknown.windows[0].used, 0)
-  assert.equal(unknown.windows[0].display, "未返回余额（免费模型可用）")
+  assert.equal(unknown.windows[0].display, "未返回余额 · 免费模型可用")
 
   const withDevice = withDeviceWindow(remaining, { connected: true, name: "DESKTOP" })
   assert.equal(withDevice.windows.at(-1).name, "无头设备")

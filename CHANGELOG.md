@@ -44,8 +44,8 @@
 - 修复 `/responses` + `previous_response_id` 在客户端传全量历史时重复投递历史的问题（前缀匹配已发部分则只取增量）；新增 compaction 历史裁剪导致前缀失配时的原地接续（线程空闲且无挂起工具时保留原 jam、只发最新回合并附说明，可用 `MAGPIE_CAPY_REUSE_ON_COMPACTION=0` 关闭）。
 - 修复无头设备隧道在已建连后断开却不再自动重连的缺陷（`close` 处理器在 `readyResolve` 已清空时提前 return，跳过了 `scheduleReconnect()`）：此后断线会按 2s→4s→…→30s 退避重连，并记录 `capy device tunnel closed` / `device_tunnel_reconnected` 日志；另加心跳自检，25 秒收不到云端任何控制帧就主动关闭重连，防止代理静默断开造成的 TCP 半开。
 - 修复 Capy 判定设备掉线后把线程挂起导致 DSH 请求无限等待的问题（实测 `session-7b626035` 挂 11 分钟直到用户手动取消、网关记 499）：设备确认离线且实时流也静默超过 30 秒（`MAGPIE_CAPY_DEVICE_OFFLINE_GRACE_MS` 可调）后，插件主动以明确错误结束本次请求并中断云端挂起线程；设备在线或只是模型回复慢不会误判。
-- 额度卡片可读性：Capy 对纯免费/广告模型账号的 `/usage/balance` 返回全空金额字段（实测 `remainingDollars:null, grantedDollars:null, usedDollars:null`），旧版画成「余额 100% (余额未知)」像余额耗尽；改为 `used:0` + `未返回余额（免费模型可用）`（仍保留可路由窗口）。无头设备未连接不再显示「无头设备 100%」，固定 `used:0` + `aside:true`，只显示「已连接 · 设备名 / 未连接（点击对话后自动连接）」。
-- 「Token」额度窗口改名「本期 Token」并显示统计起点与缓存读写（实测 `from=2026-12-01`，显示如 `本期（12/01 起）输入 182.3M（缓存读 167.2M / 写 202.4k） / 输出 1.1M tokens`）。
+- 额度卡片可读性：Capy 对纯免费/广告模型账号的 `/usage/balance` 返回全空金额字段（实测 `remainingDollars:null, grantedDollars:null, usedDollars:null`），旧版画成「余额 100% (余额未知)」像余额耗尽；改为 `used:0` + `未返回余额 · 免费模型可用`（仍保留可路由窗口）。无头设备未连接不再显示「无头设备 100% (未连接…)」，固定 `used:0` + `aside:true`，只显示「已连接 · 设备名 / 未连接（点击对话后自动连接）」。
+- 「Token」额度窗口扩展为显示统计起点与缓存读写（实测 `from=2026-12-01`，显示如 `自 12/01 输入 183.3M（缓存读 168.2M / 写 202.4k） / 输出 1.1M tokens`）。
 
 ## 0.4.1 — 2026-12-26
 
