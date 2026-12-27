@@ -147,7 +147,7 @@ test("config() 未登录也声明了模型，且 modalities / 五个 input 布�
   const cfg = {}
   await plugin.config(cfg)
   const provider = cfg.provider?.[_internal.PROVIDER]
-  assert.equal(provider.name, "豚桥 CapyBridge 社区版")
+  assert.equal(provider.name, "Capy")
   assert.equal(provider.api, _internal.BASE)
   const models = provider?.models
   assert.ok(models && Object.keys(models).length > 0, "config.models 不能为空（铁律 1）")
