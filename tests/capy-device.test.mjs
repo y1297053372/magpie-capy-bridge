@@ -40,6 +40,7 @@ import {
 import { machineResult } from "../src/capy/adapters/capy/device-tunnel.mjs"
 import { NativeToolGuard } from "../src/capy/application/native-tool-guard.mjs"
 import { UA } from "../src/capy/adapters/capy/client-version.mjs"
+import { dataFrameChunks, encodeDataFrame } from "../src/capy/adapters/capy/device-tunnel-frame.mjs"
 import { InvocationRegistry } from "../src/capy/application/invocations.mjs"
 
 class FakeWebSocket {
@@ -109,10 +110,7 @@ function tunnelReplay(t, options = {}) {
       type: "open", streamId, method: "POST", path: "/v1/invocations",
       headers: { "x-capy-thread": jam, "content-length": String(body.length) },
     }))
-    const frame = Buffer.alloc(4 + body.length)
-    frame.writeUInt32BE(streamId)
-    body.copy(frame, 4)
-    ws.message(frame)
+    for (const chunk of dataFrameChunks(body)) ws.message(encodeDataFrame(streamId, chunk))
     ws.message(JSON.stringify({ type: "close", streamId }))
   }
   function post(ws, streamId, jam = "slow") {
@@ -243,6 +241,264 @@ for (const size of [65535, 65536, 65537, 196608, 262144]) {
     assert.deepEqual(takeEnvelope(ws, 42), payload)
   })
 }
+
+function credit(ws, streamId, bytes) {
+  ws.message(JSON.stringify({ type: "credit", streamId, bytes }))
+}
+
+function resetStream(ws, streamId) {
+  ws.message(JSON.stringify({ type: "reset", streamId, reason: "cancel" }))
+}
+
+// JSON 字符串的两端各占一个字节。
+function sizedPayload(bytes) {
+  return "x".repeat(bytes - 2)
+}
+
+test("262145 B 响应只等最后 1 B 的单流 credit，连接补窗和非法授权不能代替", async t => {
+  const { device, connect } = tunnelReplay(t)
+  const ws = await connect()
+  const payload = sizedPayload(262145)
+  const pending = device.respond(1, 200, payload)
+  assert.ok(pending instanceof Promise)
+  assert.deepEqual(responseFrames(ws).map(f => f.body?.length ?? f.type), ["response", 65536, 65536, 65536, 65536])
+  for (const n of [0, -1, 0.5, 262145, "1"]) credit(ws, 1, n)
+  credit(ws, 2, 1)
+  credit(ws, 0, 262145)
+  assert.equal(device.window.credit, 2097152 - 262144)
+  credit(ws, 0, 262144)
+  assert.equal(device.window.credit, 2097152)
+  assert.equal(ws.sent.length, 5)
+  credit(ws, 1, 1)
+  assert.equal(await pending, true)
+  assert.deepEqual(responseFrames(ws).slice(-2).map(f => f.body?.length ?? f.type), [1, "close"])
+  assert.equal(takeEnvelope(ws, 1), payload)
+  credit(ws, 1, 1)
+  assert.equal(device.responses.size, 0)
+  assert.equal(ws.sent.length, 0)
+})
+
+test("8 流恰好耗尽 2 MiB，连接 credit 按字节恢复后续流，不能累加超过任一窗口", async t => {
+  const { device, connect } = tunnelReplay(t)
+  const ws = await connect()
+  const payload = sizedPayload(262144)
+  for (let id = 1; id <= 8; id++) {
+    assert.equal(device.respond(id, 200, payload), true)
+    assert.equal(takeEnvelope(ws, id), payload)
+  }
+  assert.equal(device.window.credit, 0)
+  const first = device.respond(9, 200, "123")
+  const second = device.respond(10, 200, "ab")
+  assert.deepEqual(responseFrames(ws).map(f => f.type), ["response", "response"])
+  credit(ws, 9, 1)
+  credit(ws, 0, 2097153)
+  assert.equal(ws.sent.length, 2)
+  credit(ws, 0, 3)
+  const flow = device.responses.get(9).flow
+  assert.equal(flow.credit, 262141)
+  credit(ws, 9, 4)
+  assert.equal(flow.credit, 262141)
+  credit(ws, 9, 3)
+  assert.equal(flow.credit, 262144)
+  assert.equal(ws.sent.length, 3)
+  credit(ws, 0, 4)
+  assert.equal(await first, true)
+  assert.equal(device.window.credit, 0)
+  assert.equal(device.responses.has(10), true)
+  credit(ws, 0, 2)
+  assert.equal(await second, true)
+  assert.deepEqual(responseFrames(ws).map(f => [f.streamId, f.body?.toString() ?? f.type]), [
+    [9, "response"], [10, "response"], [9, '"12'], [9, '3"'], [9, "close"],
+    [10, '"a'], [10, 'b"'], [10, "close"],
+  ])
+  assert.equal(device.window.credit, 0)
+  credit(ws, 0, 2097152)
+  credit(ws, 0, 1)
+  assert.equal(device.window.credit, 2097152)
+})
+
+for (const stop of ["reset", "断线", "主动关闭", "超时"]) {
+  test("等待 credit 时" + stop + "只结算一次，迟到补窗不再写入", async t => {
+    const tick = replayClock(t)
+    const { device, connect, events } = tunnelReplay(t)
+    const ws = await connect()
+    const pending = device.respond(5, 200, sizedPayload(262145))
+    const target = device.responses.get(5)
+    assert.ok(pending instanceof Promise)
+    ws.sent.length = 0
+    if (stop === "reset") {
+      resetStream(ws, 5)
+      resetStream(ws, 5)
+      assert.equal(device.window.credit, 2097152 - 262144)
+      credit(ws, 0, 262144)
+    } else if (stop === "断线") {
+      ws.close(1006)
+      const next = await connect()
+      assert.equal(device.respond(5, 200, "fresh"), true)
+      assert.equal(takeEnvelope(next, 5), "fresh")
+    } else if (stop === "主动关闭") {
+      device.close()
+    } else {
+      tick(29999)
+      assert.equal(ws.sent.length, 0)
+      tick(1)
+    }
+    assert.equal(await pending, false)
+    assert.equal(target.flow.body, null)
+    assert.equal(device.responses.size, 0)
+    assert.equal(device.finishResponse(target, 200, "late"), false)
+    credit(ws, 5, 1)
+    tick(60000)
+    await new Promise(setImmediate)
+    assert.deepEqual(responseFrames(ws), stop === "超时" ? [{ type: "reset", streamId: 5, reason: "credit timeout" }] : [])
+    assert.equal(events.filter(e => e.streamId === 5).length, 1)
+  })
+}
+
+test("发送回调内同步 reset 立即截断本流，已写字节不退还两次", async t => {
+  const { device, connect } = tunnelReplay(t)
+  const ws = await connect()
+  const send = ws.send.bind(ws)
+  ws.send = frame => {
+    send(frame)
+    if (Buffer.isBuffer(frame)) resetStream(ws, 1)
+  }
+  assert.equal(device.respond(1, 200, sizedPayload(262145)), false)
+  assert.deepEqual(responseFrames(ws).map(f => f.type), ["response", "data"])
+  assert.equal(device.window.credit, 2097152 - 65536)
+  assert.equal(device.responses.size, 0)
+})
+
+test("reset 解绑 POST 和 GET，迟到工具结果只能由新的查询取回，调用不重放", async t => {
+  const { device, hub, connect, post, submit } = tunnelReplay(t)
+  const ws = await connect()
+  const settle = post(ws, 12)
+  query(ws, 14)
+  const entry = hub.pendingFor("slow")[0]
+  const late = entry.respond
+  resetStream(ws, 12)
+  resetStream(ws, 14)
+  assert.equal(entry.respond, undefined)
+  assert.equal(entry.waiters.length, 0)
+  assert.equal(device.responses.size, 0)
+  late({ status: "failed" })
+  settle("once")
+  assert.equal(device.respond(12, 200, "late"), false)
+  submit(ws, 12)
+  assert.equal(ws.sent.length, 0)
+  query(ws, 16)
+  assert.equal(takeResult(ws, 16).stdout, "once")
+  submit(ws, 18)
+  assert.equal(takeResult(ws, 18).stdout, "once")
+  assert.equal(hub.flushHeld("slow").length, 0)
+})
+
+test("对端大请求跨两个单流窗口，半窗前不回 credit，达到阈值后两级各归还一次", async t => {
+  const { device, connect } = tunnelReplay(t)
+  const ws = await connect()
+  const body = Buffer.from(JSON.stringify(sizedPayload(524289)))
+  ws.message(JSON.stringify({ type: "open", streamId: 8, path: "/v1/git/capture", headers: { "content-length": body.length } }))
+  let offset = 0
+  function send(bytes) {
+    ws.message(encodeDataFrame(8, body.subarray(offset, offset + bytes)))
+    offset += bytes
+  }
+  for (let i = 0; i < 4; i++) {
+    send(65536)
+    send(65535)
+    assert.equal(ws.sent.length, 0)
+    send(1)
+    assert.deepEqual(responseFrames(ws), [
+      { type: "credit", streamId: 0, bytes: 131072 },
+      { type: "credit", streamId: 8, bytes: 131072 },
+    ])
+    ws.sent.length = 0
+  }
+  send(1)
+  assert.equal(device.streams.size, 0)
+  assert.deepEqual(takeResult(ws, 8), { repos: [] })
+  ws.message(JSON.stringify({ type: "close", streamId: 8 }))
+  assert.equal(ws.sent.length, 0)
+})
+
+test("超长分片不入账，提前 close 时不能执行前半段完整的 JSON 调用", async t => {
+  const { device, hub, connect } = tunnelReplay(t)
+  const ws = await connect()
+  const body = Buffer.from(JSON.stringify({ invocationId: "partial", handler: "bash", params: { command: "echo partial" } }))
+  ws.message(JSON.stringify({
+    type: "open", streamId: 2, method: "POST", path: "/v1/invocations",
+    headers: { "x-capy-thread": "slow", "content-length": String(body.length + 65537) },
+  }))
+  ws.message(encodeDataFrame(2, body))
+  ws.message(encodeDataFrame(2, Buffer.alloc(65537)))
+  ws.message('{"type":"close","streamId":2}')
+  assert.deepEqual(responseFrames(ws), [
+    { type: "reset", streamId: 2, reason: "incomplete request" },
+    { type: "credit", streamId: 0, bytes: body.length },
+  ])
+  assert.equal(device.window.received, 0)
+  assert.equal(device.responses.size, 0)
+  assert.equal(hub.flushHeld("slow").length, 0)
+})
+
+test("接收补窗写入失败时退役失同步的连接，未发完的响应安全结束", async t => {
+  const { device, connect } = tunnelReplay(t)
+  const ws = await connect()
+  const pending = device.respond(3, 200, sizedPayload(262145))
+  ws.message('{"type":"open","streamId":4}')
+  ws.send = () => { throw new Error("offline") }
+  for (let i = 0; i < 2; ++i) ws.message(encodeDataFrame(4, Buffer.alloc(65536)))
+  assert.equal(await pending, false)
+  assert.equal(ws.readyState, 3)
+  assert.equal(device.streams.size, 0)
+  assert.equal(device.responses.size, 0)
+  assert.deepEqual(device.window, { credit: 2097152, received: 0 })
+})
+
+test("大工具结果等待补窗时 reset，忽略迟到 credit，新 GET 无损读取原结果", async t => {
+  const { device, connect, hub, post } = tunnelReplay(t)
+  const ws = await connect()
+  const text = "桥".repeat(100000)
+  post(ws, 4)(text)
+  assert.equal(device.responses.get(4).flow.offset, 262144)
+  resetStream(ws, 4)
+  ws.sent.length = 0
+  credit(ws, 4, 131072)
+  await new Promise(setImmediate)
+  assert.equal(ws.sent.length, 0)
+  query(ws, 6)
+  credit(ws, 6, 131072)
+  assert.equal(takeResult(ws, 6).stdout, text)
+  assert.equal(device.responses.size, 0)
+  assert.equal(hub.flushHeld("slow").length, 0)
+})
+
+test("16 条并发半包合并补连接窗，各流独立累计，重复 reset 只归还未确认字节", async t => {
+  const { device, connect } = tunnelReplay(t)
+  const ws = await connect()
+  const send = (id, length) => ws.message(encodeDataFrame(id, Buffer.alloc(length)))
+  for (let id = 1; id <= 16; id++) {
+    ws.message(JSON.stringify({ type: "open", streamId: id }))
+    send(id, id === 16 ? 65535 : 65536)
+  }
+  assert.equal(ws.sent.length, 0)
+  send(16, 1)
+  resetStream(ws, 16)
+  send(1, 65536)
+  send(2, 19)
+  send(3, 7)
+  resetStream(ws, 2)
+  resetStream(ws, 2)
+  send(2, 50)
+  assert.equal(device.window.received, 7)
+  assert.equal(device.streams.has(2), false)
+  assert.deepEqual(responseFrames(ws), [
+    { type: "credit", streamId: 0, bytes: 1048576 },
+    { type: "credit", streamId: 0, bytes: 65536 },
+    { type: "credit", streamId: 1, bytes: 131072 },
+    { type: "credit", streamId: 0, bytes: 19 },
+  ])
+})
 
 test("冷启动 mcp_sync 只投影额外工具和一个固定代理，代理可调用随后解锁的工具", async (t) => {
   const { hub, connect, submit } = tunnelReplay(t)
@@ -638,6 +894,122 @@ function replayClock(t) {
   t.mock.method(Math, "random", () => 0)
   return (ms) => t.mock.timers.tick(ms)
 }
+
+for (const [code, reason, errorCode, retryable] of [
+  [4000, "refused", "device_refused", false],
+  [4001, "update-required", "device_update_required", false],
+  [4002, "displaced", "device_connect_failed", true],
+  [4003, "unclassified_4003", "device_connect_failed", false],
+  [4401, "rejected", "device_token_rejected", false],
+  [4403, "rejected", "device_token_rejected", false],
+]) {
+  test("握手前后无 reason 关闭 " + code + "，核对错误、日志和重连行为", async t => {
+    const tick = replayClock(t)
+    const { device, connect, events } = tunnelReplay(t)
+    const pending = device.ensure()
+    FakeWebSocket.instances.at(-1).close(code)
+    await assert.rejects(pending, { code: errorCode, stopReconnect: !retryable })
+    if (code === 4000 || code === 4001) {
+      await assert.rejects(device.ensure(), { code: errorCode, retryAfterMs: 60000 })
+      tick(60000)
+    }
+    const ws = await connect()
+    ws.close(code)
+    assert.equal(device.ready, false)
+    assert.equal(events.at(-1).reason, reason)
+    assert.equal(events.at(-1).willReconnect, retryable)
+    tick(100)
+    assert.equal(FakeWebSocket.instances.length, retryable ? 3 : 2)
+    if (retryable) await connect()
+  })
+}
+
+for (const code of [4000, 4001]) {
+  for (const phase of ["握手中", "配置后同一拍", "等待在线", "已在线"]) {
+    test(phase + "收到 " + code + " 按账号退避，保留配对并只在升级时强制探测", async t => {
+      const tick = replayClock(t)
+      FakeWebSocket.instances = []
+      const session = { uid: "user", orgId: "org" }
+      const stored = Object.freeze({ orgId: "org", deviceId: "device", name: "host", installId: "install" })
+      const calls = []
+      const logs = []
+      const probes = []
+      let first = true
+      class ClosingSocket extends FakeWebSocket {
+        constructor(...args) {
+          super(...args)
+          queueMicrotask(() => {
+            this.open()
+            if (first && phase === "握手中") {
+              this.emit("error")
+              this.close(code)
+              return
+            }
+            this.message('{"type":"session-config"}')
+            if (first && phase === "配置后同一拍") this.close(code, "forbidden token")
+          })
+        }
+      }
+      const runtime = new HeadlessDeviceRuntime({
+        deviceName: "host", WebSocketImpl: ClosingSocket, hardware: {}, env: {},
+        logger: { warn: (message, fields) => logs.push({ message, ...fields }) },
+        clock: { sleep: async () => { throw new Error("unexpected retry") } },
+        store: {
+          async load() { return stored },
+          async save() { calls.push("save") },
+          async clear() { calls.push("clear") },
+          async delete() { calls.push("delete") },
+        },
+        app: {
+          async sessionJwt() { return "stub" },
+          async listDevices() {
+            if (first && phase === "等待在线") {
+              FakeWebSocket.instances.at(-1).close(code)
+              return []
+            }
+            return [{ id: stored.deviceId, connected: true }]
+          },
+          async accountStatus() { calls.push("probe") },
+          async startDeviceCode() { calls.push("pair") },
+          versionProbe: { async currentVersion(options) { probes.push(options); throw new Error("offline") } },
+        },
+      })
+      t.after(() => runtime.close())
+      const expected = { kind: "upstream_unavailable", code: code === 4001 ? "device_update_required" : "device_refused" }
+      if (phase === "已在线") {
+        assert.equal((await runtime.ensure(session)).connected, true)
+        FakeWebSocket.instances.at(-1).close(code)
+      } else {
+        await assert.rejects(runtime.ensure(session), { ...expected, retryAfterMs: 60000 })
+      }
+      first = false
+      tick(59999)
+      await assert.rejects(runtime.ensure(session), { ...expected, retryAfterMs: 1 })
+      assert.equal(FakeWebSocket.instances.length, 1)
+      assert.equal(await runtime.storedId(session), stored.deviceId)
+      assert.equal(runtime.peek(session).connected, false)
+      assert.deepEqual(probes, code === 4001 ? [{ force: true }] : [])
+      assert.ok(logs.some(l => l.code === code && l.reason === (code === 4001 ? "update-required" : "refused")
+        && l.retryAfterMs === 60000 && !l.willReconnect))
+      assert.doesNotMatch(JSON.stringify(logs), /device_token_rejected|forbidden token/)
+      tick(1)
+      assert.equal((await runtime.ensure(session)).id, stored.deviceId)
+      assert.equal(FakeWebSocket.instances.length, 2)
+      assert.deepEqual(calls, [])
+    })
+  }
+}
+
+test("本机发出的 4000 握手超时不会触发服务端拒绝退避", async t => {
+  const tick = replayClock(t)
+  const { device, connect } = tunnelReplay(t)
+  const pending = device.ensure(3000)
+  tick(3000)
+  await assert.rejects(pending, { code: "device_connect_timeout" })
+  assert.equal(device.backoff, null)
+  await connect()
+  assert.equal(device.ready, true)
+})
 
 test("握手后未知流 4003 最多退避重连三次，稳定在线后恢复预算", async (t) => {
   const tick = replayClock(t)
@@ -1952,7 +2324,7 @@ test("installId 与 hardware 对齐桌面端格式", async () => {
   assert.equal("modelIdentifier" in cloud, false)
 })
 
-test("HeadlessDevice hello 对齐桌面端：desktop 0.13.1、desktop:true、installId、UA 头", async () => {
+test("HeadlessDevice hello 对齐桌面端：desktop 0.14.1、desktop:true、installId、UA 头", async () => {
   FakeWebSocket.instances = []
   const base = tempDir()
   const device = new HeadlessDevice({
@@ -1995,7 +2367,7 @@ test("HeadlessDevice hello 对齐桌面端：desktop 0.13.1、desktop:true、ins
     assert.equal(hello.os, process.platform === "win32" ? "win32" : process.platform === "darwin" ? "darwin" : "linux")
     assert.deepEqual(hello.workspaces, [])
     assert.equal(hello.worktreeBase, base)
-    assert.equal(hello.clientVersion, "desktop 0.14.0")
+    assert.equal(hello.clientVersion, "desktop 0.14.1")
     assert.equal(hello.desktop, true)
     assert.equal(hello.installId, "inst_01J00000000000000000000000")
     assert.equal(typeof hello.hardware, "object")

@@ -1,6 +1,6 @@
 {
   "name": "magpie-capy-plus",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "CapyBridge — community Magpie provider plugin for Capy AI: free models, native tool bridging, dynamic tool proxy, thread reuse and resilient transport (DSH-first).",
   "type": "module",
   "main": "./index.mjs",

@@ -1,4 +1,4 @@
-// tests/capy-protocol.test.mjs —— 桌面端 0.13.1 协议对齐、登录与错误映射
+// tests/capy-protocol.test.mjs —— 桌面端 0.14.1 协议对齐、登录与错误映射
 //
 // 全部离线：fetch / WebSocket / Clerk 全部注入假实现，不读取本机凭据，不发真实请求。
 
@@ -87,28 +87,61 @@ function jsonResponse(value, status = 200, headers = {}) {
   })
 }
 
-test("桌面端 UA / 版本常量对齐 0.13.1", () => {
-  assert.equal(FALLBACK_DESKTOP_VERSION, "0.14.0")
+test("桌面端 UA / 版本常量对齐 0.14.1", () => {
+  assert.equal(FALLBACK_DESKTOP_VERSION, "0.14.1")
   assert.equal(DESKTOP_CHROME_VERSION, "156.0.8078.100")
   assert.equal(DESKTOP_ELECTRON_VERSION, "45.3.3")
   assert.equal(
     UA,
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Capy/0.14.0 Chrome/156.0.8078.100 Electron/45.3.3 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Capy/0.14.1 Chrome/156.0.8078.100 Electron/45.3.3 Safari/537.36",
   )
-  assert.equal(desktopUserAgent("0.14.0"), UA)
+  assert.equal(desktopUserAgent("0.14.1"), UA)
   assert.equal(desktopSecChUa(), '"Not:A-Brand";v="8", "Chromium";v="156"')
   assert.equal(parseDesktopVersion("<div>Version 0.13.1</div>"), "0.13.1")
   assert.equal(parseDesktopVersion("no version"), null)
 })
 
-test("桌面版本探测不阻塞首个请求，后台更新后续 UA", async () => {
+test("桌面冷启动和双来源失败回退 0.14.1，升级信号绕过负缓存且合并在途探测", async t => {
+  t.after(() => rememberDesktopVersion(FALLBACK_DESKTOP_VERSION))
+  const calls = []
+  const warnings = []
+  const probe = createDesktopVersionProbe({
+    onWarn: message => warnings.push(message),
+    fetchImpl: async url => {
+      calls.push(String(url))
+      if (calls.length <= 2) throw new Error("offline")
+      return new Response("version: 0.14." + calls.length)
+    },
+  })
+  assert.equal(probe.cachedVersion(), "0.14.1")
+  assert.equal(await probe.currentVersion(), "0.14.1")
+  await new Promise(setImmediate)
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /回退 0\.14\.1/)
+  assert.equal(await probe.currentVersion(), "0.14.1")
+  assert.equal(calls.length, 2)
+  assert.match(UA, /Capy\/0\.14\.1 /)
+  const forced = () => probe.currentVersion({ force: true })
+  assert.deepEqual(await Promise.all([forced(), forced()]), ["0.14.1", "0.14.1"])
+  await new Promise(setImmediate)
+  assert.equal(await probe.currentVersion(), "0.14.3")
+  assert.equal(calls.length, 3)
+  assert.equal(await forced(), "0.14.3")
+  await new Promise(setImmediate)
+  assert.equal(probe.cachedVersion(), "0.14.4")
+  assert.match(UA, /Capy\/0\.14\.4 /)
+  assert.equal(calls.length, 4)
+})
+
+test("桌面版本探测不阻塞首个请求，后台更新后续 UA", async t => {
+  t.after(() => rememberDesktopVersion(FALLBACK_DESKTOP_VERSION))
   let resolveFetch;
   const fetchImpl = () => new Promise((resolve) => { resolveFetch = resolve; });
   const probe = createDesktopVersionProbe({ fetchImpl, timeoutMs: 1000 });
   assert.equal(await probe.currentVersion(), FALLBACK_DESKTOP_VERSION);
-  resolveFetch(new Response("<div>Version 0.14.0</div>", { status: 200 }));
-  await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.equal(await probe.currentVersion(), "0.14.0");
+  resolveFetch(new Response("version: 0.14.3", { status: 200 }));
+  await new Promise(setImmediate);
+  assert.equal(await probe.currentVersion(), "0.14.3");
 })
 
 test("桌面版本探测：manifest 超时不污染下载页请求的独立超时信号", async () => {
@@ -121,14 +154,14 @@ test("桌面版本探测：manifest 超时不污染下载页请求的独立超�
       })
     }
     downloadSignalAbortedAtCall = init.signal?.aborted
-    return Promise.resolve(new Response("<div>Version 0.14.1</div>", { status: 200 }))
+    return Promise.resolve(new Response("<div>Version 0.14.2</div>", { status: 200 }))
   }
   try {
     const probe = createDesktopVersionProbe({ fetchImpl, manifestTimeoutMs: 20, timeoutMs: 500, onWarn: (m) => warnings.push(m) })
     void probe.currentVersion()
-    for (let i = 0; i < 50 && probe.cachedVersion() !== "0.14.1"; i += 1)
+    for (let i = 0; i < 50 && probe.cachedVersion() !== "0.14.2"; i += 1)
       await new Promise((resolve) => setTimeout(resolve, 10))
-    assert.equal(probe.cachedVersion(), "0.14.1")
+    assert.equal(probe.cachedVersion(), "0.14.2")
     assert.equal(downloadSignalAbortedAtCall, false)
     assert.deepEqual(warnings, [])
   } finally {
@@ -141,19 +174,19 @@ test("桌面版本探测：成功版本落盘，重启后探测失败仍回退�
   const cachePath = join(dir, "desktop-version.json")
   try {
     const fetchOk = async (url) => String(url).includes("latest.yml")
-      ? new Response("version: 0.14.1\n", { status: 200 })
-      : new Response("<div>Version 0.14.1</div>", { status: 200 })
+      ? new Response("version: 0.14.2\n", { status: 200 })
+      : new Response("<div>Version 0.14.2</div>", { status: 200 })
     const first = createDesktopVersionProbe({ fetchImpl: fetchOk, stateDir: dir })
     void first.currentVersion()
     for (let i = 0; i < 50 && !existsSync(cachePath); i += 1)
       await new Promise((resolve) => setTimeout(resolve, 10))
     assert.ok(existsSync(cachePath), "版本文件应写入 stateDir")
-    assert.equal(JSON.parse(readFileSync(cachePath, "utf8")).version, "0.14.1")
+    assert.equal(JSON.parse(readFileSync(cachePath, "utf8")).version, "0.14.2")
 
     const fetchFail = async () => { throw new Error("offline") }
     const second = createDesktopVersionProbe({ fetchImpl: fetchFail, stateDir: dir })
-    assert.equal(second.cachedVersion(), "0.14.1", "重启后立即拿到上次已知版本")
-    assert.equal(await second.currentVersion(), "0.14.1")
+    assert.equal(second.cachedVersion(), "0.14.2", "重启后立即拿到上次已知版本")
+    assert.equal(await second.currentVersion(), "0.14.2")
   } finally {
     rememberDesktopVersion(FALLBACK_DESKTOP_VERSION)
     rmSync(dir, { recursive: true, force: true })
@@ -224,7 +257,7 @@ test("CapyAppClient.createJam 对齐 0.13.1：只发有值字段、clientKey=req
     id: "jam_01TEST",
     primaryMachine: { kind: "device", name: "headless" },
   }))
-  const app = new CapyAppClient(fetchImpl, undefined, { currentVersion: async () => "0.14.0" })
+  const app = new CapyAppClient(fetchImpl, undefined, { currentVersion: async () => FALLBACK_DESKTOP_VERSION })
   const clientId = "0123456789abcdef0123456789abcdef"
   const requestId = "01J00000000000000000000000"
   const result = await app.createJam("jwt-token", "org_1", {
@@ -271,7 +304,7 @@ test("CapyAppClient.createJam 最小载荷不出现 files/promptVariant/reasonin
     id: "jam_02TEST",
     primaryMachine: { kind: "device" },
   }))
-  const app = new CapyAppClient(fetchImpl, undefined, { currentVersion: async () => "0.14.0" })
+  const app = new CapyAppClient(fetchImpl, undefined, { currentVersion: async () => FALLBACK_DESKTOP_VERSION })
   const requestId = "01J00000000000000000000001"
   await app.createJam("jwt-token", "org_1", {
     jamId: `jam_${requestId}`,
@@ -374,7 +407,7 @@ test("CapyAppClient.listProjects/listDeviceWorkspaces 解析项目仓库与设�
     }
     return jsonResponse({})
   })
-  const app = new CapyAppClient(fetchImpl, undefined, { currentVersion: async () => "0.14.0" })
+  const app = new CapyAppClient(fetchImpl, undefined, { currentVersion: async () => FALLBACK_DESKTOP_VERSION })
   const projects = await app.listProjects("jwt-token", "org_1", undefined, "0123456789abcdef0123456789abcdef")
   assert.deepEqual(projects, [{
     id: "project_1",
@@ -396,7 +429,7 @@ test("CapyAppClient.createJam 支持项目端点与自定义 workspace", async (
     id: "jam_04TEST",
     primaryMachine: { kind: "device" },
   }))
-  const app = new CapyAppClient(fetchImpl, undefined, { currentVersion: async () => "0.14.0" })
+  const app = new CapyAppClient(fetchImpl, undefined, { currentVersion: async () => FALLBACK_DESKTOP_VERSION })
   await app.createJam("jwt-token", "org_1", {
     jamId: "jam_04TEST",
     requestId: "req_04",
@@ -417,7 +450,7 @@ test("CapyAppClient.createJam 支持项目端点与自定义 workspace", async (
 
 test("CapyAppClient.createJam 缺少 primaryMachine 时报 upstream_error", async () => {
   const fetchImpl = fakeFetch(async () => jsonResponse({ id: "jam_03TEST" }))
-  const app = new CapyAppClient(fetchImpl, undefined, { currentVersion: async () => "0.14.0" })
+  const app = new CapyAppClient(fetchImpl, undefined, { currentVersion: async () => FALLBACK_DESKTOP_VERSION })
   await assert.rejects(
     () => app.createJam("jwt-token", "org_1", {
       jamId: "jam_x",
@@ -439,7 +472,7 @@ test("CapyAppClient.getJam 走 POST /jams/by-id + storeHeaders + NDJSON detail",
     status: 200,
     headers: { "content-type": "application/x-ndjson" },
   }))
-  const app = new CapyAppClient(fetchImpl, undefined, { currentVersion: async () => "0.14.0" })
+  const app = new CapyAppClient(fetchImpl, undefined, { currentVersion: async () => FALLBACK_DESKTOP_VERSION })
   const clientId = "0123456789abcdef0123456789abcdef"
   const result = await app.getJam("jwt-token", "org_1", "jam_1", undefined, clientId)
   assert.deepEqual(result, { id: "jam_1", status: "running", ask: { kind: "credits", text: "no credits" } })
@@ -471,7 +504,7 @@ test("CapyAppClient.getJam 保留 runStatus，供线程复用判断是否真正�
     status: 200,
     headers: { "content-type": "application/x-ndjson" },
   }))
-  const app = new CapyAppClient(fetchImpl, undefined, { currentVersion: async () => "0.14.0" })
+  const app = new CapyAppClient(fetchImpl, undefined, { currentVersion: async () => FALLBACK_DESKTOP_VERSION })
   assert.deepEqual(await app.getJam("jwt-token", "org_1", "jam_1"), {
     id: "jam_1",
     status: "idle",
@@ -483,13 +516,13 @@ test("CapyAppClient.getJam 支持 JSON frames、missing 与 error 帧", async ()
   const framesFetch = fakeFetch(async () => jsonResponse({
     frames: [{ shape: "detail", type: "records", records: [{ id: "jam_2", status: "failed" }], missing: [] }],
   }))
-  const framesApp = new CapyAppClient(framesFetch, undefined, { currentVersion: async () => "0.14.0" })
+  const framesApp = new CapyAppClient(framesFetch, undefined, { currentVersion: async () => FALLBACK_DESKTOP_VERSION })
   assert.deepEqual(await framesApp.getJam("jwt", "org_1", "jam_2"), { id: "jam_2", status: "failed" })
 
   const missingFetch = fakeFetch(async () => new Response(JSON.stringify({
     shape: "detail", type: "records", records: [], missing: ["jam_missing"],
   }), { status: 200, headers: { "content-type": "application/x-ndjson" } }))
-  const missingApp = new CapyAppClient(missingFetch, undefined, { currentVersion: async () => "0.14.0" })
+  const missingApp = new CapyAppClient(missingFetch, undefined, { currentVersion: async () => FALLBACK_DESKTOP_VERSION })
   await assert.rejects(
     () => missingApp.getJam("jwt", "org_1", "jam_missing"),
     (error) => error instanceof CapyError && error.kind === "upstream_error" && error.status === 502 && error.detail === "missing",
@@ -498,7 +531,7 @@ test("CapyAppClient.getJam 支持 JSON frames、missing 与 error 帧", async ()
   const suspendedFetch = fakeFetch(async () => new Response(JSON.stringify({
     shape: "detail", type: "error", ids: ["jam_1"], code: ACCOUNT_SUSPENDED_TAG, retryable: false,
   }), { status: 200, headers: { "content-type": "application/x-ndjson" } }))
-  const suspendedApp = new CapyAppClient(suspendedFetch, undefined, { currentVersion: async () => "0.14.0" })
+  const suspendedApp = new CapyAppClient(suspendedFetch, undefined, { currentVersion: async () => FALLBACK_DESKTOP_VERSION })
   await assert.rejects(
     () => suspendedApp.getJam("jwt", "org_1", "jam_1"),
     (error) => isAccountSuspended(error) && error.status === 403,
@@ -507,7 +540,7 @@ test("CapyAppClient.getJam 支持 JSON frames、missing 与 error 帧", async ()
   const forbiddenFetch = fakeFetch(async () => new Response(JSON.stringify({
     shape: "detail", type: "error", ids: ["jam_1"], code: "capy/Forbidden", retryable: false,
   }), { status: 200, headers: { "content-type": "application/x-ndjson" } }))
-  const forbiddenApp = new CapyAppClient(forbiddenFetch, undefined, { currentVersion: async () => "0.14.0" })
+  const forbiddenApp = new CapyAppClient(forbiddenFetch, undefined, { currentVersion: async () => FALLBACK_DESKTOP_VERSION })
   await assert.rejects(
     () => forbiddenApp.getJam("jwt", "org_1", "jam_1"),
     (error) => error instanceof CapyError && error.kind === "upstream_error" && error.status === 403,
@@ -746,14 +779,14 @@ test("CapyAppClient.accountStatus 探测 /app/me 并识别暂停", async () => {
     return jsonResponse({ _tag: ACCOUNT_SUSPENDED_TAG, message: "suspended" }, 403)
   })
   const suspendedClient = new CapyAppClient(suspendedFetch, undefined, {
-    currentVersion: async () => "0.14.0",
+    currentVersion: async () => FALLBACK_DESKTOP_VERSION,
   })
   const suspended = await suspendedClient.accountStatus("jwt", undefined, "0123456789abcdef0123456789abcdef")
   assert.deepEqual(suspended, { ok: false, status: 403, tag: ACCOUNT_SUSPENDED_TAG, suspended: true })
 
   const okFetch = fakeFetch(async () => jsonResponse({ id: "user_1" }))
   const okClient = new CapyAppClient(okFetch, undefined, {
-    currentVersion: async () => "0.14.0",
+    currentVersion: async () => FALLBACK_DESKTOP_VERSION,
   })
   assert.deepEqual(await okClient.accountStatus("jwt"), { ok: true })
 })
@@ -917,6 +950,6 @@ test("客户端画像统一：rememberDesktopVersion 同步更新所有通道共
   m.rememberDesktopVersion("0.15.0")
   assert.equal(m.activeDesktopVersion(), "0.15.0")
   assert.ok(m.UA.includes("Capy/0.15.0"))
-  m.rememberDesktopVersion("0.14.0")
+  m.rememberDesktopVersion(FALLBACK_DESKTOP_VERSION)
   assert.equal(m.UA, before)
 })

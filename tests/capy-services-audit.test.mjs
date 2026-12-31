@@ -133,6 +133,39 @@ test("free model discovery tolerates malformed routing and cache responses", asy
   assert.deepEqual(await cache.load("malformed", async () => null), [])
 })
 
+test("routing 父级关闭时，ticked:true 的子项不能单独补入免费目录", () => {
+  const models = [{ entryId: "test/child-ads", ticked: true, ads: true }]
+  const active = { enabled: true, status: "active", ticks: [{ ticked: true, models }] }
+  for (const override of [
+    { enabled: false }, { ticks: [{ ticked: false, models }] },
+    ...["auth_required", "revoked", "error", "disabled", " Inactive ", "unavailable", "expired", "SUSPENDED"]
+      .map(status => ({ status })),
+  ]) {
+    const routing = { credentials: [{ ...active, ...override }] }
+    assert.deepEqual(extractRoutingFreeIds(routing), [], JSON.stringify(override))
+    assert.deepEqual(mergeFreeModelSources(null, routing), [])
+  }
+})
+
+test("routing 兼容旧目录与未知状态，过滤仅作用于当前来源和当前 tick", () => {
+  const duplicate = { entryId: "test/same-ads", ticked: true }
+  const routing = { credentials: [
+    { enabled: false, ticks: [{ models: [{ ...duplicate, name: "disabled" }] }] },
+    { enabled: true, status: "active", ticks: [
+      { ticked: false, models: [{ ...duplicate, name: "unchecked" }] },
+      { ticked: true, models: [
+        { ...duplicate, name: "active" }, { id: "test/skip-ads", ticked: false }, { id: "test/paid-ads", ads: false },
+      ] },
+    ] },
+    { ticks: [{ models: [{ id: "test/legacy-ads" }] }] },
+    { status: "future", ticks: [{ models: [{ entryId: "test/unknown-ads" }] }] },
+  ] }
+  const items = mergeFreeModelSources([], routing)
+  assert.deepEqual(items.map(m => m.id), ["test/same-ads", "test/legacy-ads", "test/unknown-ads"])
+  assert.equal(items[0].name, "active")
+  assert.ok(items.every(m => m.free && m.ads))
+})
+
 test("usage ignores blank, boolean, and negative token fields", () => {
   const blank = buildUsage({ tokens: { inputTokens: " ", outputTokens: null } }, {})
   assert.equal(blank.windows.length, 1)

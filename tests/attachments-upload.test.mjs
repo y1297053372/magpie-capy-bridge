@@ -146,7 +146,9 @@ for (const kind of ["text", "new", "shift", "reencoded"]) {
     assert.equal(response.status, 200);
     assert.deepEqual(f.puts(), current ? [1, 2] : [1]);
     assert.deepEqual(f.counts(), [current ? 2 : 1, 1, 1, 1, 0]);
-    assert.deepEqual(f.payloads("/message")[0].files?.map(file => file.name) ?? [], current ? ["new.png"] : []);
+    const payload = f.payloads("/message")[0];
+    assert.equal(Object.hasOwn(payload, "files"), current);
+    if (current) assert.deepEqual(payload.files.map(file => file.name), ["new.png"]);
   });
 }
 
@@ -294,7 +296,7 @@ test("附件续聊：文字续聊发送时发现线程缺失，补回全部历�
   assert.equal((await f.send([first])).status, 200);
   f.expire();
   assert.equal((await f.send([first, reply, nextQuestion])).status, 200);
-  assert.equal(f.payloads("/message")[0].files, null);
+  assert.equal(Object.hasOwn(f.payloads("/message")[0], "files"), false);
   assert.deepEqual(f.payloads("/jams")[1].files.map(({ name, mediaType }) => [name, mediaType]),
     [["old.png", "image/png"], ["doc.pdf", "application/pdf"]]);
   assert.deepEqual(f.counts(), [2, 2, 1, 1, 0]);

@@ -26,12 +26,22 @@ function effortList(raw) {
   return list.filter((m) => typeof m === "string" && m.trim());
 }
 
+// 仅排除明确不可用的来源。旧目录可能没有状态，未知值也不能推断为禁用。
+const INACTIVE_ROUTING_STATUSES = new Set([
+  "auth_required", "revoked", "error", "disabled", "inactive", "unavailable", "expired", "suspended"
+]);
+
 export function extractRoutingFreeIds(body) {
   const ids = new Map();
   const credentials = Array.isArray(body?.credentials) ? body.credentials : [];
   for (const cred of credentials) {
+    const status = typeof cred?.status === "string" ? cred.status.trim().toLowerCase() : "";
+    if (cred?.enabled === false || INACTIVE_ROUTING_STATUSES.has(status))
+      continue;
     const ticks = Array.isArray(cred?.ticks) ? cred.ticks : [];
     for (const tick of ticks) {
+      if (tick?.ticked === false)
+        continue;
       const models = Array.isArray(tick?.models) ? tick.models : [];
       for (const m of models) {
         const id = String(m?.entryId ?? m?.id ?? "").trim();

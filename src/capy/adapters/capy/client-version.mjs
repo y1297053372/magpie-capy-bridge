@@ -4,7 +4,7 @@ import path from "node:path";
 
 export const CAPY_DOWNLOAD_URL = "https://capy.ai/download";
 export const CAPY_UPDATE_MANIFEST_URL = "https://downloads.capy.ai/stable/latest.yml";
-export const FALLBACK_DESKTOP_VERSION = "0.14.0";
+export const FALLBACK_DESKTOP_VERSION = "0.14.1";
 export const DESKTOP_CHROME_VERSION = "156.0.8078.100";
 export const DESKTOP_ELECTRON_VERSION = "45.3.3";
 // 进程级唯一客户端画像：任何通道探测到新版本后，UA 与 clientVersion 一起更新。
@@ -164,10 +164,10 @@ export function createDesktopVersionProbe(options = {}) {
 
   return {
     cachedVersion: () => cached?.version ?? FALLBACK_DESKTOP_VERSION,
-    async currentVersion() {
-      if (cached && cached.atMs !== null && now() - cached.atMs < ttlMs)
+    async currentVersion({ force = false } = {}) {
+      if (!force && cached && cached.atMs !== null && now() - cached.atMs < ttlMs)
         return cached.version;
-      if (now() < negativeUntil)
+      if (!force && now() < negativeUntil)
         return fallbackVersion();
       if (!inFlight) {
         inFlight = probe()

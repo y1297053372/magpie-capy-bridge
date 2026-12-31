@@ -1,10 +1,10 @@
 # 实现细节与协议参考
 
-> 对应代码：**v1.0.0**。本文只描述代码里真实存在的行为；与旧版文档不一致的地方在 §13 列出。
+> 对应代码：**v1.0.1**。本文只描述代码里真实存在的行为；与旧版文档不一致的地方在 §13 列出。
 
 ## 1. 范围、基线与代码地图
 
-- 对齐的 Capy 桌面端：`0.14.0`（Electron `45.3.3`、Chromium `156.0.8078.100`）。逆向对象是安装包 `resources/app.asar` 解包后的主进程 `out/main/main.js` 与渲染层 `index-*.js`、`jams-*.js`、`palette-*.js`、`store.worker-*.js`。
+- 协议基线为 Capy Desktop `0.14.1`（Electron `45.3.3`、Chromium `156.0.8078.100`）。核对范围包括安装包 `resources/app.asar` 内的主进程 `out/main/main.js` 和渲染层 `index-*.js`、`jams-*.js`、`events-*.js`、`models-*.js`、`store.worker-*.js`。
 - 版本探测（`adapters/capy/client-version.mjs`）：`currentVersion()` 立即返回当前值，后台探测 `https://downloads.capy.ai/stable/latest.yml`（`version:` 行，超时 4 秒）与 `https://capy.ai/download`（`Version x.y.z`，超时 6 秒）；成功结果缓存 24 小时并写 `stateDir/desktop-version.json`，失败负缓存 5 分钟；探测成功后 `UA` 与设备隧道 `clientVersion` 全进程同步更新。落盘版本只作兜底与首屏 UA，不命中新鲜 TTL。
 - 逆向只读取安装包与公开协议字段，不读取或输出本机 `%APPDATA%\Capy` 下的凭据值；本插件不拿本机已登录账号做真实对话或建线程。
 - 代码地图：
@@ -64,7 +64,7 @@
 
 ### 2.3 桌面端 UA
 
-`Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Capy/<version> Chrome/156.0.8078.100 Electron/45.3.3 Safari/537.36`，`<version>` 默认 `0.14.0`，探测成功后更新。
+`Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Capy/<version> Chrome/156.0.8078.100 Electron/45.3.3 Safari/537.36`，`<version>` 默认 `0.14.1`，探测成功后更新。
 
 ### 2.4 Clerk 原生请求
 
@@ -109,7 +109,7 @@
 - 只写有值字段，缺失字段省略（不是显式 `null`）；`files`、`promptVariant`、`reasoningMode`、`model.modes` 仅在存在时出现；`model.reasoningMode` 只在模型声明的 `reasoningModes` 内发送。
 - `device.workspace` 来自 `MAGPIE_CAPY_WORKSPACE`：`linked:<绝对目录>`、`worktree[:repo1,repo2]` 或 JSON；支持 `linked`（`root`，可选 `roots` 映射）与 `worktree`（可选 `repos`、`base`、`startFromOrigin`、`root`）。不设时自动解析，匹配不到才用 `{ "kind": "worktree" }`。
 - `MAGPIE_CAPY_DEVICE_ID` 覆盖 `device.deviceId`；此时插件不再连接自己的无头设备。
-- `deviceGrant` 不实现：生产版 0.14.0 只对 staging tunnel host 配置了 device trust pin，生产 tunnel host 没有 pin，渲染层 signer 返回 `undefined`，桌面端实际不发送该字段。
+- 插件未实现 `deviceGrant`。0.14.1 的主进程静态配置中仅看到 staging 隧道主机的 device trust pin。生产端是否强制签发仍需联验。
 - `promptVariant`：默认不发；`MAGPIE_CAPY_PROMPT_VARIANT=minimal` 显式尝试，遇 403 回退为不带 variant 并记住该账号（`minimal-gate.mjs`）。
 
 ### 3.2 自动项目/工作区解析
@@ -135,8 +135,8 @@
 
 | 模块 | 职责与交接 |
 |---|---|
-| `device-tunnel.mjs`（583 行） | `HeadlessDevice` 管理握手、心跳、重连、收包流表和响应目标。`handleStream` 拼合正文并解析 JSON，将请求、目标和 `respond` 回调交给 `routeInvocation`。回调经 `finishResponse` 校验目标并向原连接发送。 |
-| `device-tunnel-frame.mjs` | `encodeDataFrame` / `decodeDataFrame` 用 4 字节无符号大端流号标识二进制帧。短于 4 字节或非二进制输入解码为 `null`。`writeTunnelResponse` 按 `response`、正文分帧、`close` 的顺序发送，任一步返回 `false` 即停止。该模块还提供 `headerValue` 与 `tunnelCloseReason`。 |
+| `device-tunnel.mjs` | `HeadlessDevice` 管理握手、心跳、重连、收包、窗口和响应目标。`handleStream` 拼合正文并解析 JSON，将请求、目标和 `respond` 回调交给 `routeInvocation`。回调经 `finishResponse` 校验目标并向原连接发送。 |
+| `device-tunnel-frame.mjs` | `decodeTunnelControl` 校验 JSON 控制帧，序列化上限为 65536 字节。`encodeDataFrame` / `decodeDataFrame` 用 4 字节无符号大端流号标识二进制帧。流号为 0、空正文、超长分片和截断帧均解码为 `null`。`writeTunnelResponse` 按 `response`、正文分帧、`close` 的顺序发送，返回 `null` 表示等待额度，`false` 表示写入失败。 |
 | `invocation-router.mjs` | `routeInvocation` 统一处理隧道请求与已解析的调用。`/v1/git/capture` 返回空仓库列表。调用查询与取消先按作用域和 jam 查找，POST 执行请求由 `invocations.begin` 登记，仅新认领的调用进入 `dispatchInvocation`。可用回调独立测试，无需连接 WebSocket。 |
 
 `dispatchInvocation` 先检查恢复限制。恢复首轮仅允许 `RECOVERY_ALLOWED_HANDLERS` 中的 `worktree_ensure`、`worktree_list`、`mcp_sync`。随后依次处理框架文件读取、开场探测、`routeMcpSync`、工具桥 `hold`、机器能力拒绝、内部长输出和机器工具执行。已匹配的探测未返回结果且原响应目标已失效时停止执行。已挂起的调用等待桥接结果，其他分支由调用登记表完成响应。查询和取消的防重边界见 §5.9。
@@ -148,14 +148,20 @@
 - `installId` = `inst_` + 32 位十六进制（`newInstallId()`），随设备凭据持久化；旧状态文件缺失时生成并回写。
 - `hardware`：Windows 下连接前用 PowerShell/CIM 探测（4 秒超时、进程内缓存）并映射 `formFactor`（cloud/server/laptop/desktop）、`vendor`、`model`、`modelIdentifier`（Lenovo 将 `version` 映射为 `model`、`Win32_ComputerSystem.Model` 映射为 `modelIdentifier`），保留 `chip`/`cpuCores`/`memoryBytes`/`osName`/`osVersion`；探测失败或非 Windows 回退 Node 基础字段；无效值（`HARDWARE_INVALID` 列表）省略，不伪造。`drive`/`driveEngineVersion`/`driveProtocolVersion` 在 Windows 省略；`trust` 在生产版无 pin 时省略。
 - `workspaces` 上报：配置 `MAGPIE_CAPY_WORKSPACE=linked:<目录>` 时包含该目录（`roots` 映射拆成多条并按仓库归属填充 `repos`；无映射时尝试从 `git remote origin` 推断 `owner/repo`）；连接前读取 `/devices`，把其他设备上、且本机真实存在的 linked 目录镜像到无头设备；`worktree` 工作区不上报。
-- `session-config`：校验 `orgId` 后发送 `workspaces-changed`、`ready`，启动 10 秒客户端 `ping`；收到服务端 `ping` 回 `pong`。`READY_TIMEOUT_MS = 15000`。
-- 心跳自检：每 10 秒 `ping`；超过 25 秒（`PING_TIMEOUT_MS`）没收到云端任何控制帧（`ping`/`pong`/`session-config` 等）则 `close(4002, "heartbeat timeout")` 并触发重连；日志 `capy device tunnel heartbeat timeout`。
-- `tunnelCloseReason` 给关闭原因分类。`disconnected` 包括 1006 和心跳超时，握手后走 `scheduleReconnect()`。默认 `reconnectBaseMs = 2000`，延迟为 `min(30000, base * 2^min(attempt,4))` 毫秒，加小于 `min(400, base)` 毫秒的随机抖动。成功握手重置普通重试计数。主动关闭清除重连定时器，显式 `ensure()` 也会接管尚未执行的重连。
+- 收到 `session-config` 后，若带有非空 `orgId` 则校验配对组织。随后发送 `workspaces-changed`、`ready`，每 10 秒发送一次 `ping`，收到服务端 `ping` 回 `pong`。本地握手超时（`READY_TIMEOUT_MS = 15000`）先退役连接，再以 4000 关闭，等待方收到 `device_connect_timeout`。
+- `tunnelCloseReason` 优先按服务端关闭码识别 4000（`refused`）和 4001（`update-required`）。握手前后都适用，原因文本为空或包含鉴权字样也不会触发 `device_token_rejected`、清除设备凭据或重新配对。两者停止自动重连，按账号退避 60 秒。退避期间 `ensure()` 返回 `upstream_unavailable`，内部错误码分别为 `device_refused` 和 `device_update_required`，附剩余 `retryAfterMs`。
+- 4001 另触发后台版本探测 `currentVersion({ force: true })`，跳过成功与失败缓存的有效期，复用在途请求。探测失败仍保留上次已知版本或冷启动回退值。下次建连使用同一版本快照生成 UA 和 `hello.clientVersion`。
+- 1006（`disconnected`）和 4002（`displaced`）在握手后走 `scheduleReconnect()`。超过 25 秒没有任何入站消息时，心跳检查记录 `capy device tunnel heartbeat timeout`，以 4002 关闭并重连。默认 `reconnectBaseMs = 2000`，延迟为 `min(30000, base * 2^min(attempt,4))` 毫秒，加小于 `min(400, base)` 毫秒的随机抖动。成功握手重置普通重试计数。主动关闭清除重连定时器，显式 `ensure()` 也会接管尚未执行的重连。
 - 仅已握手且 4003 原因完整匹配 `Response on unknown stream: <数字>` 才归为 `unknown_stream`。独立预算 `UNKNOWN_STREAM_RETRY_LIMIT = 3`，默认退避 2、4、8 秒加抖动，包含本次恢复期间的握手重试。短暂握手成功不重置预算，下一次断开时若本次在线至少 `STABLE_CONNECTION_MS = 60000` 才重置。耗尽后仍可由新请求显式建连。
-- `rejected`、`suspended`、`unclassified_4003` 均停止自动重连。握手中关闭交给等待方，后两类不触发重新配对。`HeadlessDeviceRuntime.connect` 保留一次账号状态探测，遇到 `stopReconnect` 停止该轮重试。关闭日志 `capy device tunnel closed` 只含进程内 `connectionId`、`code`、原因类别 `reason` 和 `willReconnect`。成功自动重连记录 `device_tunnel_reconnected`。
-- 每次 `open` 由 `openResponse` 绑定原 WebSocket 和独立响应目标。同一连接上未结束的流号不能重复打开。`streams` 只管理收包，收到足够的 `content-length` 字节或入站 `close` 即取消接收计时器并释放槽位。`responses` 保留目标，直到 `finishResponse` 核对实例并一次性取走，或 `retireConnection` 清掉该连接的半包、计时器和等待回调。重连后同号流拥有独立目标。
+- 4401、4403 和明确的鉴权拒绝归为 `rejected`，账号暂停文本优先归为 `suspended`。其余无法分类的 4003 为 `unclassified_4003`。这三类都停止自动重连，仅握手阶段的 `rejected` 会产生 `device_token_rejected`。运行时先探测一次账号状态，排除暂停后才可能重新配对。4000 和 4001 跳过该探测。
+- 关闭日志 `capy device tunnel closed` 记录进程内 `connectionId`、`code`、原因类别 `reason` 和 `willReconnect`，4000 和 4001 另记 `retryAfterMs`。成功自动重连记录 `device_tunnel_reconnected`。
+- 每次 `open` 由 `openResponse` 绑定原 WebSocket 和独立响应目标。同一连接上未结束的流号不能重复打开。`streams` 只管理收包，收到足够的 `content-length` 字节或入站 `close` 即取消接收计时器并释放槽位。`responses` 在执行调用和等待补窗期间保留目标，直到写完、失败、收到 `reset` 或连接退役。重连后同号流拥有独立目标。
 - 响应头、数据和结束帧通过 `writeFrame` 逐帧核对原连接。按字节切分正文，每帧 1 到 `TUNNEL_DATA_CHUNK_MAX = 65536` 字节，另有 4 字节流号。发送失败立刻停止并记录 `device_response_send_failed`。连接结束时尚未回包的目标记录 `device_response_dropped`。两者都只记录连接序号和流号。本地写入成功不能证明上游已收到。
-- 流与限额：`MAX_CONCURRENT_STREAMS = 16`、`STREAM_IDLE_TIMEOUT_MS = 60000`、`MAX_READ_BYTES = 8 MiB`、`MAX_STREAM_BYTES = 32 MiB`、`BASH_OUTPUT_LIMIT = 4 MiB`、`AUDIT_COMMAND_LIMIT = 200`。
+- 双向流控按正文的字节数记账。每流初始窗口为 `TUNNEL_STREAM_WINDOW = 262144`（256 KiB），同一连接共享 `TUNNEL_CONNECTION_WINDOW = 2097152`（2 MiB）。`{"type":"credit","streamId":0,"bytes":n}` 只补连接窗，正流号只补对应流。忽略非正整数、累计超窗和已失效流的授权。
+- 发送时 `flushResponse` 取剩余正文、单帧上限和两级可用额度的最小值，任一窗口为零就暂停。补窗后从同一缓冲区的原偏移续写，响应头只发一次。连续 30 秒无进展则发送 `reset`（`reason: "credit timeout"`）并按写入失败结算。
+- 接收时每流累计到 128 KiB 即归还单流额度和该流尚未归还的连接额度。小请求的连接额度可合并，合计达到 1 MiB 即整批归还，保留各流的单流累计值。分片跨过阈值时按实际字节数归还。补窗帧写入失败时以 4002 关闭连接。若收到入站 `close` 时正文仍短于声明的 `content-length`，发送 `reset`（`incomplete request`）并丢弃半包。
+- 收到 `{"type":"reset","streamId":id,"reason":"cancel"}` 后，释放半包和定时器，解绑该响应目标，等待发送的 Promise 以 `false` 结束。半包只归还尚未确认的连接接收额度。已经写出的响应字节仍须由对端补窗。重复 `reset` 和迟到回调不再写入。每条连接记住最近 1024 个重置流号，连接退役时清空记录并重建窗口。重置只终止该流的响应，逻辑调用仍按 §5.9 防重和查询，隧道不会重放工具。
+- 流与限额包括 `MAX_CONCURRENT_STREAMS = 16`、`STREAM_IDLE_TIMEOUT_MS = 60000`、`MAX_READ_BYTES = 8 MiB`、`MAX_STREAM_BYTES = 32 MiB`、`BASH_OUTPUT_LIMIT = 4 MiB`、`AUDIT_COMMAND_LIMIT = 200`。
 - 设备 token 存储：Windows 用 DPAPI 加密保存为 `tokenCiphertext`；其他平台明文保存但目录 0700、文件 0600。状态目录可用 `MAGPIE_CAPY_STATE_DIR` 覆盖。
 - 机器工具（`machine-capability.mjs`）：默认 `files`（`worktree_ensure`、`worktree_list`、`read`、`file_read`、`write`、`edit`、`file_write`）；`full` 额外允许 `bash`；`off` 全部拒绝；`bash_output`/`volume_landed`/`volume_probe` 未实现。非法取值告警后按 `files`。`bash` 使用环境变量白名单、不加载 profile、超时杀进程组，审计只记命令摘要（≤200 字符）、耗时与退出码，不记 stdout/stderr。拒绝文案带当前模式与允许列表，并明确要求不要重试（`files` 下 `bash`：「不要重试 bash；请改用文件工具，或告知用户设置 `MAGPIE_CAPY_MACHINE_TOOLS=full` 并重启」）。
 - 路径约束（`machine-path.mjs`）：拒绝 NUL、Windows UNC/设备路径、盘符相对路径、符号链接逃逸；`worktree_ensure` 的 root 必须位于 worktree base 内（或精确匹配已配置/镜像的 linked 根目录）；`JamRootRegistry` 记录每个 jam 的根（TTL 30 分钟、最多 64 条）。
@@ -321,7 +327,7 @@
 ## 6. realtime WebSocket
 
 - 端点 `wss://realtime-production.cloud.capy.ai/realtime`；握手头 `origin: capy://app` 与桌面端 UA。
-- 连接后发送 `auth`（`token`）与 `subscribe`（`jamId`、`scopes: ["jam:<jamId>"]`、`jamOnlyTables: ["ledger","machine","machine_backing","mobile_session"]`）。
+- 连接后先发 `auth`（`token`），再发订阅帧。默认订阅为 `{"type":"subscribe","scopes":["jam:<jamId>"],"jamOnlyTables":["ledger","machine","machine_backing","mobile_session"]}`。接收 `delta` 时核对顶层 `jamId`。
 - 消费 `llm-event`：`text-delta`、`reasoning-delta`、`tool-input-start`/`tool-input-delta`（仅 `message_user` 或已跟踪 id）、`tool-call`、`step-finish`/`finish`（usage）、`provider-error`；以及 `run-end`、`turn-end`、`subscribed`、`pong`。
 - 心跳：15 秒 `ping`（`PING_INTERVAL_MS`），10 秒内未收到 `pong`（`PONG_TIMEOUT_MS`）判定不可用；`SETTLE_MS = 1500` 用于等待 `run-end`/`turn-end` 收尾；`nativeToolSettleMs = 30000`。
 - 实时流按 `exp - 5000ms` 调度 `refreshToken` 并重发 `auth`，无法解析 `exp` 时 `AUTH_RENEW_FALLBACK_MS = 45000`。普通流 `openRealtime` 和摘要流 `streamCompactionSummary` 的回调都向 `sessionJwt` 传入 `{ forceRefresh: true }`。
@@ -509,7 +515,7 @@ Responses 按账号和组织查找 `previous_response_id`。引用失效时，�
 - `rewindPointOf` 要求末尾连续 1 至 16 条 user 之前的整段历史与核对点匹配，首条问题变化且非纯快照。还须无回填、无 pending、原映射未标记 held、同组无冲突或已知相同问题，映射及引用容量足够，完整提示词无需裁剪。只读探测确认 idle/failed 后，按当前完整输入从下标 0 准备附件并创建独立线程，`historyKind=rewind`。不向旧线程续发、不中断旧线程、不触发轮换清理。旧版快照、单纯回放或证据不足仍保留原映射并拒绝。
 - `replaceJamIfCurrent` 的分叉模式在正常完成或首次交付 held 工具前保存新对象和引用，保留父映射与旧引用。失败回滚，记录 `rewind_failed` 或 `rewind_committed`。新键独立，`forkOf` 为初始会话键的摘要。`keyForDeclared` 按最长非系统前缀选支并在取锁后复核，也允许分支自身的已验证回合再次分叉。多支并存且无法判定归属时拒绝。分支重复提交完全相同的输入时不重发，普通主支的重复问题仍沿用原规则。分支跟随原 TTL 和容量限制。
 - 失配时缺少尾部 user 或超过 16 条会返回 400。`isContextOnly` 在复用探测和轮换前检查本轮增量，也覆盖派生会话和 Responses 增量。失配尾部由 `declaredHistory.changed` 检查。忽略普通 assistant 回声后，只有系统消息、空 user、合成工具图片或符合 `isSnapshotOnly` 开头格式的 DSH 时间与记忆快照时返回 400。普通问题中提及快照不会触发拦截。真实问题和后附快照整块发送，工具结果仍按挂起调用编号结算。
-- 普通增量通过 `POST /app/orgs/{orgId}/jams/{jamId}/message`（`delivery: "queue"`，`clientKey` 为独立 UUID，载荷显式带 `mentions: []`、`model`/`files`/`editOf`/`switchTo`/`retryOf` 的 null 值）投递。去掉开头的纯文本答复回声后，连续 user 消息以空行合并，混合消息由 `buildDeltaPrompt` 整理。旧信封模式下工具提示词变化时追加新指令，从带工具切到无工具时 Chat Completions 可新建线程，Responses 增量模式追加「本轮没有提供工具」说明。带附件时同时发送上传后的 `files`。成功后更新完整输入的 `sentCount` 与前缀哈希，投递后失败或取消保留映射并标记 `needsProbe`（首次失败时绑定 `sentCount = messages.length - 1` 与前缀哈希）。普通问题完全重复时可重发最后一条消息。主轨工具回填不走普通投递。
+- 普通增量通过 `POST /app/orgs/{orgId}/jams/{jamId}/message` 投递，载荷见 §9。去掉开头的纯文本答复回声后，连续 user 消息以空行合并，混合消息由 `buildDeltaPrompt` 整理。旧信封模式下工具提示词变化时追加新指令，从带工具切到无工具时 Chat Completions 可新建线程，Responses 增量模式追加「本轮没有提供工具」说明。带附件时同时发送上传后的 `files`。成功后更新完整输入的 `sentCount` 与前缀哈希，投递后失败或取消保留映射并标记 `needsProbe`（首次失败时绑定 `sentCount = messages.length - 1` 与前缀哈希）。普通问题完全重复时可重发最后一条消息。主轨工具回填不走普通投递。
 - 普通续聊时，`sendMessage` 确认原线程缺失才丢弃映射。普通 Chat Completions 回退新建线程，`previous_response_id`/`conversation` 返回 400 并提示重发完整对话历史。记忆快照换位和前述工具恢复各自保留原线程保护。线程忙或等待时返回 503 且保留映射，线程 `failed` 复用同一线程重试。复用线程的实时流在产出前失败时不回退公共 SSE。
 **按账户持久化与旧快照迁移**
 
@@ -711,7 +717,10 @@ Responses 按账号和组织查找 `previous_response_id`。引用失效时，�
 
 - 模型目录完全来自实时接口，不内置静态模型表：公共 `GET /api/v1/models`（`billing`：`Free`/`Capy API`、`reasoningModes`、`contextLimit`、`outputLimit`）+ 登录后 `GET /app/models?orgId=`（`efforts`、`limits.context/output`、`pricing`、`ads`、`byok`、`unavailable` 等）并合并 `GET /app/orgs/{org}/models/routing` 的免费 `-ads` 发现；同一 id 取并集（推理档并集、上限优先取 app 的 `limits`、`free`/`ads` 取并集），app 独有模型追加到末尾。
 - 免费判定只按实时数据：公共目录 `billing === "Free"`，或 app 明确一方零消耗（`auth === "capy"`、非 `byok`、非 `unavailable`、`route` 非 locked/skipped、`pricing` 非空且 `input`/`output` 为 0，`cacheRead`/`cacheWrite` 若存在也必须为 0）；app 明确收费或 BYOK 的模型不会被 routing 再标免费；不再有硬编码免费名单。
-- routing 免费发现（`extractRoutingFreeIds`）：只收 `entryId`/`id` 以 `-ads` 结尾、`ticked !== false`、`ads !== false` 的条目，并**硬编码** `reasoningModes: ["none","low","high","max"]`、`free: true`、`ads: true`。
+- `extractRoutingFreeIds` 按 `credentials[].ticks[].models[]` 逐层筛选。`enabled === false` 的凭据、状态为 `auth_required`、`revoked`、`error`、`disabled`、`inactive`、`unavailable`、`expired` 或 `suspended` 的凭据，以及 `tick.ticked === false` 的分组均整组跳过，子项即使 `ticked: true` 也不能覆盖。状态去除首尾空白后忽略大小写，缺字段或状态未知时沿用旧目录行为。
+- 通过父级校验后只收 `entryId`/`id` 以 `-ads` 结尾、`ticked !== false`、`ads !== false` 的子项。补录项固定使用 `reasoningModes: ["none","low","high","max"]`、`free: true`、`ads: true`。
+- 续发使用 `POST JAM/message`，其中 `JAM` 为 `/app/orgs/{orgId}/jams/{jamId}`。`sendMessage` 保留 `text`、`mentions`（默认 `[]`）、`delivery`（默认 `"queue"`）与 `clientKey`。优先使用调用方传入的键，缺省时生成 UUID，同一投递的传输重试沿用原键。提供非空 `modelId` 时发送 `model`，按需包含 `reasoningMode` 和 `modes`。
+- 仅非空附件数组写入 `files`。按输入保留 `editOf`、`switchTo`、`retryOf`（事件 ID 或 `{eventId, handoffId}`），无值时省略这些键，不发送 `null`。仅显式 `input.retry === true` 时发送 `retry: true`，与控制 HTTP 重试的选项分开。
 - 多模态能力：实时接口不提供图片/PDF 能力字段；`VERIFIED_INPUT_CAPABILITIES` 只对 `deepseek/deepseek-v4.1-flash-1214-ads` 与 `deepseek/deepseek-v4.1-flash-ads` 标注 `image: true`，其余模型按纯文本处理不虚报；上下文/输出上限来自实时 `limits`，未知则不填（`limit.context` 回落 `128000`）。
 - `provider.models` 每条模型写全 `capabilities.input` 五个布尔、`capabilities.output` 五个布尔、`toolcall`、`attachment`、`reasoning`、`temperature: false`、`interleaved: false`、`modalities`、`variants`；`free` 仅在 true 时写。
 - 快照：最近一次成功获取并合并的目录写入 `stateDir/model-catalog.json`，只用于未登录时 `config().models` 的初始声明与实时接口临时不可用时的兜底；全新状态目录在首次登录拉取前模型表为空。`CatalogUseCase` 对同账号并发请求做 inflight 去重，内存缓存 10 分钟（`DEFAULT_TTL_MS`）；app 目录缓存 5 分钟（`AppFreeModelCache`，两源都失败时不用空结果覆盖旧缓存）。
@@ -812,7 +821,7 @@ Responses 按账号和组织查找 `previous_response_id`。引用失效时，�
 - 默认沿用普通会话规则。只有启用 §8.3 并匹配显式登记的摘要票据才隔离摘要。正文关键词和用途头不能代替票据。
 - `MAGPIE_CAPY_REALTIME=0` 同时关闭线程复用与原生工具桥主轨（回退旧 JSON 信封）。
 - `ToolBridgeHub` 类默认 `waitMs = 300000`，但 `index.mjs` 传入默认 `600000`。
-- CHANGELOG 0.4.1 的「621 pass / 45/45」是历史数字。当前门禁 10/10，语义测试 2615/2615。P0 云端压缩续流新增 32 项，P1 跨客户端压缩适配新增 55 项。短效 JWT 与原生工具阻断引导新增 35 项回归。R1–R4 在 2379 项基础上新增 114 项（线程状态与消息投影 52、设备帧与调用路由 9、流处理与工具映射 34、SQLite 存储 19）。阶段 21 后真机联调修复曾新增 2 项回归（`capy-device` ULID + 主目录回读、`capy-compaction-bridge` 运行期热开/热关），阶段 21 新增审查与直测 247 项（`capy-turn-reuse` 43 项、`capy-tool-session` +19 项、`capy-platform-audit` 101 项、`capy-domain-audit` 60 项、`capy-services-audit` 24 项），阶段 20 新增审查与直测 186 项（`capy-turn-prompt-rotation` 48 项、`capy-protocol-audit` 62 项、`capy-adapters-audit` 68 项、`capy-stage15-19-audit` 8 项），阶段 15C–19 新增测试 351 项。从 v0.4.1 至今删除了 29 个模板遗留测试文件。
+- CHANGELOG 0.4.1 的「621 pass / 45/45」是历史数字。当前门禁 10/10，语义测试 2653/2653。Capy Desktop `0.14.1` 定向适配新增 38 项回归，P0 云端压缩续流新增 32 项，P1 跨客户端压缩适配新增 55 项。短效 JWT 与原生工具阻断引导新增 35 项回归。R1–R4 在 2379 项基础上新增 114 项（线程状态与消息投影 52、设备帧与调用路由 9、流处理与工具映射 34、SQLite 存储 19）。阶段 21 后真机联调修复曾新增 2 项回归（`capy-device` ULID + 主目录回读、`capy-compaction-bridge` 运行期热开/热关），阶段 21 新增审查与直测 247 项（`capy-turn-reuse` 43 项、`capy-tool-session` +19 项、`capy-platform-audit` 101 项、`capy-domain-audit` 60 项、`capy-services-audit` 24 项），阶段 20 新增审查与直测 186 项（`capy-turn-prompt-rotation` 48 项、`capy-protocol-audit` 62 项、`capy-adapters-audit` 68 项、`capy-stage15-19-audit` 8 项），阶段 15C–19 新增测试 351 项。从 v0.4.1 至今删除了 29 个模板遗留测试文件。
 
 ### 13.3 参考源
 

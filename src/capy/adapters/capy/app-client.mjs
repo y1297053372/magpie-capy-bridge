@@ -310,20 +310,23 @@ export class CapyAppClient {
   }
 
   async sendMessage(jwt, orgId, jamId, input, signal, clientId = "", { retry = true } = {}) {
+    const hasId = value => typeof value === "string" && value.trim().length > 0;
+    const retryOf = input.retryOf;
     const payload = {
       text: input.text,
-      mentions: input.mentions && input.mentions.length > 0 ? input.mentions : [],
-      model: input.modelId ? {
+      mentions: Array.isArray(input.mentions) ? input.mentions : [],
+      model: hasId(input.modelId) ? {
         modelId: input.modelId,
         ...input.reasoningMode ? { reasoningMode: input.reasoningMode } : {},
         ...input.modes && Object.keys(input.modes).length > 0 ? { modes: input.modes } : {}
-      } : null,
+      } : undefined,
       delivery: input.delivery ?? "queue",
-      files: input.files && input.files.length > 0 ? input.files : null,
-      clientKey: input.clientKey || randomUUID(),
-      editOf: null,
-      switchTo: null,
-      retryOf: null
+      files: Array.isArray(input.files) && input.files.length ? input.files : undefined,
+      clientKey: hasId(input.clientKey) ? input.clientKey : randomUUID(),
+      editOf: hasId(input.editOf) ? input.editOf : undefined,
+      switchTo: hasId(input.switchTo) ? input.switchTo : undefined,
+      retryOf: hasId(retryOf) || (hasId(retryOf?.eventId) && hasId(retryOf?.handoffId)) ? retryOf : undefined,
+      retry: input.retry === true ? true : undefined
     };
     const body = await this.json(jwt, `/orgs/${encodeURIComponent(orgId)}/jams/${encodeURIComponent(jamId)}/message`, {
       method: "POST",
