@@ -40,13 +40,13 @@ export function buildUsage(usageData, balance) {
   const windows = [];
   const currency = String(wallet.currency ?? "USD").toUpperCase();
   const unlimited = wallet.unlimited === true;
-  const remaining = wallet.remainingDollars;
-  const hasRemaining = remaining !== null && remaining !== undefined && Number.isFinite(Number(remaining));
+  const remaining = finiteNumber(wallet.remainingDollars);
+  const hasRemaining = remaining !== null;
   const resetsAt = isoOf(wallet.periodEnd);
   if (unlimited) {
     windows.push(usageWindow({ name: "余额", used: 0, display: "无限额度", unit: currency }));
   } else if (hasRemaining) {
-    const value = Number(remaining);
+    const value = remaining;
     windows.push(usageWindow({
       name: "余额",
       used: value > 0 ? 0 : 100,
@@ -74,7 +74,7 @@ export function buildUsage(usageData, balance) {
   return buildUsageShape({
     windows,
     ...unlimited ? { plan: "Unlimited" } : {},
-    ...hasRemaining ? { balance: money(Number(remaining), currency) } : {}
+    ...hasRemaining ? { balance: money(remaining, currency) } : {}
   });
 }
 
@@ -104,12 +104,12 @@ export function money(value, currency = "USD") {
 }
 
 function tokensText(tokens, from) {
-  const input = Number(tokens?.inputTokens);
-  const output = Number(tokens?.outputTokens);
-  if (!Number.isFinite(input) && !Number.isFinite(output))
+  const input = tokenNumber(tokens?.inputTokens);
+  const output = tokenNumber(tokens?.outputTokens);
+  if (input === null && output === null)
     return "";
   const compact = (value) => {
-    if (!Number.isFinite(value))
+    if (value === null)
       return "0";
     if (value >= 1e6)
       return `${(value / 1e6).toFixed(1)}M`;
@@ -117,10 +117,10 @@ function tokensText(tokens, from) {
       return `${(value / 1000).toFixed(1)}k`;
     return String(value);
   };
-  const cacheRead = Number(tokens?.cacheReadTokens);
-  const cacheWrite = Number(tokens?.cacheWriteTokens);
-  const inputText = Number.isFinite(cacheRead) && cacheRead > 0
-    ? `输入 ${compact(input)}（缓存读 ${compact(cacheRead)}${Number.isFinite(cacheWrite) && cacheWrite > 0 ? ` / 写 ${compact(cacheWrite)}` : ""}）`
+  const cacheRead = tokenNumber(tokens?.cacheReadTokens);
+  const cacheWrite = tokenNumber(tokens?.cacheWriteTokens);
+  const inputText = cacheRead !== null && cacheRead > 0
+    ? `输入 ${compact(input)}（缓存读 ${compact(cacheRead)}${cacheWrite !== null && cacheWrite > 0 ? ` / 写 ${compact(cacheWrite)}` : ""}）`
     : `输入 ${compact(input)}`;
   const period = periodLabel(from);
   return `${period}${inputText} / 输出 ${compact(output)} tokens`;
@@ -144,4 +144,22 @@ function isoOf(value) {
   }
   const date = new Date(String(value));
   return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
+}
+
+function finiteNumber(value) {
+  if (typeof value === "number")
+    return Number.isFinite(value) ? value : null;
+  if (typeof value !== "string" || !value.trim())
+    return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function tokenNumber(value) {
+  if (typeof value === "number")
+    return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  if (typeof value !== "string" || !/^\d+$/u.test(value.trim()))
+    return null;
+  const parsed = Number(value.trim());
+  return Number.isSafeInteger(parsed) ? parsed : null;
 }

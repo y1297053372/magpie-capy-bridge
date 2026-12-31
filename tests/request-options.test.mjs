@@ -105,6 +105,25 @@ test("applyResponseOptions：maxOutputTokens 近似截断文本并以 finishReas
   assert.equal(last.finishReason, "length");
 });
 
+for (const [name, parts, options, expected, finish] of [
+  ["多个英文分片共享预算", ["a", "b", "c", "d", "e"], { maxOutputTokens: 1 }, "abcd", "length"],
+  ["未命中 stop 的尾部也受预算限制", ["甲乙丙"], { maxOutputTokens: 1, stopSequences: ["ABCDEF"] }, "甲", "length"],
+  ["长度早于 stop", ["甲乙END"], { maxOutputTokens: 1, stopSequences: ["END"] }, "甲", "length"],
+  ["跨片 stop 先到", ["甲E", "ND乙"], { maxOutputTokens: 3, stopSequences: ["END"] }, "甲", "stop"],
+  ["多字节文本不会被截为半个字符", ["🌏", "🌍🌎🌏🌍"], { maxOutputTokens: 1, stopSequences: ["XX"] }, "🌏🌍🌎🌏", "length"],
+]) {
+  test(`停止条件：${name}`, async () => {
+    const events = await collect(applyResponseOptions(eventsOf([
+      { type: "reasoning", text: "END" },
+      ...parts.map(text => ({ type: "delta", text })),
+      { type: "done" },
+    ]), options));
+    assert.deepEqual(events[0], { type: "reasoning", text: "END" });
+    assert.equal(events.filter(e => e.type === "delta").map(e => e.text).join(""), expected);
+    assert.deepEqual(events.filter(e => e.type === "done"), [{ type: "done", finishReason: finish }]);
+  });
+}
+
 test("applyResponseOptions：没有约束时原样透传；工具事件前会先吐出暂存文本", async () => {
   const plain = [{ type: "delta", text: "hi" }, { type: "done" }];
   assert.deepEqual(await collect(applyResponseOptions(eventsOf(plain), {})), plain);

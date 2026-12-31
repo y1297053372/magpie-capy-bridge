@@ -4,6 +4,9 @@ import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { CapyAuthPlugin } from "../index.mjs";
+import { AttachmentUploads } from "../src/capy/application/attachments.mjs";
+import { RealtimeClient } from "../src/capy/adapters/capy/realtime-client.mjs";
+import { SystemClock } from "../src/capy/adapters/platform/system-clock.mjs";
 
 process.env.MAGPIE_CAPY_THREAD_PERSIST = "0";
 const STATE_DIR = mkdtempSync(path.join(os.tmpdir(), "capy-attachment-state-"));
@@ -42,8 +45,9 @@ function authRecord() {
   };
 }
 
-function makeFetch() {
+function makeFetch(put, { probe, message } = {}) {
   const calls = [];
+  let fileNumber = 0;
   const sse = [
     "event: assistant",
     `data: ${JSON.stringify({ callId: "c1", text: "看到了" })}`,
@@ -68,11 +72,13 @@ function makeFetch() {
       const body = JSON.parse(String(init.body ?? "{}"));
       const files = Array.isArray(body.files) ? body.files : [];
       return jsonResponse({
-        targets: files.map((_, i) => ({ fileId: `file_${i + 1}`, url: `https://upload.test/put/${i + 1}` })),
+        targets: files.map(() => ({ fileId: `file_${++fileNumber}`, url: `https://upload.test/put/${fileNumber}` })),
       });
     }
     if (url.startsWith("https://upload.test/put/"))
-      return new Response("", { status: 200 });
+      return put ? put(init) : new Response("", { status: 200 });
+    if (url.endsWith("/message") && message) return message();
+    if (url.endsWith("/jams/by-id") && probe) return probe();
     if (url.includes("/app/orgs/org_1/jams/by-id"))
       return new Response(ndjson, { status: 200, headers: { "content-type": "application/x-ndjson" } });
     if (url.includes("/app/orgs/org_1/jams") && method === "POST")
@@ -85,6 +91,393 @@ function makeFetch() {
   };
   return { fetchImpl, calls };
 }
+
+const picture = (byte, name = "old.png") => ({ role: "user", content: [
+  { type: "text", text: "看图" },
+  { type: "image_url", image_url: `data:image/png;base64,${Buffer.from([byte]).toString("base64")}`, name },
+] });
+const reply = { role: "assistant", content: "ok" };
+const nextQuestion = { role: "user", content: "继续" };
+
+// 缓存过期、会话仍在有效期内。让插件真实执行会话匹配、签发上传目标、PUT 和线程投递。
+async function attachmentTurns(t, { put, missing, message, probe, responses = false, stream = false } = {}) {
+  let now = Date.now();
+  t.mock.method(SystemClock.prototype, "now", () => now);
+  t.mock.method(RealtimeClient.prototype, "stream", async function* () {
+    yield { type: "delta", text: "ok" };
+    yield { type: "done" };
+  });
+  const { fetchImpl, calls } = makeFetch(put, {
+    probe: probe ?? (() => jsonResponse({ shape: "detail", type: "records",
+      records: missing === "probe" ? [] : [{ id: "jam_1", status: "idle" }],
+      missing: missing === "probe" ? ["jam_1"] : [] })),
+    message: message ?? (() => missing === "send" ? jsonResponse({ _tag: "capy/JamNotFound" }, 404) : jsonResponse({ id: "msg" })),
+  });
+  const original = globalThis.fetch;
+  globalThis.fetch = fetchImpl;
+  t.after(() => { globalThis.fetch = original; });
+  const plugin = await CapyAuthPlugin({}, { realtime: true, prewarmDevice: false, deviceId: "device_1", proxy: false });
+  t.after(() => plugin.dispose());
+  const loader = await plugin.auth.loader(async () => authRecord(), { id: "capy" });
+  const send = (messages, options = {}, signal) => loader.fetch(
+    `https://api.capy.ai/api/v1/${responses ? "responses" : "chat/completions"}`, {
+      method: "POST", signal, headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "anthropic/claude-fable-5", stream,
+        ...responses ? { input: messages } : { messages, conversation_id: "pictures" }, ...options }),
+    });
+  const requests = suffix => calls.filter(c => c.url.endsWith(suffix));
+  return {
+    send, expire: () => { now += 30 * 60_000; },
+    puts: () => calls.filter(c => c.method === "PUT").map(c => c.init.body[0]),
+    payloads: suffix => requests(suffix).map(c => JSON.parse(c.init.body)),
+    counts: () => ["/files", "/jams", "/message", "/jams/by-id", "/interrupt"].map(s => requests(s).length),
+  };
+}
+
+for (const kind of ["text", "new", "shift", "reencoded"]) {
+  test(`附件续聊：缓存过期后按原始下标跳过历史图片（${kind}）`, async t => {
+    const f = await attachmentTurns(t);
+    assert.equal((await f.send([picture(1)])).status, 200);
+    f.expire();
+    const history = [picture(kind === "reencoded" ? 3 : 1), reply];
+    if (kind === "shift") history.unshift({ role: "system", content: "已更新" });
+    const current = kind === "new" || kind === "shift";
+    const response = await f.send([...history, current ? picture(2, "new.png") : nextQuestion]);
+    assert.equal(response.status, 200);
+    assert.deepEqual(f.puts(), current ? [1, 2] : [1]);
+    assert.deepEqual(f.counts(), [current ? 2 : 1, 1, 1, 1, 0]);
+    assert.deepEqual(f.payloads("/message")[0].files?.map(file => file.name) ?? [], current ? ["new.png"] : []);
+  });
+}
+
+for (const missing of ["probe", "send"]) {
+  test(`附件续聊：${missing} 确认线程缺失后重建，保留原顺序和本轮已上传编号`, async t => {
+    const f = await attachmentTurns(t, { missing });
+    assert.equal((await f.send([picture(1)])).status, 200);
+    f.expire();
+    const result = await f.send([picture(1), reply, picture(2, "new.png"), picture(2, "copy.png")]);
+    assert.equal(result.status, 200);
+    const rebuilt = f.payloads("/jams")[1].files;
+    assert.deepEqual(rebuilt.map(file => file.name), ["old.png", "new.png", "copy.png"]);
+    assert.equal(rebuilt[1].fileId, rebuilt[2].fileId);
+    assert.notEqual(rebuilt[0].fileId, rebuilt[1].fileId);
+    if (missing === "send") {
+      assert.deepEqual(f.payloads("/message")[0].files, rebuilt.slice(1));
+      assert.deepEqual(f.puts(), [1, 2, 1]);
+      assert.deepEqual(f.counts(), [3, 2, 1, 1, 0]);
+    } else {
+      assert.deepEqual(f.puts(), [1, 1, 2]);
+      assert.deepEqual(f.counts(), [2, 2, 0, 1, 0]);
+    }
+  });
+}
+
+test("附件续聊：拒绝历史改写不上传，恢复前缀后仍可使用原线程", async t => {
+  const f = await attachmentTurns(t);
+  assert.equal((await f.send([picture(1)])).status, 200);
+  f.expire();
+  assert.equal((await f.send([picture(3, "changed.png"), reply, picture(2, "new.png")])).status, 400);
+  assert.deepEqual(f.counts(), [1, 1, 0, 0, 0]);
+  assert.equal((await f.send([picture(1), reply, nextQuestion])).status, 200);
+  assert.deepEqual(f.puts(), [1]);
+  assert.deepEqual(f.counts(), [1, 1, 1, 1, 0]);
+});
+
+test("附件续聊：Responses 无效引用不上传，完整前缀和纯增量保留本轮附件", async t => {
+  const f = await attachmentTurns(t, { responses: true });
+  const first = await f.send([picture(1)]);
+  const previous_response_id = (await first.json()).id;
+  assert.ok(previous_response_id);
+  f.expire();
+  assert.equal((await f.send([picture(4)], { previous_response_id: "resp_unknown" })).status, 400);
+  assert.equal((await f.send([picture(1), reply, picture(2, "new.png")], { previous_response_id })).status, 200);
+  assert.equal((await f.send([picture(3, "last.png")], { previous_response_id })).status, 200);
+  assert.deepEqual(f.puts(), [1, 2, 3]);
+  assert.deepEqual(f.payloads("/message").map(p => p.files.map(file => file.name)), [["new.png"], ["last.png"]]);
+  assert.deepEqual(f.counts(), [3, 1, 2, 1, 0]);
+});
+
+test("附件续聊：过期会话连续两次等待人工确认，均不上传、不投递", async t => {
+  const f = await attachmentTurns(t, { probe: () => jsonResponse({
+    shape: "detail", type: "records", records: [{ id: "jam_1", status: "waiting", ask: { kind: "desktop" } }],
+  }) });
+  assert.equal((await f.send([picture(1)])).status, 200);
+  f.expire();
+  for (let attempt = 0; attempt < 2; attempt++)
+    assert.equal((await f.send([picture(1), reply, picture(2, "new.png")])).status, 503);
+  assert.deepEqual(f.puts(), [1]);
+  assert.deepEqual(f.counts(), [1, 1, 0, 2, 0]);
+});
+
+for (const [status, tag] of [[403, "capy/MissingPermission"], [502, "capy/MissingFile"], [404, "capy/ModelNotFound"]]) {
+  test(`附件续聊：发送返回 ${tag} 不补传历史或重建线程`, async t => {
+    const f = await attachmentTurns(t, { message: () => jsonResponse({ _tag: tag }, status) });
+    assert.equal((await f.send([picture(1)])).status, 200);
+    f.expire();
+    const failed = await f.send([picture(1), reply, nextQuestion]);
+    assert.equal(failed.ok, false);
+    assert.deepEqual(f.puts(), [1]);
+    assert.deepEqual(f.counts(), [1, 1, 1, 1, 0]);
+  });
+}
+
+for (const responses of [false, true]) {
+  test(`附件续聊：${responses ? "Responses" : "Chat"} 流前上传失败返回 HTTP 错误，重试正常结束`, async t => {
+    let reject = true;
+    const f = await attachmentTurns(t, { responses, stream: true, put: () => {
+      if (reject) { reject = false; return new Response("", { status: 500 }); }
+      return new Response("");
+    } });
+    const bad = await f.send([picture(1)]);
+    assert.equal(bad.status, 502);
+    assert.match((await bad.json()).error.message, /附件上传失败/);
+    assert.deepEqual(f.counts(), [1, 0, 0, 0, 0]);
+    const good = await f.send([picture(1)]);
+    assert.equal(good.status, 200);
+    const text = await good.text();
+    assert.match(text, responses ? /event: response\.completed/ : /data: \[DONE\]/);
+    assert.doesNotMatch(text, /attachments-ready|response\.failed|"error":\{/);
+    assert.deepEqual(f.counts(), [2, 1, 0, 0, 0]);
+  });
+}
+
+for (const cancel of [false, true]) {
+  test(`附件续聊：本轮上传${cancel ? "取消" : "失败"}不改写历史，重试不多探测或中断`, { timeout: 4000 }, async t => {
+    const entered = Promise.withResolvers();
+    const controller = new AbortController();
+    let stop = true;
+    const f = await attachmentTurns(t, { put: async ({ body, signal }) => {
+      if (body[0] !== 2 || !stop) return new Response("");
+      stop = false;
+      entered.resolve();
+      if (cancel) {
+        await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+        signal.throwIfAborted();
+      }
+      throw new Error("ECONNRESET");
+    } });
+    assert.equal((await f.send([picture(1)])).status, 200);
+    const input = [picture(1), reply, picture(2, "new.png")];
+    const pending = f.send(input, {}, controller.signal);
+    await entered.promise;
+    if (cancel) controller.abort();
+    assert.equal((await pending).status, cancel ? 499 : 502);
+    assert.deepEqual(f.counts(), [2, 1, 0, 0, 0]);
+    assert.equal((await f.send(input)).status, 200);
+    assert.deepEqual(f.puts(), [1, 2, 2]);
+    assert.deepEqual(f.counts(), [3, 1, 1, 0, 0]);
+    assert.deepEqual(f.payloads("/message")[0].files.map(file => file.name), ["new.png"]);
+  });
+}
+
+test("附件续聊：发送时线程缺失，历史补传失败不能创建残缺线程，重试复用已确认编号", async t => {
+  let oldPuts = 0;
+  const f = await attachmentTurns(t, { missing: "send", put: ({ body }) => {
+    if (body[0] === 1 && ++oldPuts === 2) return new Response("", { status: 500 });
+    return new Response("");
+  } });
+  assert.equal((await f.send([picture(1)])).status, 200);
+  f.expire();
+  const input = [picture(1), reply, picture(2, "new.png")];
+  assert.equal((await f.send(input)).status, 502);
+  assert.deepEqual(f.counts(), [3, 1, 1, 1, 0]);
+  assert.equal((await f.send(input)).status, 200);
+  assert.deepEqual(f.puts(), [1, 2, 1, 1]);
+  assert.deepEqual(f.counts(), [4, 2, 1, 1, 0]);
+  assert.deepEqual(f.payloads("/jams")[1].files.map(file => file.fileId), ["file_4", "file_2"]);
+});
+
+test("附件续聊：文字续聊发送时发现线程缺失，补回全部历史文件及媒体类型", async t => {
+  const f = await attachmentTurns(t, { missing: "send" });
+  const first = picture(1);
+  first.content.push({ type: "file", file: { filename: "doc.pdf", file_data: "data:application/pdf;base64,Ag==" } });
+  assert.equal((await f.send([first])).status, 200);
+  f.expire();
+  assert.equal((await f.send([first, reply, nextQuestion])).status, 200);
+  assert.equal(f.payloads("/message")[0].files, null);
+  assert.deepEqual(f.payloads("/jams")[1].files.map(({ name, mediaType }) => [name, mediaType]),
+    [["old.png", "image/png"], ["doc.pdf", "application/pdf"]]);
+  assert.deepEqual(f.counts(), [2, 2, 1, 1, 0]);
+  assert.deepEqual(f.puts(), [1, 2, 1, 2]);
+});
+
+test("附件续聊：用户主动重发相同内容时保留本轮文件名，补传时复用相同编号", async t => {
+  const f = await attachmentTurns(t, { missing: "send" });
+  assert.equal((await f.send([picture(1)])).status, 200);
+  f.expire();
+  assert.equal((await f.send([picture(1), reply, picture(1, "again.png")])).status, 200);
+  assert.deepEqual(f.payloads("/message")[0].files.map(file => file.name), ["again.png"]);
+  assert.deepEqual(f.payloads("/jams")[1].files.map(file => [file.name, file.fileId]),
+    [["old.png", "file_2"], ["again.png", "file_2"]]);
+  assert.deepEqual(f.puts(), [1, 1]);
+  assert.deepEqual(f.counts(), [2, 2, 1, 1, 0]);
+});
+
+test("附件续聊：流开始后补传失败只发错误，释放占位锁供完整重试", async t => {
+  let oldPuts = 0;
+  const f = await attachmentTurns(t, { missing: "send", stream: true, put: ({ body }) =>
+    new Response("", { status: body[0] === 1 && ++oldPuts === 2 ? 500 : 200 }) });
+  assert.match(await (await f.send([picture(1)])).text(), /data: \[DONE\]/);
+  f.expire();
+  const input = [picture(1), reply, picture(2, "new.png")];
+  const failed = await f.send(input);
+  assert.match(failed.headers.get("content-type"), /text\/event-stream/);
+  const content = await failed.text();
+  const frames = content.trim().split(/\r?\n\r?\n/u);
+  assert.equal(frames.length, 2);
+  assert.match(JSON.parse(frames[0].slice(6)).error.message, /附件上传失败/);
+  assert.equal(frames[1], "data: [DONE]");
+  assert.doesNotMatch(content, /"finish_reason"|"choices"/);
+  assert.deepEqual(f.counts(), [3, 1, 1, 1, 0]);
+  const retry = await f.send(input);
+  assert.match(await retry.text(), /data: \[DONE\]/);
+  assert.deepEqual(f.counts(), [4, 2, 1, 1, 0]);
+});
+
+async function replayUploads(put, run) {
+  const { fetchImpl, calls } = makeFetch(put);
+  const original = globalThis.fetch;
+  globalThis.fetch = fetchImpl;
+  try {
+    const plugin = await CapyAuthPlugin({}, { realtime: false, prewarmDevice: false, deviceId: "device_1", proxy: false });
+    const loader = await plugin.auth.loader(async () => authRecord(), { id: "capy" });
+    const send = (values, signal) => loader.fetch("https://api.capy.ai/api/v1/chat/completions", {
+      method: "POST", signal, headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "anthropic/claude-fable-5",
+        messages: values.map(([byte, name]) => ({ role: "user", content: [{
+          type: "image_url", image_url: { url: `data:image/png;base64,${Buffer.from([byte]).toString("base64")}` }, name,
+        }] })),
+      }),
+    });
+    await run(send, calls);
+  } finally { globalThis.fetch = original; }
+}
+
+for (const failure of ["http", "reset", "late-success"]) {
+  test(`附件分批确认：${failure} 后仅补传未确认文件`, async () => {
+    const puts = [];
+    const failing = Promise.withResolvers();
+    await replayUploads(async ({ body }) => {
+      puts.push(body[0]);
+      if (body[0] === 1 && failure === "late-success") {
+        await failing.promise;
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      if (body[0] === 2 && puts.filter(b => b === 2).length === 1) {
+        failing.resolve();
+        if (failure === "reset") throw new Error("ECONNRESET");
+        return new Response("", { status: 500 });
+      }
+      return new Response("");
+    }, async (send, calls) => {
+      const files = [[1, "first.png"], [2, "second.png"]];
+      const failed = await send(files);
+      assert.equal(failed.status, 502);
+      if (failure === "reset") assert.match((await failed.json()).error.message, /结果未知/);
+      assert.equal(calls.filter(c => c.url.endsWith("/jams")).length, 0);
+      assert.equal((await send(files)).status, 200);
+      assert.deepEqual(puts, [1, 2, 2]);
+      assert.deepEqual(calls.filter(c => c.url.endsWith("/files")).map(c => JSON.parse(c.init.body).files.length), [2, 1]);
+    });
+  });
+}
+
+test("上传去重：批内重复与缓存命中保留每条消息的文件名和顺序", async () => {
+  const puts = [];
+  await replayUploads(async ({ body }) => { puts.push(body[0]); return new Response(""); }, async (send, calls) => {
+    assert.equal((await send([[1, "a.png"], [2, "b.png"], [1, "c.png"]])).status, 200);
+    assert.equal((await send([[2, "d.png"]])).status, 200);
+    assert.deepEqual(puts, [1, 2]);
+    const batches = calls.filter(c => c.url.endsWith("/jams")).map(c => JSON.parse(c.init.body).files);
+    assert.deepEqual(batches.flat().map(f => f.name), ["a.png", "b.png", "c.png", "d.png"]);
+    assert.deepEqual(batches.flat().map(f => f.fileId), ["file_1", "file_2", "file_1", "file_2"]);
+  });
+});
+
+for (const cancel of [false, true]) {
+  test(`并发上传：相同内容只 PUT 一次，首位取消=${cancel} 不影响另一请求`, { timeout: 3000 }, async () => {
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const controller = new AbortController();
+    let count = 0;
+    await replayUploads(async ({ signal }) => {
+      count++;
+      entered.resolve();
+      await release.promise;
+      signal.throwIfAborted();
+      return new Response("");
+    }, async send => {
+      const first = send([[1, "a.png"]], controller.signal);
+      await entered.promise;
+      const second = send([[1, "b.png"]]);
+      await new Promise(resolve => setImmediate(resolve));
+      if (cancel) controller.abort();
+      release.resolve();
+      assert.equal((await second).status, 200);
+      assert.equal((await first).status, cancel ? 499 : 200);
+      assert.equal(count, 1);
+    });
+  });
+}
+
+test("上传登记：等待同批成功文件的另一请求不继承其他文件的失败", async () => {
+  const uploads = new AttachmentUploads(Date);
+  const files = ["a", "b"].map(name => ({ name, sha256: name, bytes: Buffer.from([1]) }));
+  const ready = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  let sends = 0;
+  const send = async (_, signal, confirm) => {
+    sends++;
+    await ready.promise;
+    confirm(1, { fileId: "file_b" });
+    await finish.promise;
+    throw new Error("first failed");
+  };
+  const both = uploads.upload("demo", files, undefined, send);
+  const second = uploads.upload("demo", [files[1]], undefined, send);
+  ready.resolve();
+  try {
+    assert.equal((await second)[0].file.fileId, "file_b");
+    assert.equal(sends, 1);
+  } finally { finish.resolve(); }
+  await assert.rejects(both, /first failed/);
+});
+
+test("上传登记：同摘要按账号隔离，重用时取本条消息的名称、媒体类型、下标，过期后重传", async () => {
+  let now = 0;
+  const uploads = new AttachmentUploads({ now: () => now });
+  const attachment = { name: "a.png", messageIndex: 2, mediaType: "image/png", bytes: Buffer.from([1]), sha256: "one" };
+  let sent = 0;
+  const send = async () => [{ fileId: `file_${++sent}` }];
+  const [a, b] = await Promise.all(["a", "b"].map(account => uploads.upload(account, [attachment], undefined, send)));
+  assert.notEqual(a[0].file.fileId, b[0].file.fileId);
+  const other = { ...attachment, name: "b.bin", messageIndex: 8, mediaType: "application/octet-stream" };
+  assert.deepEqual(await uploads.upload("a", [other], undefined, send), [
+    { messageIndex: 8, file: { fileId: a[0].file.fileId, name: other.name, mediaType: other.mediaType, sizeBytes: 1 } },
+  ]);
+  now = 30 * 60_000;
+  await uploads.upload("a", [attachment], undefined, send);
+  assert.equal(sent, 3);
+});
+
+test("上传登记：最后一个等待者取消会结束网络请求，不缓存未确认结果", async () => {
+  const uploads = new AttachmentUploads(Date);
+  const attachment = { name: "demo", sha256: "two", bytes: Buffer.from([1]) };
+  const controller = new AbortController();
+  let aborted = 0;
+  const result = uploads.upload("a", [attachment], controller.signal, async (_, signal) => {
+    await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+    aborted++;
+    signal.throwIfAborted();
+  });
+  controller.abort();
+  await assert.rejects(result, { name: "AbortError" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(aborted, 1);
+  const retry = await uploads.upload("a", [attachment], undefined, async () => [{ fileId: "confirmed" }]);
+  assert.equal(retry[0].file.fileId, "confirmed");
+});
 
 test("插件层：同一图片在两次请求中只上传一次，历史附件不重复 POST /files", async () => {
   const { fetchImpl, calls } = makeFetch();

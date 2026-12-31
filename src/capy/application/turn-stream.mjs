@@ -1,0 +1,770 @@
+import { buildPrompt } from "../domain/chat.mjs";
+import { CapyError, isAccountSuspended, missingFinalReply } from "../domain/errors.mjs";
+import { compactMetadata } from "../adapters/capy/realtime-events.mjs";
+import { PublicSseNormalizer } from "./stream.mjs";
+import { threadUnavailable } from "./thread-state.mjs";
+import {
+  askError, errorMessage, findPostSendCompaction, isAbort, isEmptyReplyError, isMissingThreadError, onceRelease, recordUsage,
+} from "./thread-ops.mjs";
+import { createNativeToolTracker, createToolBridgeLifecycle } from "./tool-session.mjs";
+import { finalizeTurnThread } from "./turn-finalize.mjs";
+import { HISTORY_RECOVERY_INSTRUCTION, HISTORY_RECOVERY_NOTICE } from "./turn-prompt.mjs";
+import { missingRecoveryThread } from "./turn-reuse.mjs";
+
+// 覆盖复用探测、预检、流前暂停和生成器提前关闭。重建时 release 始终指向最新租约。
+export async function* withTurnLease({ options, run, compaction }, streamTurn) {
+  let unlock = () => {};
+  const acquire = async (key) => {
+    const lease = await options.conversations.acquire(key, { waitMs: 1500 });
+    if (!lease.busy)
+      unlock = onceRelease(lease.release);
+    if (run.signal?.aborted)
+      throw new DOMException("Aborted", "AbortError");
+    return lease;
+  };
+  try {
+    yield* streamTurn(acquire, () => unlock());
+  } finally {
+    try {
+      unlock();
+    } finally {
+      // 清空后再释放，避免异常退出或重试误用旧票据。
+      const claim = compaction?.claim;
+      if (claim) {
+        compaction.claim = undefined;
+        claim.release();
+      }
+    }
+  }
+}
+
+function registerTools(ctx, jamId, recovery) {
+  const { chat, options, session, request, track, reuse, continuation, toolBridgeActive, attachmentTypes } = ctx;
+  const { toolBridgeHub, toolBridge, clientTools, nativeToolBlockReason, bridgeClientRoot } = track;
+  if (recovery) {
+    chat.registerBridgeContext(jamId, session, { tools: [], toolChoice: "none", recoveryTextOnly: true },
+      [], HISTORY_RECOVERY_INSTRUCTION, bridgeClientRoot, attachmentTypes);
+  } else if (toolBridgeActive) {
+    if (reuse.reused && !continuation)
+      toolBridgeHub.failAll(jamId, "调用方没有回传工具结果，请重新发起。");
+    chat.registerBridgeContext(jamId, session, request, clientTools, nativeToolBlockReason, bridgeClientRoot, attachmentTypes);
+  } else if (toolBridge) {
+    options.nativeToolGuard?.block(jamId, nativeToolBlockReason);
+  } else if (reuse.reused) {
+    toolBridgeHub?.clearJamTools?.(jamId);
+    options.nativeToolGuard?.unblock(jamId);
+  }
+}
+
+async function replaceMissingThread(ctx) {
+  const { options, run, reuse, release, request, track } = ctx;
+  const { entry, key, historyKind, timedOutRecovery, interruptedRecovery } = reuse;
+  if (historyKind === "memory_shift") throw threadUnavailable("missing");
+  if (timedOutRecovery || interruptedRecovery || entry?.recoveryRootHash) throw missingRecoveryThread();
+  const dropped = key && options.conversations?.dropIfCurrent(key, entry);
+  if (!key && entry) entry.dropped = true;
+  release();
+  reuse.acquired = null;
+  reuse.reused = false;
+  reuse.entry = null;
+  if (run.reuseEntry)
+    throw new CapyError("invalid_request", "previous_response_id 对应的线程已不存在，请重发完整对话历史");
+  if (run.deltaInput && run.conversation?.conversationId)
+    throw new CapyError("invalid_request", "conversation 对应的线程已不存在，请重发完整对话历史");
+  if (dropped === false)
+    throw new CapyError("upstream_unavailable", "会话已由其他请求重建，请核对后重试");
+  if (key) await reuse.checks.acquireReplacement(true);
+  ctx.prompt = buildPrompt(request.messages, { toolInstruction: track.promptInstruction, nonce: options.ids.uuid() });
+  await ctx.restoreHistoryFiles();
+}
+
+async function sendToThread(ctx) {
+  const { chat, options, session, withJwt, run, reuse, track, continuation, adsModel, prompt, modelId, files } = ctx;
+  const { entry, historyKind, interruptedRecovery, timedOutRecovery, memoryTurn, deltaMessages, returnBatch } = reuse;
+  const { toolBridgeHub, requestNo } = track;
+  const thread = { id: entry.jamId, primaryMachine: { kind: "device" }, reused: true };
+  options.logger?.event?.("reuse_continue", {
+    jamId: entry.jamId, matched: returnBatch?.results.length ?? 0,
+    pending: toolBridgeHub?.pendingFor(entry.jamId)?.length ?? 0, delta: deltaMessages.length,
+  });
+  if (continuation) {
+    if (ctx.toolBridgeActive) registerTools(ctx, entry.jamId);
+    ctx.thread = thread;
+    return;
+  }
+  registerTools(ctx, entry.jamId, interruptedRecovery);
+  try {
+    // 恢复及记忆换位在认领前已预检。普通复用仅在发送新消息前加载一次线程广告。
+    if (adsModel && !timedOutRecovery && !interruptedRecovery && historyKind !== "memory_shift")
+      await chat.preflightThreadAd(session, withJwt, entry.jamId, run.signal);
+    const input = {
+      text: prompt,
+      modelId,
+      ...run.reasoningMode ? { reasoningMode: run.reasoningMode } : {},
+      ...files.length > 0 ? { files } : {},
+      clientKey: options.ids.uuid(),
+    };
+    // 换票只重试这次投递，沿用已选定的线程和 clientKey。
+    const receipt = await withJwt(run.signal, jwt => options.app.sendMessage(jwt, session.orgId, thread.id, input,
+      run.signal, session.clientId, interruptedRecovery || memoryTurn ? { retry: false } : undefined));
+    if (typeof receipt?.id === "string" && receipt.id.trim())
+      ctx.sentReceipt = { id: receipt.id, deduped: receipt.deduped === true };
+    ctx.thread = thread;
+    if (timedOutRecovery)
+      toolBridgeHub.delivery?.("timeout_recovered", { request: requestNo, count: timedOutRecovery.offer.ids.size });
+  } catch (error) {
+    if (ctx.toolBridgeActive)
+      toolBridgeHub.unregister(thread.id, "发送消息失败");
+    if (track.toolBridge)
+      options.nativeToolGuard?.unblock(thread.id);
+    if (!isMissingThreadError(error)) throw error;
+    await replaceMissingThread(ctx);
+  }
+}
+
+function checkTransition(ctx, jamId) {
+  const { options, run, reuse, transition, track: { toolBridgeHub } } = ctx;
+  const { entry, rewind, historyRecovery, device, deviceId, hasPending } = reuse;
+  const { assertCurrent, canFork, checkDisk, checkRecoverySource, rejectRecovery } = reuse.checks;
+  const { sourceJamId } = transition;
+  assertCurrent(entry);
+  if (rewind && (!canFork(entry) || hasPending(sourceJamId)))
+    throw new CapyError("upstream_unavailable", "回退前的会话状态已变化，请核对工具和最近答复");
+  if (rewind) checkDisk();
+  if (historyRecovery) {
+    checkRecoverySource(entry);
+    if (!entry.toolRecovery && !toolBridgeHub.invocations.legacyRecoveryReady()) rejectRecovery(entry, "legacy_ledger");
+    if (!device?.id || deviceId !== device.id) throw threadUnavailable("offline");
+    if (options.conversations.hasJam(jamId) || !options.conversations.claimRecovery(entry, run.responseId, jamId))
+      rejectRecovery(entry, "claim_failed");
+  }
+  if (hasPending(sourceJamId) || jamId === sourceJamId || options.conversations.hasJam(jamId))
+    throw new CapyError("upstream_unavailable", "原线程状态已变化，无法轮换");
+}
+
+async function createThread(ctx) {
+  const { options, session, withJwt, reuse, run, transition, compaction, prompt, modelId, files } = ctx;
+  const { entry, historyRecovery, useHeadless, deviceId, projectId, workspace, switchClaim } = reuse;
+  const { checkSwitchSource } = reuse.checks;
+  const jamId = `jam_${options.ids.ulid()}`;
+  const requestId = options.ids.ulid();
+  const create = async (promptVariant) => {
+    if (transition) checkTransition(ctx, jamId);
+    registerTools(ctx, jamId, historyRecovery);
+    if (useHeadless && workspace?.kind === "linked" && workspace.root)
+      options.device.bindWorkspace?.(session, jamId, workspace.root);
+    try {
+      if (switchClaim) {
+        checkSwitchSource(entry);
+        if (!switchClaim.confirm())
+          throw new CapyError("upstream_unavailable", "压缩检查点已失效，已保留原会话");
+        compaction.claim = undefined;
+      }
+      const input = {
+        jamId,
+        requestId,
+        clientKey: requestId,
+        message: prompt,
+        modelId,
+        deviceId,
+        ...projectId ? { projectId } : {},
+        ...workspace ? { workspace } : {},
+        ...run.reasoningMode ? { reasoningMode: run.reasoningMode } : {},
+        ...files.length > 0 ? { files } : {},
+        ...promptVariant ? { promptVariant } : {}
+      };
+      const created = await withJwt(run.signal, jwt => options.app.createJam(jwt, session.orgId, input,
+        run.signal, session.clientId, historyRecovery || switchClaim ? { retry: false } : undefined));
+      if ((historyRecovery || switchClaim) && created?.id !== jamId)
+        throw new CapyError("upstream_unavailable", "恢复返回的线程与请求不符，已保留原会话");
+      return created;
+    } catch (error) {
+      if (ctx.toolBridgeActive) ctx.track.toolBridgeHub.unregister(jamId, "创建线程失败");
+      if (ctx.track.toolBridge || historyRecovery) options.nativeToolGuard?.unblock(jamId);
+      throw error;
+    }
+  };
+  try {
+    return await create(run.promptVariant);
+  } catch (error) {
+    if (isAccountSuspended(error)) {
+      options.device.noteSuspended?.(session);
+      throw error;
+    }
+    if (!historyRecovery && !switchClaim && run.promptVariant === "minimal" && error instanceof CapyError && error.status === 403) {
+      run.onVariantFallback?.();
+      try {
+        return await create();
+      } catch (fallbackError) {
+        if (isAccountSuspended(fallbackError))
+          options.device.noteSuspended?.(session);
+        throw fallbackError;
+      }
+    } else {
+      throw error;
+    }
+  }
+}
+
+async function dispatchThread(ctx) {
+  if (ctx.reuse.reused) await sendToThread(ctx);
+  if (!ctx.reuse.reused) ctx.thread = await createThread(ctx);
+  const { thread, options, session, run, withJwt, continuation, transition, reuse } = ctx;
+  const { reused, rewind, switchClaim, historyKind } = reuse;
+  if (transition && (!thread?.id || thread.id === transition.sourceJamId || options.conversations.hasJam(thread.id))) {
+    ctx.thread = undefined;
+    throw new CapyError("upstream_unavailable", rewind ? "回退未获得独立线程，已保留原会话" : "轮换未返回新的线程");
+  }
+  if (thread.primaryMachine.kind !== "device") {
+    throw new CapyError("upstream_unavailable", "Capy 没有把线程放到设备（返回了云端机器）");
+  }
+  run.historyKind = switchClaim ? "compacted" : transition?.kind ?? (!reused ? "new" : continuation ? "tool" : historyKind);
+  run.onThread?.(thread);
+  if (run.signal?.aborted) {
+    if (continuation) throw new DOMException("Aborted", "AbortError");
+    try {
+      await withJwt(undefined, jwt => options.app.interruptJam(jwt, session.orgId, thread.id, undefined, session.clientId));
+    } catch {}
+    throw new DOMException("Aborted", "AbortError");
+  }
+}
+
+function startDetailCheck({ options, session, withJwt, run, reuse, thread }) {
+  if (reuse.reused) return;
+  const blocked = askError(thread);
+  if (blocked) throw blocked;
+  if (thread.ask !== undefined) return;
+  return withJwt(run.signal, jwt => options.app.getJam(jwt, session.orgId, thread.id, run.signal, session.clientId))
+    .catch((error) => {
+      if (isAccountSuspended(error))
+        options.device.noteSuspended?.(session);
+      throw error;
+    });
+}
+
+// 预读与详情查询并行。直接转发 return，避免它在包装生成器中排队等待静默的首帧。
+function prefetchedEvents(iterator, first) {
+  let closed = false;
+  async function close() {
+    if (!closed) {
+      closed = true;
+      await iterator.return?.();
+    }
+    return { done: true };
+  }
+  return {
+    [Symbol.asyncIterator]() { return this; },
+    async next() {
+      let step;
+      try {
+        step = await (first ?? iterator.next());
+        first = undefined;
+        return step;
+      } finally {
+        if (!step || step.done) await close();
+      }
+    },
+    return: close,
+  };
+}
+
+function openBridge(ctx) {
+  const { options, session, withJwt, turn, run, thread, track, reuse, toolBridgeActive, continuation, finalizeThread } = ctx;
+  return createToolBridgeLifecycle({
+    hub: track.toolBridgeHub, jamId: thread.id || reuse.entry?.jamId, toolBridgeActive,
+    nativeToolGuard: options.nativeToolGuard, requestNo: track.requestNo, continuation,
+    hasPending: reuse.hasPending, hasReservation: reuse.hasReservation, run, turn, finalizeThread,
+    interrupt: (id, signal) => withJwt(signal, jwt => options.app.interruptJam(jwt, session.orgId, id, signal, session.clientId)),
+  });
+}
+
+function observeCompaction(ctx, event, source) {
+  if (ctx.cloudCompaction) return;
+  ctx.cloudCompaction = compactMetadata(event);
+  const { triggeredBy, tokensBefore } = ctx.cloudCompaction;
+  ctx.options.logger?.event?.("cloud_compaction_observed", { jamId: ctx.thread.id, triggeredBy, tokensBefore, source });
+}
+
+// JWT 共享请求和第三方迭代器不一定响应 signal。等待本身也必须可取消。
+async function untilAbort(pending, signal) {
+  const result = Promise.withResolvers();
+  // 一开始就接管两种结果。先到的异常原样上抛，取消后迟到的拒绝也有处理器。
+  Promise.resolve(pending).then(result.resolve, result.reject);
+  const stop = () => result.reject(new DOMException("Aborted", "AbortError"));
+  signal.addEventListener("abort", stop, { once: true });
+  if (signal.aborted) stop();
+  try {
+    return await result.promise;
+  } finally {
+    signal.removeEventListener("abort", stop);
+  }
+}
+
+async function confirmCompaction(ctx, signal) {
+  if (ctx.cloudCompaction) return true;
+  const { options, session, thread, withJwt, sentReceipt } = ctx;
+  if (!options.app.getJamEvents) return false;
+  const deadline = new AbortController();
+  const probe = AbortSignal.any([signal, deadline.signal]);
+  const timer = setTimeout(() => deadline.abort(), options.cloudCompactionProbeMs ?? 3000);
+  try {
+    timer.unref?.();
+    const events = await untilAbort(withJwt(probe, jwt => {
+      probe.throwIfAborted();
+      return options.app.getJamEvents(jwt, session.orgId, thread.id, probe, session.clientId, { maxRetries: 0 });
+    }), probe);
+    const evidence = findPostSendCompaction(events, sentReceipt.id);
+    if (evidence) observeCompaction(ctx, evidence, "events");
+    return Boolean(evidence);
+  } catch {
+    signal.throwIfAborted();
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// 在 JamSession 收到 done 并关闭工具队列之前判定空边界。每次投递至多一次核验、一次续流。
+async function* streamAfterSend(ctx, realtime, params) {
+  const deadline = new AbortController();
+  const signal = AbortSignal.any([params.signal, deadline.signal].filter(Boolean));
+  const subscribe = holdEmptyRunEnd => realtime.stream({ ...params, signal, holdEmptyRunEnd })[Symbol.asyncIterator]();
+  let iterator = subscribe(true);
+  let hasText = false;
+  let resubscribed = false;
+  let timer;
+  try {
+    for (;;) {
+      const waiting = ctx.cloudCompactionWait && !hasText;
+      const step = await (waiting ? untilAbort(iterator.next(), signal) : iterator.next());
+      signal.throwIfAborted();
+      const event = step.value;
+      if (event?.type === "compact") {
+        observeCompaction(ctx, event, "realtime");
+        continue;
+      }
+      if (waiting && event?.type === "empty_run_end") {
+        // 重复的空边界不是终态。让出事件循环，避免同步连续来帧饿死原来的截止计时器。
+        await new Promise(resolve => setImmediate(resolve));
+        signal.throwIfAborted();
+        continue;
+      }
+      if (step.done || event.type === "empty_run_end" || event.type === "done") {
+        if (!waiting) {
+          if (hasText || ctx.run.toolCallDetected || ctx.bridge.heldToolEmitted
+            || ctx.reuse.hasPending(params.jamId) || !await confirmCompaction(ctx, signal)) {
+            if (!step.done) yield event.type === "empty_run_end" ? { type: "done" } : event;
+            return;
+          }
+          signal.throwIfAborted();
+          ctx.cloudCompactionWait = true;
+          timer = setTimeout(() => deadline.abort(), ctx.options.cloudCompactionWaitMs ?? 15_000);
+          timer.unref?.();
+        }
+        // 优先用原连接。只有单次订阅真正耗尽时才允许在同一窗口内重新订阅一次。
+        if (step.done && !resubscribed) {
+          resubscribed = true;
+          iterator = subscribe(false);
+        } else if (waiting) {
+          yield { type: "cloud_compaction_empty" };
+          return;
+        }
+        continue;
+      }
+      if ((event.type === "delta" || event.type === "final") && event.text?.trim()) {
+        hasText = true;
+        clearTimeout(timer);
+      }
+      yield event;
+      if (event.type === "error" || event.type === "failed" || event.type === "tool") return;
+    }
+  } catch (error) {
+    if (params.signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    if (!ctx.cloudCompactionWait || hasText || error instanceof CapyError) throw error;
+    // 续流连接中途关闭也不能引导网关重投已送达的消息。
+    yield { type: "cloud_compaction_empty" };
+  } finally {
+    clearTimeout(timer);
+    if (signal.aborted) {
+      void Promise.resolve(iterator.return?.()).catch(() => {});
+    } else {
+      await iterator.return?.();
+    }
+  }
+}
+
+function openRealtime(ctx, realtime, prefetchAbort, jwt) {
+  const { chat, session, run, thread, bridge, toolBridgeActive } = ctx;
+  if (ctx.reuse.reused && ctx.sentReceipt && !run.recoveryTextOnly && run.historyKind !== "compaction_summary") {
+    const client = realtime;
+    realtime = { connectTimeoutMs: client.connectTimeoutMs, stream: params => streamAfterSend(ctx, client, params) };
+  }
+  const auth = { token: jwt, refreshToken: () => chat.sessionJwt(session, run.signal, { forceRefresh: true }) };
+  if (toolBridgeActive) {
+    bridge.openSession({ realtime, ...auth });
+    return;
+  }
+  return realtime.stream({
+    ...auth, jamId: thread.id,
+    signal: prefetchAbort ? AbortSignal.any([prefetchAbort.signal, run.signal].filter(Boolean)) : run.signal,
+  })[Symbol.asyncIterator]();
+}
+
+function settleReturn(ctx) {
+  const { options, bridge, track, reuse, recheckReturn, nativeBridgeEvents } = ctx;
+  const { entry, returnBatch, deltaMessages, deliveredCallIds, declaredScope, incremental } = reuse;
+  return bridge.settleToolReturn({
+    recheckReturn, returnBatch, deltaMessages, deliveredCallIds, entry, bridgeClientRoot: track.bridgeClientRoot,
+    nativeBridgeEvents, declaredScope, incremental, clock: options.clock, logger: options.logger,
+  });
+}
+
+// 仅整批回填已结算的失败需要在错误帧交付前完成中断和快照，避免立即重载后重复回填。
+async function failureEvent(ctx, error) {
+  const { bridge, turn } = ctx;
+  if (bridge.batchSettled && !turn.finalized) {
+    if (!turn.interruptAttempted && !ctx.upstreamEnded) await bridge.interruptThread();
+    bridge.finishBridge();
+    ctx.finalizeThread(false, true);
+  }
+  return { type: "error", error };
+}
+
+function outputError(ctx, error) {
+  if (!ctx.emittedText && !ctx.nativeTools.count && isEmptyReplyError(error)) {
+    ctx.upstreamEnded = true;
+    return missingFinalReply();
+  }
+  return error;
+}
+
+async function* finishRealtime(ctx, event) {
+  const { nativeTools, emittedText, transition, run, turn, bridge, finalizeThread } = ctx;
+  const { toolChoiceRequired, toolChoiceMiss, responseDirective } = ctx.track;
+  if (transition?.kind === "rotated" && !emittedText)
+    throw new CapyError("upstream_unavailable", "轮换时未收到最终答复，已保留原会话");
+  if (nativeTools.count && !emittedText) {
+    yield await failureEvent(ctx, new CapyError("upstream_unavailable", "收到了 Capy 内置工具通知，但没有返回客户端工具调用或正文"));
+    return;
+  }
+  if (!emittedText) {
+    ctx.upstreamEnded = true;
+    yield await failureEvent(ctx, missingFinalReply());
+    return;
+  }
+  if (toolChoiceRequired) {
+    yield await failureEvent(ctx, toolChoiceMiss());
+    return;
+  }
+  const notice = run.recoveryTextOnly && !responseDirective ? HISTORY_RECOVERY_NOTICE : "";
+  ctx.replyText += notice;
+  turn.completedNormally = true;
+  bridge.finishBridge();
+  finalizeThread();
+  if (notice) yield { type: "delta", text: notice };
+  yield event;
+}
+
+async function* deliverNativeAction(ctx, action) {
+  const { bridge, turn, finalizeThread, nativeTools } = ctx;
+  const interrupted = await bridge.interruptThread();
+  if (action.call) {
+    turn.completedNormally = true;
+    finalizeThread(false, false, [action.call]);
+    yield { type: "tool", calls: [action.call] };
+  } else {
+    yield await failureEvent(ctx, nativeTools.limitError(action.guard, interrupted));
+  }
+}
+
+// 只有未交付正文、推理或工具且未提交的新线程可转去公开流。正常结束和错误均不重放。
+const PUBLIC_FALLBACK = Symbol("public-fallback");
+
+async function* consumeRealtime(ctx, events) {
+  const { chat, options, session, withJwt, run, request, thread, reuse, transition, track,
+    toolBridgeActive, nativeBridgeEvents, bridge, turn } = ctx;
+  const { reused, useHeadless, reuseAllowed, historyRecovery, rewind } = reuse;
+  const { toolBridgeHub, clientToolNames } = track;
+  const nativeTools = createNativeToolTracker({
+    nativeBridgeEvents, toolBridgeActive, clientToolNames, toolChoice: request.toolChoice,
+    run, turn, bridge, logger: options.logger,
+  });
+  ctx.nativeTools = nativeTools;
+  let emitted = false;
+  try {
+    const watchedEvents = useHeadless && typeof options.device?.peek === "function"
+      ? chat.watchDeviceStall(events, session, { signal: run.signal })
+      : events;
+    for await (const event of watchedEvents) {
+      if (run.signal?.aborted)
+        throw new DOMException("Aborted", "AbortError");
+      if (event.type === "usage") {
+        recordUsage(run.realUsage, event.usage);
+        continue;
+      }
+      if (event.type === "compact") {
+        observeCompaction(ctx, event, "realtime");
+        continue;
+      }
+      if (run.recoveryTextOnly && ["held_tool", "native_tool_fallback", "tool"].includes(event.type))
+        throw new CapyError("invalid_request", "恢复首轮只允许文字答复，未交付工具。请先核实旧操作。");
+      if (event.type === "held_tool") {
+        const calls = toolBridgeHub?.callsForDelivery(thread.id, event.calls) ?? [];
+        if (calls.length === 0)
+          continue;
+        yield* bridge.emitHeldCalls(calls, nativeTools);
+        return;
+      }
+      if (event.type === "native_tool" || event.type === "native_tool_fallback") {
+        const action = nativeTools.track(event);
+        if (!action) continue;
+        yield* deliverNativeAction(ctx, action);
+        return;
+      }
+      if (event.type === "reasoning") {
+        emitted = true;
+        yield event;
+        continue;
+      }
+      if (event.type === "delta" && event.fallback === true) {
+        yield await failureEvent(ctx, missingFinalReply());
+        return;
+      }
+      if (event.type === "delta" || event.type === "final") {
+        emitted = true;
+        if (reuseAllowed && (event.type === "delta" || !ctx.replyText)) ctx.replyText += event.text ?? "";
+        if (event.text?.trim()) ctx.emittedText = true;
+        yield event;
+        continue;
+      }
+      if (event.type === "done" || event.type === "cloud_compaction_empty") {
+        nativeTools.clearFallbackTimers();
+        if (!run.recoveryTextOnly && !bridge.heldToolEmitted && toolBridgeActive) {
+          const calls = toolBridgeHub.callsForDelivery(thread.id, toolBridgeHub.flushHeld(thread.id, { includeQueued: true }));
+          if (calls.length > 0) {
+            yield* bridge.emitHeldCalls(calls, nativeTools);
+            return;
+          }
+        }
+        if (event.type === "cloud_compaction_empty") {
+          ctx.upstreamEnded = true;
+          run.needsProbe = true;
+          yield await failureEvent(ctx, new CapyError("upstream_error",
+            "Capy 服务端刚完成上下文自动压缩，但本轮尚未产出答复。原消息已送达，请先核对或重新发送你的问题，避免重复提交。",
+            { status: 502, retryable: false, hint: "" }));
+          return;
+        }
+        if (!emitted) break;
+        yield* finishRealtime(ctx, event);
+        return;
+      }
+      if (event.type === "failed") {
+        nativeTools.clearFallbackTimers();
+        const failure = await chat.jamFailure(withJwt, session.orgId, thread.id, run.signal, session.clientId);
+        yield await failureEvent(ctx, outputError(ctx, failure) ?? new CapyError("upstream_error", "Capy 线程失败，但没有返回错误详情"));
+        return;
+      }
+      if (event.type === "error") {
+        nativeTools.clearFallbackTimers();
+        if (isAccountSuspended(event.error))
+          options.device.noteSuspended?.(session);
+        yield await failureEvent(ctx, outputError(ctx, event.error));
+        return;
+      }
+      yield event;
+    }
+    nativeTools.clearFallbackTimers();
+    if (transition)
+      throw new CapyError("upstream_unavailable", historyRecovery ? "恢复时实时流在完成前中断，已保留原会话" : rewind ? "回退时实时流在完成前中断，已保留原会话" : "轮换时实时流在完成前中断");
+    if (run.signal?.aborted)
+      throw new DOMException("Aborted", "AbortError");
+    if (emitted || reused || nativeTools.count) {
+      yield await failureEvent(ctx, emitted && !ctx.emittedText && !nativeTools.count
+        ? missingFinalReply() : new CapyError("upstream_unavailable", "实时流在完成前中断"));
+      return;
+    }
+  } catch (error) {
+    nativeTools.clearFallbackTimers();
+    if (isAbort(error) || transition)
+      throw error;
+    // 首批工具可能早于正文。提交一旦开始，失败也不能再从公开流补发答复。
+    if (turn.finalized || emitted || reused || nativeTools.count || error instanceof CapyError || isEmptyReplyError(error)) {
+      if (isAccountSuspended(error))
+        options.device.noteSuspended?.(session);
+      yield await failureEvent(ctx, outputError(ctx, error instanceof CapyError
+        ? error : new CapyError("upstream_unavailable", errorMessage(error), { cause: error })));
+      return;
+    }
+  } finally {
+    nativeTools.clearFallbackTimers();
+  }
+  return PUBLIC_FALLBACK;
+}
+
+async function* consumePublic(ctx) {
+  const { options, session, withJwt, chat, run, thread, turn, finalizeThread, bridge } = ctx;
+  if (ctx.reuse.reused) {
+    yield { type: "error", error: new CapyError("upstream_unavailable", "复用线程需要实时流") };
+    return;
+  }
+  const normalizer = new PublicSseNormalizer();
+  for await (const frame of options.publicApi.streamThread(session.accessToken, thread.id, run.signal)) {
+    for (const event of normalizer.push(frame))
+      yield event;
+    if (normalizer.completed)
+      break;
+  }
+  if (!normalizer.text && !normalizer.hasError) {
+    const failure = await chat.jamFailure(withJwt, session.orgId, thread.id, run.signal, session.clientId);
+    if (failure) {
+      yield { type: "error", error: failure };
+      return;
+    }
+  }
+  const finishEvents = normalizer.finish();
+  ctx.replyText = normalizer.text ?? "";
+  for (const event of finishEvents) {
+    if (event.type === "done") {
+      turn.completedNormally = true;
+      bridge.finishBridge();
+      finalizeThread();
+    }
+    yield event;
+  }
+}
+
+async function settleStream(ctx, started) {
+  const { options, thread, run, turn, reuse, bridge, finalizeThread, upstreamEnded } = ctx;
+  const { reused, entry, key } = reuse;
+  bridge.detachAbort();
+  const activeJamId = thread?.id || entry?.jamId || "";
+  // 复用提交失败也已释放原锁。错误帧之后再中断整个 jam 会误伤接手的下一轮。
+  const releasedReuse = reused && reuse.acquired && turn.finalized;
+  if (!releasedReuse && !bridge.preservePending && (started || run.signal?.aborted)
+      && !turn.completedNormally && activeJamId && !turn.interruptAttempted && !upstreamEnded) {
+    await bridge.interruptThread();
+  }
+  bridge.finishBridge();
+  if (!bridge.preservePending) {
+    if (turn.completedNormally || run.toolCallDetected) {
+      finalizeThread();
+    } else if ((reused && entry && !entry.dropped) || (thread?.id && thread.primaryMachine?.kind === "device")) {
+      turn.abandonThread = false;
+      run.needsProbe = true;
+      finalizeThread(false, true);
+    } else if (turn.abandonThread) {
+      turn.abandonThread = false;
+      finalizeThread();
+    } else if (reused) {
+      if (key)
+        options.conversations?.dropIfCurrent(key, entry);
+      else if (entry)
+        entry.dropped = true;
+    }
+  }
+}
+
+async function* consumeStream(ctx) {
+  const realtime = ctx.options.realtime;
+  const jwt = realtime ? await ctx.chat.sessionJwt(ctx.session, ctx.run.signal) : undefined;
+  const detailPromise = startDetailCheck(ctx);
+  ctx.bridge = openBridge(ctx);
+  const prefetchAbort = detailPromise && realtime && !ctx.toolBridgeActive ? new AbortController() : null;
+  let iterator, first;
+  let started = false;
+  try {
+    if (realtime) {
+      iterator = openRealtime(ctx, realtime, prefetchAbort, jwt);
+      if (iterator) {
+        // 首帧与详情并行。若无前置检查，同步挂上掉线探测，不能在 next 后额外让出一轮。
+        first = iterator.next();
+        first.catch(() => {});
+      } else if (ctx.continuation) {
+        await settleReturn(ctx);
+      }
+    }
+    if (detailPromise) {
+      const blocked = askError(await detailPromise);
+      if (blocked) throw blocked;
+    }
+    started = true;
+    if (realtime) {
+      const events = ctx.bridge.queue ?? prefetchedEvents(iterator, first);
+      const result = yield* consumeRealtime(ctx, events);
+      if (result !== PUBLIC_FALLBACK) return;
+    }
+    yield* consumePublic(ctx);
+  } catch (error) {
+    if (!started) {
+      prefetchAbort?.abort();
+      await iterator?.return?.();
+      throw error;
+    }
+    if (isAbort(error)) throw error;
+    yield {
+      type: "error",
+      error: error instanceof CapyError ? error : new CapyError("upstream_unavailable", errorMessage(error), { cause: error }),
+    };
+  } finally {
+    await settleStream(ctx, started);
+  }
+}
+
+function failTurn(ctx) {
+  const { options, run, turn, thread, transition, bridge, continuation, reuse, toolBridgeActive,
+    track: { toolBridgeHub }, finalizeThread } = ctx;
+  const { entry, reused, timedOutRecovery } = reuse;
+  if ((bridge?.preservePending ?? continuation) || (timedOutRecovery && !thread)) return;
+  if (transition) {
+    transition.fail(thread?.id);
+  } else if (!turn.completedNormally && !run.toolCallDetected && !turn.abandonThread) {
+    if (reused && entry && !entry.dropped) {
+      run.needsProbe = true;
+      finalizeThread(false, true);
+    } else if (thread?.id && thread.primaryMachine?.kind === "device") {
+      run.needsProbe = true;
+      finalizeThread(false, true);
+    }
+  }
+  if (thread?.id && !bridge?.heldToolEmitted && !bridge?.finished) {
+    if (toolBridgeActive) {
+      toolBridgeHub?.closeSession?.(thread.id);
+      toolBridgeHub?.unregister?.(thread.id, "请求失败");
+    }
+    if (!turn.guardSticky)
+      options.nativeToolGuard?.unblock(thread.id);
+  }
+}
+
+// 发送失败重建可能更换映射、租约和附件。只在提交时读取这些字段。
+function finalize(ctx, keepForTool, keepForError, calls) {
+  const { options, chat, session, request, run, release, track, reuse, turn, thread, transition, bridge,
+    account, modelId, replyText, attachmentTypes } = ctx;
+  const continued = ctx.cloudCompactionWait && !turn.finalized && !keepForError;
+  const result = finalizeTurnThread({
+    ...reuse, turn, run, thread, transition, bridge, release, account, modelId, replyText, attachmentTypes,
+    conversations: options.conversations, clock: options.clock, messages: request.messages, orgId: session.orgId,
+    toolHash: track.toolHash, toolBridgeHub: track.toolBridgeHub, bridgeClientRoot: track.bridgeClientRoot,
+    offersByEntry: chat.offersByEntry, attachmentTypesByEntry: chat.attachmentTypesByEntry,
+    keepForTool, keepForError, calls,
+  });
+  if (continued) options.logger?.event?.("cloud_compaction_continued", { jamId: thread.id });
+  return result;
+}
+
+export async function* streamThreadTurn(ctx) {
+  Object.assign(ctx, {
+    replyText: "", upstreamEnded: false, emittedText: false,
+    turn: { finalized: false, abandonThread: false, completedNormally: false, guardSticky: false, interruptAttempted: false },
+  });
+  ctx.finalizeThread = (keepForTool, keepForError, calls) => finalize(ctx, keepForTool, keepForError, calls);
+  try {
+    await dispatchThread(ctx);
+    yield* consumeStream(ctx);
+  } catch (error) {
+    failTurn(ctx);
+    throw error;
+  } finally {
+    ctx.release();
+  }
+}

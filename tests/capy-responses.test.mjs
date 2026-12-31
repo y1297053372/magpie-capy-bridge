@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { CapyError } from "../src/capy/domain/errors.mjs";
+import { parseChatRequest } from "../src/capy/protocol/openai.mjs";
 import {
   encodeResponsesCompletion,
   encodeResponsesStream,
@@ -59,6 +60,25 @@ test("parseResponsesRequest：字符串 input、instructions、tools、reasoning
     function: { name: "weather", description: "d", parameters: { type: "object" } },
   }]);
   assert.deepEqual(parsed.toolChoice, { type: "function", function: { name: "weather" } });
+});
+
+for (const flag of ["isError", "is_error"]) {
+  test("两种协议保留工具回传的布尔失败标记 " + flag + "，不从审批说明推断状态", () => {
+    const tool = { role: "tool", tool_call_id: "one", content: "操作未获批准", [flag]: true };
+    const result = { type: "function_call_output", call_id: "one", output: "操作未获批准", [flag]: true };
+    assert.equal(parseChatRequest({ model: "m", messages: [tool] }).messages[0].isError, true);
+    assert.equal(parseResponsesRequest({ model: "m", input: [result] }).messages[0].isError, true);
+    assert.equal(parseResponsesRequest({ model: "m", input: [tool] }).messages[0].isError, true);
+    assert.equal(parseResponsesRequest({ model: "m", input: [{ ...result, [flag]: "true" }] }).messages[0].isError, undefined);
+    assert.equal(parseChatRequest({ model: "m", messages: [{ ...tool, role: "user" }] }).messages[0].isError, undefined);
+  });
+}
+
+test("parseResponsesRequest：显式空工具表和无可用函数的声明均区别于省略 tools", () => {
+  const base = { model: "m", input: "hi" };
+  assert.equal(parseResponsesRequest(base).tools, undefined);
+  assert.deepEqual(parseResponsesRequest({ ...base, tools: [] }).tools, []);
+  assert.deepEqual(parseResponsesRequest({ ...base, tools: [{ type: "web_search" }] }).tools, []);
 });
 
 test("parseResponsesRequest：数组 input 支持 message / function_call / function_call_output / 图片", () => {
@@ -160,7 +180,7 @@ test("encodeResponsesStream：reasoning + text 事件序列完整", async () => 
   assert.equal(sse.every((item, index) => item.data.sequence_number === index), true);
 });
 
-test("encodeResponsesStream：fallback 正文作为 message 输出", async () => {
+test("encodeResponsesStream：旧 fallback 只报告失败，不创建 message", async () => {
   async function* events() {
     yield { type: "reasoning", text: "think" };
     yield { type: "delta", text: "think", fallback: true };
@@ -171,10 +191,10 @@ test("encodeResponsesStream：fallback 正文作为 message 输出", async () =>
     estimateCompletionTokens: (text) => text.length,
   });
   const sse = await readSse(response);
-  assert.equal(sse.some((item) => item.event === "response.output_text.delta" && item.data.delta === "think"), true);
-  const completed = sse.at(-1).data.response;
-  assert.deepEqual(completed.output.map((item) => item.type), ["reasoning", "message"]);
-  assert.equal(completed.output[1].content[0].text, "think");
+  assert.equal(sse.some(item => item.event === "response.reasoning_summary_text.delta" && item.data.delta === "think"), true);
+  assert.equal(sse.some(item => item.event === "response.output_text.delta" || item.data.item?.type === "message"), false);
+  assert.equal(sse.at(-1).event, "response.failed");
+  assert.match(sse.at(-1).data.response.error.message, /未收到最终答复/u);
 });
 
 test("encodeResponsesStream：reasoning 后 tool 事件输出 function_call 并完成", async () => {

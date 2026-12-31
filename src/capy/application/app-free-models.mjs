@@ -28,9 +28,12 @@ function effortList(raw) {
 
 export function extractRoutingFreeIds(body) {
   const ids = new Map();
-  for (const cred of body?.credentials ?? []) {
-    for (const tick of cred?.ticks ?? []) {
-      for (const m of tick?.models ?? []) {
+  const credentials = Array.isArray(body?.credentials) ? body.credentials : [];
+  for (const cred of credentials) {
+    const ticks = Array.isArray(cred?.ticks) ? cred.ticks : [];
+    for (const tick of ticks) {
+      const models = Array.isArray(tick?.models) ? tick.models : [];
+      for (const m of models) {
         const id = String(m?.entryId ?? m?.id ?? "").trim();
         if (!id.endsWith("-ads") || m?.ticked === false || m?.ads === false)
           continue;
@@ -105,7 +108,7 @@ export function mergeFreeModelSources(appModels, routingBody, staticExtras = [])
     if (!map.has(item.id) && !rejected.has(item.id))
       map.set(item.id, item);
   }
-  for (const extra of staticExtras) {
+  for (const extra of Array.isArray(staticExtras) ? staticExtras : []) {
     if (!map.has(extra.id) && !rejected.has(extra.id))
       map.set(extra.id, extra);
   }
@@ -129,7 +132,8 @@ export class AppFreeModelCache {
       return this.inflight.get(key);
     const p = (async () => {
       try {
-        const models = await fetcher(signal);
+        const fetched = await fetcher(signal);
+        const models = Array.isArray(fetched) ? fetched : [];
         // 两源都失败时 fetcher 可能返回空数组，不要用空结果覆盖已有可用缓存。
         if (models.length > 0 || !hit)
           this.entries.set(key, { at: this.now(), models });

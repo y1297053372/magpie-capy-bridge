@@ -160,23 +160,32 @@ async function connectPage(port, signal, timeoutMs) {
 }
 function waitOpen(ws, signal) {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      signal.removeEventListener("abort", onAbort);
+      ws.removeEventListener("open", onOpen);
+      ws.removeEventListener("error", onError);
+    };
+    const finish = (callback, value) => {
+      if (settled)
+        return;
+      settled = true;
+      cleanup();
+      callback(value);
+    };
     const onAbort = () => {
       try {
         ws.close();
       } catch {}
-      reject(abortError());
+      finish(reject, abortError());
     };
+    const onOpen = () => finish(resolve);
+    const onError = () => finish(reject, new CapyError("upstream_unavailable", "浏览器 CDP WebSocket 连接失败"));
     if (signal.aborted)
       return onAbort();
     signal.addEventListener("abort", onAbort, { once: true });
-    ws.addEventListener("open", () => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, { once: true });
-    ws.addEventListener("error", () => {
-      signal.removeEventListener("abort", onAbort);
-      reject(new CapyError("upstream_unavailable", "浏览器 CDP WebSocket 连接失败"));
-    }, { once: true });
+    ws.addEventListener("open", onOpen, { once: true });
+    ws.addEventListener("error", onError, { once: true });
   });
 }
 async function evaluate(cdp, expression) {
@@ -268,9 +277,11 @@ async function waitDevToolsFile(profile, signal, timeoutMs) {
   while (Date.now() < deadline) {
     throwIfAborted(signal);
     if (fs.existsSync(file)) {
-      const port = Number(fs.readFileSync(file, "utf8").split(/\r?\n/u)[0]?.trim() ?? 0);
-      if (Number.isInteger(port) && port > 0)
-        return port;
+      try {
+        const port = Number(fs.readFileSync(file, "utf8").split(/\r?\n/u)[0]?.trim() ?? 0);
+        if (Number.isInteger(port) && port > 0)
+          return port;
+      } catch {}
     }
     await sleep(150, signal);
   }

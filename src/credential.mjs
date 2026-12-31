@@ -4,6 +4,11 @@
 
 import { createHash } from "node:crypto"
 
+function scalar(value) {
+  if (typeof value === "string") return value.trim()
+  return Number.isFinite(value) && value !== 0 ? String(value) : ""
+}
+
 /**
  * 读取原始凭据，优先级为 access → key → token，并去掉首尾空白。
  * refresh 只用于 uidOf 的身份指纹，不在这里冒充可调用上游的访问凭据。
@@ -14,7 +19,7 @@ import { createHash } from "node:crypto"
 export function rawCredentialOf(auth) {
   if (!auth) return ""
   for (const candidate of [auth.access, auth.key, auth.token]) {
-    const value = String(candidate || "").trim()
+    const value = scalar(candidate)
     if (value) return value
   }
   return ""
@@ -37,7 +42,7 @@ export function fingerprint(raw) {
  * @returns {Record<string, *>} 原 metadata 对象或空对象
  */
 export function metadataOf(auth) {
-  return auth?.metadata && typeof auth.metadata === "object" ? auth.metadata : {}
+  return auth?.metadata && typeof auth.metadata === "object" && !Array.isArray(auth.metadata) ? auth.metadata : {}
 }
 
 /**
@@ -61,6 +66,22 @@ export function credentialKindOf(auth, cached, shapeDetector) {
   return kind ? String(kind) : "unknown"
 }
 
+// 只规范化 JSON 对象。普通字符串凭据保留原始指纹，数组的元素顺序仍有意义。
+function refreshIdentity(value) {
+  const raw = scalar(value)
+  if (raw && !raw.startsWith("{")) return raw
+  try {
+    const json = raw || (value && typeof value === "object" && !Array.isArray(value) ? JSON.stringify(value) : "")
+    if (!json || !json.startsWith("{")) return raw
+    return JSON.stringify(JSON.parse(json), (_, item) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return item
+      return Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]]))
+    })
+  } catch {
+    return raw
+  }
+}
+
 /**
  * 解析账号身份，优先级为 record.userId → metadata.userId → auth.uid → 凭据指纹。
  * 指纹是最后回退，绝不直接返回原始 token。
@@ -70,8 +91,8 @@ export function credentialKindOf(auth, cached, shapeDetector) {
  * @returns {string} 没有任何身份或凭据时返回空串
  */
 export function uidOf(auth, record) {
-  // refresh_token 通常比 access_token 稳定；有它时优先作为账号身份，仍只存指纹。
-  const refresh = String(auth?.refresh || "").trim()
-  const raw = refresh || rawCredentialOf(auth)
-  return String(record?.userId || metadataOf(auth).userId || auth?.uid || (raw ? fingerprint(raw) : ""))
+  const id = scalar(record?.userId) || scalar(metadataOf(auth).userId) || scalar(auth?.uid)
+  if (id) return id
+  const raw = refreshIdentity(auth?.refresh) || rawCredentialOf(auth)
+  return raw ? fingerprint(raw) : ""
 }

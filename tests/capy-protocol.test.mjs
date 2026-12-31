@@ -61,6 +61,8 @@ import {
   toOpenAiError,
 } from "../src/capy/domain/errors.mjs"
 import { encodeErrorResponse, parseChatRequest } from "../src/capy/protocol/openai.mjs"
+import { threadUnavailable } from "../src/capy/application/thread-state.mjs"
+import { parseResponseOptions } from "../src/capy/application/request-options.mjs"
 
 function fakeJwt(payload) {
   const header = Buffer.from(JSON.stringify({ alg: "none", typ: "JWT" })).toString("base64url")
@@ -798,6 +800,104 @@ test("mapUpstream 分类：401/402/403/429/404/400/409/5xx/未知", () => {
   assert.equal(internal.error.status, 502)
   assert.equal(CAPY_PUBLIC, "https://api.capy.ai/api/v1")
   assert.equal(CAPY_SIGN_IN_URL, "https://capy.ai/sign-in")
+})
+
+test("对外错误文案补充原因和处理方法，同时保留原始错误信息", () => {
+  const invalid = toOpenAiError(new CapyError("invalid_request", "会话引用已失效"))
+  assert.match(invalid.error.message, /会话引用已失效/u)
+  assert.match(invalid.error.message, /原因/u)
+  assert.match(invalid.error.message, /处理方法/u)
+
+  const tool = toOpenAiError(new CapyError("invalid_request", "工具可能已执行，当前连接无法确认结果。处理方法是先检查状态"))
+  assert.equal((tool.error.message.match(/处理方法是/g) ?? []).length, 1)
+})
+
+test("503 按实际会话状态解释等待、离线和回填，避免把所有问题归咎于网络", () => {
+  for (const [state, action] of [
+    ["local", /同一会话.*重复提交/],
+    ["running", /上一轮.*完成/],
+    ["waiting", /Capy.*确认/],
+    ["pending", /客户端.*审批/],
+    ["offline", /设备.*网络.*重连/],
+    ["unknown", /无法确认.*重复提交/],
+    ["missing", /完整历史/],
+  ]) {
+    const source = threadUnavailable(state)
+    const { error } = toOpenAiError(source)
+    assert.equal(source.retryable, true)
+    assert.equal(error.code, "upstream_unavailable")
+    assert.equal(error.status, 503)
+    assert.match(error.message, action, state)
+    if (state !== "offline") assert.doesNotMatch(error.message, /登录状态|网络代理/)
+  }
+})
+
+test("429 有明确退避时间时与响应头同秒数，否则不虚构等待期限", async () => {
+  for (const ms of [undefined, 0, 2500]) {
+    const source = mapUpstream(429, { message: "slow down" }, "", ms)
+    const reply = encodeErrorResponse(source)
+    const { error } = await reply.json()
+    assert.equal(error.code, "rate_limited")
+    assert.match(error.message, /slow down.*减少并发/)
+    if (ms === undefined) {
+      assert.equal(reply.headers.has("retry-after"), false)
+      assert.doesNotMatch(error.message, /retry-after|\d+ 秒/i)
+    } else {
+      assert.equal(reply.headers.get("retry-after"), String(Math.ceil(ms / 1000)))
+      assert.ok(error.message.includes(Math.ceil(ms / 1000) + " 秒"))
+    }
+  }
+})
+
+test("取消、账号暂停、拒绝、风控和广告限制不会被追加通用重试建议", () => {
+  const cancelled = toOpenAiError(new DOMException("aborted", "AbortError")).error
+  assert.equal(cancelled.status, 499)
+  assert.match(cancelled.message, /取消.*检查/)
+  assert.doesNotMatch(cancelled.message, /稍后重试|上游没有/)
+  const suspended = accountSuspendedError()
+  assert.equal(toOpenAiError(suspended).error.message, suspended.message)
+  const ads = mapUpstream(403, { message: "Ads pay for this free model" })
+  assert.equal(toOpenAiError(ads).error.message, ads.message)
+  const denied = toOpenAiError(mapUpstream(403, { message: "denied" })).error
+  assert.match(denied.message, /denied.*权限/)
+  assert.doesNotMatch(denied.message, /重试|重新登录/)
+  const audit = toOpenAiError(mapUpstream(400, { _tag: "capy/AuditFailed", message: "blocked" })).error
+  assert.match(audit.message, /blocked.*审核.*检查/)
+  assert.equal(audit.code, "audit_blocked")
+})
+
+test("参数拒绝、回退和附件错误针对具体输入给出修正方法，不泄露底层详情", () => {
+  for (const [source, action] of [
+    [new CapyError("invalid_request", "请求体不是合法 JSON"), /JSON.*语法/],
+    [new CapyError("invalid_request", "MAGPIE_CAPY_WORKSPACE 不是合法 JSON"), /工作区/],
+    [new CapyError("invalid_request", "请求体超过 64 MiB 上限", { status: 413 }), /减少.*附件/],
+    [new CapyError("invalid_request", "附件 URL 指向本机或内网"), /直接上传|data URL/],
+    [new CapyError("invalid_request", "previous_response_id 不存在或已过期"), /去掉.*previous_response_id.*完整/],
+    [new CapyError("invalid_request", "无法核对回退前的答复或确认改写后的问题，已保留原会话"), /原历史.*新消息/],
+    [new CapyError("upstream_error", "附件上传失败", { detail: "hidden", cause: new Error("hidden") }), /网络.*上传/],
+    [new CapyError("upstream_unavailable", "实时流在完成前中断"), /工具.*检查|检查.*工具/],
+    [new CapyError("upstream_timeout", "读取会话状态超时，请稍后重试"), /状态.*重复提交/],
+    [new CapyError("upstream_unavailable", "Capy 实时通道暂时不可用，请稍后重试"), /WebSocket/],
+  ]) {
+    const { error } = toOpenAiError(source)
+    assert.ok(error.message.startsWith(source.message))
+    assert.match(error.message, action)
+    assert.doesNotMatch(error.message, /hidden/)
+    assert.equal(error.status, source.status)
+  }
+  for (const [input, action] of [
+    [{ seed: 1 }, /seed.*移除/],
+    [{ n: 2 }, /n=1.*移除/],
+    [{ response_format: { type: "bad" } }, /json_object.*json_schema/],
+  ]) {
+    assert.throws(() => parseResponseOptions(input), source => {
+      const { error } = toOpenAiError(source)
+      assert.equal(error.code, "invalid_request")
+      assert.match(error.message, action)
+      assert.doesNotMatch(error.message, /工具回填|会话历史/)
+      return true
+    })
+  }
 })
 
 test("parseChatRequest 不再限制 200 条消息：DSH 长会话 250 条仍可解析", () => {

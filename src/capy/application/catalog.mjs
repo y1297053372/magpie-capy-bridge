@@ -1,4 +1,4 @@
-import { describeModel, freeFirst } from "../domain/model.mjs";
+import { describeModel, freeFirst, mergeCatalog } from "../domain/model.mjs";
 import { CapyError, isAuthError } from "../domain/errors.mjs";
 import { keyHash } from "./key-hash.mjs";
 const DEFAULT_TTL_MS = 10 * 60000;
@@ -33,9 +33,11 @@ export class CatalogUseCase {
   async loadSnapshot(apiKey, signal) {
     try {
       const live = await this.options.publicPort.listModels(apiKey, signal);
+      const payload = live && typeof live === "object" ? live : {};
+      const items = Array.isArray(live) ? live : payload.items ?? payload.models;
       return {
-        models: this.describe(live.items),
-        ...live.default ? { default: live.default } : {}
+        models: this.describe(items),
+        ...payload.default ? { default: payload.default } : {}
       };
     } catch (error) {
       if (isAuthError(error))
@@ -44,6 +46,9 @@ export class CatalogUseCase {
     }
   }
   describe(raw) {
-    return freeFirst((raw ?? []).map((item) => describeModel(item, { toolsEnabled: this.options.toolsEnabled })));
+    const items = Array.isArray(raw)
+      ? raw.filter((item) => item && typeof item === "object" && typeof item.id === "string" && item.id.trim())
+      : [];
+    return freeFirst(mergeCatalog(items).map((item) => describeModel(item, { toolsEnabled: this.options.toolsEnabled })));
   }
 }

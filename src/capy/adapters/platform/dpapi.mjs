@@ -5,58 +5,74 @@ const NONCE_BYTES = 12;
 const TAG_BYTES = 16;
 const AES_KEY_BYTES = 32;
 const DPAPI_TIMEOUT_MS = 15000;
+const MAX_DPAPI_BYTES = 1024 * 1024;
+const OUTPUT_LIMIT = "DPAPI output exceeds 1 MiB";
 export function powershellExecutable(env = process.env) {
   const systemRoot = String(env.SystemRoot ?? "").trim() || "C:\\Windows";
   return `${systemRoot}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`;
 }
 function powershell(script, stdin) {
   const encodedScript = Buffer.from(script, "utf16le").toString("base64");
+  if (!stdin)
+    throw new Error("DPAPI input is empty");
   return new Promise((resolve, reject) => {
-    const child = spawn(powershellExecutable(), ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-EncodedCommand", encodedScript], { windowsHide: true });
+    let child;
+    try {
+      child = spawn(powershellExecutable(), ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-EncodedCommand", encodedScript], {
+        windowsHide: true,
+        stdio: ["pipe", "pipe", "ignore"]
+      });
+    } catch {
+      reject(new Error("DPAPI process failed"));
+      return;
+    }
     let stdout = "";
-    let stderr = "";
+    let bytes = 0;
     let settled = false;
-    const timer = setTimeout(() => {
-      if (settled)
-        return;
-      settled = true;
-      try {
-        child.kill("SIGKILL");
-      } catch {}
-      reject(new Error("DPAPI timed out"));
-    }, DPAPI_TIMEOUT_MS);
-    timer.unref?.();
-    child.stdout?.on("data", (chunk) => {
-      stdout += chunk.toString("utf8");
-    });
-    child.stderr?.on("data", (chunk) => {
-      stderr += chunk.toString("utf8");
-    });
-    child.on("error", (error) => {
+    const fail = (message, kill = true) => {
       if (settled)
         return;
       settled = true;
       clearTimeout(timer);
-      reject(error);
+      if (kill) {
+        try { child.kill("SIGKILL"); } catch {}
+      }
+      reject(new Error(message));
+    };
+    const timer = setTimeout(() => fail("DPAPI timed out"), DPAPI_TIMEOUT_MS);
+    timer.unref?.();
+    const onError = () => fail("DPAPI process failed");
+    child.on("error", onError);
+    child.stdin.on("error", onError);
+    child.stdout.on("error", onError);
+    child.stdout.on("data", (chunk) => {
+      if (settled)
+        return;
+      // 只为 PowerShell 的行尾预留两个字节，CR 和 LF 可能分两次到达。
+      bytes += Buffer.byteLength(chunk);
+      if (bytes > MAX_DPAPI_BYTES + 2)
+        return fail(OUTPUT_LIMIT);
+      stdout += chunk.toString("utf8");
+      if (bytes > MAX_DPAPI_BYTES && !/^(?:\r\n?|\n)$/u.test(stdout.slice(MAX_DPAPI_BYTES)))
+        return fail(OUTPUT_LIMIT);
     });
     child.on("close", (code) => {
       if (settled)
         return;
+      if (code !== 0)
+        return fail("powershell exited " + String(code), false);
+      // Buffer.from 会静默跳过非法字符，必须核对规范编码。
+      const result = stdout.trim();
+      if (!result || Buffer.from(result, "base64").toString("base64") !== result)
+        return fail("DPAPI invalid output", false);
       settled = true;
       clearTimeout(timer);
-      if (code === 0)
-        resolve(stdout.trim());
-      else
-        reject(new Error(`powershell exited ${String(code)}: ${stderr.slice(0, 200)}`));
+      resolve(result);
     });
     try {
-      child.stdin?.end(stdin);
-    } catch (error) {
-      if (settled)
-        return;
-      settled = true;
-      clearTimeout(timer);
-      reject(error instanceof Error ? error : new Error(String(error)));
+      child.stdin.end(stdin);
+    } catch {
+      onError();
     }
   });
 }

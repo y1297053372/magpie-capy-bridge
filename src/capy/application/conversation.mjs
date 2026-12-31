@@ -1,113 +1,45 @@
-import { createHash } from "node:crypto";
 import { textOfContent } from "../domain/chat.mjs";
+import {
+  advanceRewindPoints, ambiguousHistoryChange, clean, digest, findPrefixMismatch, hashDigests,
+  hashMessages, isRuntimeMemory, isSystemRole, memoryPrefix, messageDigestsOf, normalizedPoints,
+  normalizedSentHistory, normalizedToolRecovery, replyDigest, rewindPointOf, sentHistoryOf,
+  shiftedHistoryOffset, validDigest,
+} from "./history-digest.mjs";
+export {
+  advanceRewindPoints, ambiguousHistoryChange, findPrefixMismatch, hashDigests,
+  hashMessages, isRuntimeMemory, memoryPrefix, messageDigestsOf, replyDigest, rewindPointOf,
+  sentHistoryOf, shiftedHistoryOffset,
+} from "./history-digest.mjs";
 
 export const DEFAULT_THREAD_TTL_MS = 6 * 60 * 60_000;
 export const DEFAULT_THREAD_MAX = 256;
 // 过期 entry 会被 onEvict 清理掉服务端 jam；6 小时覆盖一整天的工作间隔，
 // 只有真正跨天闲置才回收。活跃期间由 STALE_PROBE 确认线程状态。
-
-function clean(value) {
-  return typeof value === "string" ? value.trim() : "";
-}
-
-function digest(value) {
-  return createHash("sha256").update(value).digest("hex").slice(0, 32);
-}
-
-// DSH 会按每次请求的图片预算自动降采样、重编码或卸载历史图片（替换成
-// "[image omitted to fit request image limits; ...]" / "Image ...; request preview WxHpx." 文本），
-// 导致同一段对话的原始 JSON 每次都变。图片载荷已由工具桥的 media 结果交给 Capy 线程，
-// 历史里的图片与占位文本不参与前缀哈希，只保留角色、工具调用/结果与普通文本。
-const IMAGE_PLACEHOLDER_PATTERNS = [
-  /^Attached image\(s\) from tool result:\s*$/u,
-  /^\[image omitted to fit request image limits;/u,
-  /^Image .*; request preview \d+x\d+px\./u,
-];
-function stableHashContent(content) {
-  if (typeof content === "string")
-    return content;
-  if (!Array.isArray(content))
-    return "";
-  const parts = [];
-  for (const part of content) {
-    if (!part || typeof part !== "object")
-      continue;
-    if (part.type !== "text" && part.type !== "input_text" && part.type !== "output_text")
-      continue;
-    const text = typeof part.text === "string" ? part.text : "";
-    if (IMAGE_PLACEHOLDER_PATTERNS.some((pattern) => pattern.test(text)))
-      continue;
-    parts.push({ type: "text", text });
-  }
-  return parts;
-}
-// system/developer 消息只在建线程时作为初始提示词发送一次，续轮走 delta 不再重发；
-// 而 DSH 的 system/上下文提醒常带 Timeline 计划、记忆快照等每轮变动的段落，
-// 把它们算进前缀哈希会让正常多轮复用反复误判失效。sentCount 仍是原始消息下标。
-function isSystemRole(role) {
-  return role === "system" || role === "developer";
-}
-
-function messageDigest(message) {
-  if (!message || isSystemRole(message.role))
-    return "system";
-  return digest(JSON.stringify({
-    role: message.role,
-    ...message.toolCallId ? { toolCallId: message.toolCallId } : {},
-    ...message.name ? { name: message.name } : {},
-    ...Array.isArray(message.toolCalls) && message.toolCalls.length > 0
-      ? { toolCalls: message.toolCalls.map((call) => ({ id: call.id, name: call.name, arguments: call.arguments })) }
-      : {},
-    content: stableHashContent(message.content),
-  }));
-}
-
-export function messageDigestsOf(messages) {
-  return (messages ?? []).map(messageDigest);
-}
-
-export function hashMessages(messages) {
-  return digest(messageDigestsOf(messages).join("\n"));
-}
-
-// 定位前缀首个不一致位置，只返回下标与角色，不返回消息内容（避免敏感文本进日志）。
-export function findPrefixMismatch(messages, previousDigests, count) {
-  if (!Array.isArray(previousDigests))
-    return null;
-  const limit = Math.max(0, Number(count) || 0);
-  const current = messageDigestsOf((messages ?? []).slice(0, limit));
-  const common = Math.min(current.length, previousDigests.length);
-  for (let index = 0; index < common; index += 1) {
-    if (current[index] !== previousDigests[index])
-      return { index, role: String(messages[index]?.role ?? "") };
-  }
-  if (current.length !== previousDigests.length)
-    return { index: common, role: "length" };
-  return null;
-}
-
+// 无声明会话头时用首条 user 消息派生会话种子。不能把 system/developer 算进去：
+// DSH 等客户端会在会话中途追加或改写 system（如 "The following replaces the earlier instructions…"、
+// 记忆快照），system 一变种子就变，线程复用键随之失配，只能整段重建提示词。
 export function derivedSeed(messages) {
   const list = Array.isArray(messages) ? messages : [];
-  const systems = list
-    .filter((message) => message.role === "system" || message.role === "developer")
-    .map((message) => textOfContent(message.content).trim())
-    .filter(Boolean);
   const firstUser = list.find((message) => message.role === "user");
   if (!firstUser)
     return "";
   const text = textOfContent(firstUser.content).trim();
   if (!text)
     return "";
-  return digest(`${systems.join("\0")}\0${text}`).slice(0, 24);
+  return digest(text).slice(0, 24);
 }
 
-export function conversationKeyOf({ accountKey, orgId, modelId, targetKey, conversation = {}, messages = [], allowShort = false }) {
+export function hasConversationId(conversation = {}) {
+  return Boolean(clean(conversation.sessionId) || clean(conversation.subagentId) || clean(conversation.conversationId));
+}
+
+export function conversationKeyOf({ accountKey, orgId, modelId, targetKey, conversation = {}, messages = [], allowShort = false, clientWorkDir }) {
   const sessionId = clean(conversation.sessionId);
   const subagentId = clean(conversation.subagentId);
   const parentSubagentId = clean(conversation.parentSubagentId);
   const conversationId = clean(conversation.conversationId);
   const clientFingerprint = clean(conversation.clientFingerprint);
-  const declared = Boolean(sessionId || subagentId || conversationId || conversation.declared);
+  const declared = hasConversationId(conversation) || conversation.declared;
   if (!declared && !allowShort && messages.length < 3)
     return "";
   const parts = [
@@ -130,9 +62,45 @@ export function conversationKeyOf({ accountKey, orgId, modelId, targetKey, conve
     const seed = derivedSeed(messages);
     if (!seed)
       return "";
-    parts.push(`derived:${seed}`);
+    // clientWorkDir 已由入口校验并解析为绝对目录，缺失时使用独立作用域。
+    parts.push(`derived:${seed}`, `root:${clean(clientWorkDir)}`);
   }
   return digest(parts.join("\0"));
+}
+
+// 首问只用于查找候选。额外的非系统前缀允许中途插入、移除 system，
+// 增量切片始终回到原始下标。快照中只保存固定长度摘要和数量。
+export function derivedHistory(scope, messages, messageDigests = messageDigestsOf(messages)) {
+  const positions = [];
+  const digests = [];
+  for (const [index, message] of messages.entries()) {
+    if (isSystemRole(message.role)) continue;
+    positions.push(index);
+    digests.push(messageDigests[index]);
+  }
+  const count = digests.length;
+  const hash = hashDigests(digests);
+  const prefixes = new Map([[count, hash]]);
+  function offset(entry) {
+    const prior = entry.derived;
+    if (!prior || prior.scope !== scope || prior.count > count) return -1;
+    if (!prefixes.has(prior.count))
+      prefixes.set(prior.count, hashDigests(digests.slice(0, prior.count)));
+    if (prefixes.get(prior.count) !== prior.hash) return -1;
+    if (prior.count === count) return messages.length;
+    const start = positions[prior.count];
+    // held 工具的归属由挂起 call ID 校验，客户端可合法改写工具卡片。
+    if (!entry.heldTool && (!entry.replyHash || replyDigest(messages[start]) !== entry.replyHash)) return -1;
+    return start;
+  }
+  return { snapshot: { scope, count, hash }, offset };
+}
+
+
+function normalizedDerived(raw) {
+  if (validDigest(raw?.scope) && validDigest(raw.hash) && Number.isSafeInteger(raw.count) && raw.count > 0)
+    return { scope: raw.scope, count: raw.count, hash: raw.hash };
+  return undefined;
 }
 
 export function lastUserText(messages) {
@@ -148,6 +116,17 @@ export function lastUserText(messages) {
   return "";
 }
 
+function processExited(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff || pid === process.pid)
+    return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return error?.code === "ESRCH";
+  }
+}
+
 function normalizeEntry(raw, accountKey, now, ttlMs) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw))
     return null;
@@ -161,6 +140,8 @@ function normalizeEntry(raw, accountKey, now, ttlMs) {
   if (now - lastUsed > ttlMs)
     return null;
   const sentCount = Number.isInteger(raw.sentCount) && raw.sentCount >= 0 ? raw.sentCount : 0;
+  const sentHistory = normalizedSentHistory(raw.sentHistory, sentCount);
+  const toolRecovery = normalizedToolRecovery(raw.toolRecovery, sentCount);
   return {
     key,
     jamId,
@@ -172,18 +153,72 @@ function normalizeEntry(raw, accountKey, now, ttlMs) {
     useHeadless: raw.useHeadless === true,
     sentCount,
     prefixHash: clean(raw.prefixHash),
+    sentHistory,
+    rewindPoints: normalizedPoints(raw.rewindPoints, sentHistory?.count),
+    ...raw.toolRecovery ? { toolRecovery: toolRecovery ?? { invalid: true } } : {},
+    ...raw.recoveryAttempt ? { recoveryAttempt: validDigest(raw.recoveryAttempt) ? raw.recoveryAttempt : true } : {},
+    ...raw.recoveryRootHash ? { recoveryRootHash: validDigest(raw.recoveryRootHash) ? raw.recoveryRootHash : "invalid" } : {},
+    ...validDigest(raw.forkOf) ? { forkOf: raw.forkOf } : {},
+    ...validDigest(raw.previousPrefixHash) ? { previousPrefixHash: raw.previousPrefixHash } : {},
+    ...validDigest(raw.replyHash) ? { replyHash: raw.replyHash } : {},
+    derived: normalizedDerived(raw.derived),
+    rotationHistoryComplete: raw.rotationHistoryComplete === true,
+    rotationAwaitingLow: raw.rotationAwaitingLow === true,
     toolHash: clean(raw.toolHash),
     needsProbe: raw.needsProbe === true,
     heldTool: raw.heldTool === true,
+    ...raw.heldTool === true && Number.isSafeInteger(raw.ownerPid) && raw.ownerPid > 0 && raw.ownerPid <= 0x7fffffff
+      ? { ownerPid: raw.ownerPid } : {},
+    ...raw.heldTool === true && raw.hostClosed === true ? { hostClosed: true } : {},
     lastUsed,
+    ...raw.lastRotationAt != null && Number.isFinite(Number(raw.lastRotationAt)) ? { lastRotationAt: Number(raw.lastRotationAt) } : {},
     busy: false,
     dropped: false,
     generation: Number.isInteger(raw.generation) && raw.generation > 0 ? raw.generation : 0,
   };
 }
 
+function storedEntry(entry) {
+  return {
+    key: entry.key,
+    jamId: entry.jamId,
+    accountKey: entry.accountKey,
+    orgId: entry.orgId,
+    modelId: entry.modelId ?? "",
+    targetKey: entry.targetKey ?? "",
+    ...entry.target ? { target: entry.target } : {},
+    useHeadless: entry.useHeadless === true,
+    sentCount: entry.sentCount ?? 0,
+    prefixHash: entry.prefixHash ?? "",
+    ...entry.sentHistory ? { sentHistory: entry.sentHistory } : {},
+    ...entry.rewindPoints ? { rewindPoints: entry.rewindPoints } : {},
+    ...entry.toolRecovery ? { toolRecovery: entry.toolRecovery } : {},
+    ...entry.recoveryAttempt ? { recoveryAttempt: entry.recoveryAttempt } : {},
+    ...entry.recoveryRootHash ? { recoveryRootHash: entry.recoveryRootHash } : {},
+    ...entry.forkOf ? { forkOf: entry.forkOf } : {},
+    ...validDigest(entry.previousPrefixHash) ? { previousPrefixHash: entry.previousPrefixHash } : {},
+    ...validDigest(entry.replyHash) ? { replyHash: entry.replyHash } : {},
+    ...entry.derived ? { derived: entry.derived } : {},
+    rotationHistoryComplete: entry.rotationHistoryComplete === true,
+    ...entry.rotationAwaitingLow ? { rotationAwaitingLow: true } : {},
+    toolHash: entry.toolHash ?? "",
+    needsProbe: entry.needsProbe === true,
+    heldTool: entry.heldTool === true,
+    ...entry.heldTool === true && Number.isSafeInteger(entry.ownerPid) && entry.ownerPid > 0 && entry.ownerPid <= 0x7fffffff
+      ? { ownerPid: entry.ownerPid } : {},
+    ...entry.heldTool === true && entry.hostClosed === true ? { hostClosed: true } : {},
+    lastUsed: entry.lastUsed,
+    ...Number.isFinite(entry.lastRotationAt) ? { lastRotationAt: entry.lastRotationAt } : {},
+    generation: entry.generation,
+  };
+}
+
 export class ConversationRegistry {
   entries = new Map;
+  holders = new WeakMap();
+  savedAccounts = new Map();
+  loadedRows = new WeakMap();
+  persistedHeld = new WeakSet();
   responses = new Map;
   ttlMs;
   max;
@@ -191,15 +226,20 @@ export class ConversationRegistry {
   store;
   onWarn;
   onEvict;
+  pid;
+  isOwnerExited;
   nextGeneration = 1;
 
-  constructor({ ttlMs = DEFAULT_THREAD_TTL_MS, max = DEFAULT_THREAD_MAX, now = () => Date.now(), store, onWarn, onEvict } = {}) {
+  constructor({ ttlMs = DEFAULT_THREAD_TTL_MS, max = DEFAULT_THREAD_MAX, now = () => Date.now(), store, onWarn, onEvict,
+    pid = process.pid, isOwnerExited = processExited } = {}) {
     this.ttlMs = Math.max(1_000, Number(ttlMs) || DEFAULT_THREAD_TTL_MS);
     this.max = Math.max(1, Number(max) || DEFAULT_THREAD_MAX);
     this.now = now;
     this.store = store ?? null;
     this.onWarn = onWarn;
     this.onEvict = onEvict;
+    this.pid = Number.isSafeInteger(pid) && pid > 0 && pid <= 0x7fffffff ? pid : process.pid;
+    this.isOwnerExited = typeof isOwnerExited === "function" ? isOwnerExited : processExited;
     this.loadPersisted();
   }
 
@@ -223,6 +263,8 @@ export class ConversationRegistry {
         continue;
       const rawEntries = Array.isArray(doc.entries) ? doc.entries : [];
       const rawResponses = Array.isArray(doc.responses) ? doc.responses : [];
+      if (this.store.commit)
+        this.savedAccounts.set(accountKey, structuredClone({ entries: rawEntries, responses: rawResponses }));
       if (rawEntries.length === 0 && rawResponses.length === 0)
         dirtyAccounts.add(accountKey);
       for (const raw of rawEntries) {
@@ -232,6 +274,10 @@ export class ConversationRegistry {
           continue;
         }
         this.entries.set(entry.key, entry);
+        if (entry.heldTool && entry.toolRecovery && !entry.toolRecovery.invalid
+          && !entry.toolRecovery.timedOut && !entry.toolRecovery.interrupted)
+          this.persistedHeld.add(entry);
+        if (this.store.commit) this.loadedRows.set(entry, { raw, normalized: JSON.stringify(storedEntry(entry)) });
         if (entry.generation > 0)
           this.nextGeneration = Math.max(this.nextGeneration, entry.generation + 1);
       }
@@ -268,7 +314,7 @@ export class ConversationRegistry {
     this.persistAccounts(dirtyAccounts);
   }
 
-  persistAccount(accountKey) {
+  persistAccount(accountKey, guard) {
     const owner = clean(accountKey);
     if (!owner || !this.store)
       return;
@@ -277,23 +323,14 @@ export class ConversationRegistry {
     for (const entry of this.entries.values()) {
       if (entry.accountKey !== owner || entry.dropped || !entry.jamId)
         continue;
-      entries.push({
-        key: entry.key,
-        jamId: entry.jamId,
-        accountKey: entry.accountKey,
-        orgId: entry.orgId,
-        modelId: entry.modelId,
-        targetKey: entry.targetKey,
-        ...entry.target ? { target: entry.target } : {},
-        useHeadless: entry.useHeadless === true,
-        sentCount: entry.sentCount ?? 0,
-        prefixHash: entry.prefixHash ?? "",
-        toolHash: entry.toolHash ?? "",
-        needsProbe: entry.needsProbe === true,
-        heldTool: entry.heldTool === true,
-        lastUsed: entry.lastUsed,
-        generation: entry.generation,
-      });
+      const stored = storedEntry(entry);
+      const original = this.loadedRows.get(entry);
+      // 版本 1 旧记录可能没有可选字段。只读时补出的默认值不属于本实例的改动。
+      if (original && original.normalized === JSON.stringify(stored)) entries.push(original.raw);
+      else {
+        this.loadedRows.delete(entry);
+        entries.push(stored);
+      }
     }
     for (const [responseId, record] of this.responses) {
       const entry = record?.entry;
@@ -302,18 +339,29 @@ export class ConversationRegistry {
       responses.push({ responseId, entryKey: entry.key, lastUsed: record.lastUsed });
     }
     try {
-      if (entries.length === 0 && responses.length === 0)
+      if (this.store.commit) {
+        // 对照基线只表示本进程实际持有的行，不能把别的实例的新行当作本进程下次可删除的行。
+        const base = this.savedAccounts.get(owner) ?? { entries: [], responses: [] };
+        const next = JSON.parse(JSON.stringify({ entries, responses }));
+        this.store.commit(owner, base, next, guard, this.max);
+        if (entries.length) this.savedAccounts.set(owner, next);
+        else this.savedAccounts.delete(owner);
+      } else if (entries.length === 0 && responses.length === 0)
         this.store.remove?.(owner);
       else
         this.store.save?.(owner, { entries, responses });
     } catch (error) {
       this.onWarn?.(`写入线程复用缓存失败：${error instanceof Error ? error.message : String(error)}`);
+      return false;
     }
   }
 
   persistAccounts(accountKeys) {
+    // 普通绑定只确认内存映射。失败账户仍以最后成功的基线合并下一次保存。
+    let saved = true;
     for (const accountKey of accountKeys ?? [])
-      this.persistAccount(accountKey);
+      if (this.persistAccount(accountKey) === false) saved = false;
+    return saved;
   }
 
   sweep() {
@@ -381,6 +429,155 @@ export class ConversationRegistry {
     return this.entries.get(key);
   }
 
+  // 同一个显式会话可保留多条独立线程。只按完整的非系统前缀选支，不按最近使用时间猜测。
+  keyForDeclared(scope, history) {
+    this.sweep();
+    const family = digest(scope);
+    const candidates = [];
+    for (const entry of this.entries.values()) {
+      if (entry.forkOf === family && !entry.dropped) candidates.push(entry);
+    }
+    if (!candidates.length) return { key: scope };
+    const root = this.entries.get(scope);
+    if (root) candidates.unshift(root);
+    return history.select(candidates);
+  }
+
+  matchesDisk(owner, key, scope) {
+    if (!this.store?.matches) return true;
+    return this.store.matches(owner, this.savedAccounts.get(owner)?.entries ?? [], key, scope && digest(scope));
+  }
+
+  isHostRestartedHeld(entry) {
+    if (!entry || !this.persistedHeld.has(entry) || !entry.heldTool || entry.recoveryAttempt)
+      return false;
+    const point = entry.toolRecovery;
+    if (!point || point.invalid || point.timedOut || point.interrupted)
+      return false;
+    if (entry.hostClosed === true)
+      return true;
+    return Boolean(entry.ownerPid && entry.ownerPid !== this.pid && this.isOwnerExited(entry.ownerPid));
+  }
+
+  markHeldToolsDisposed() {
+    const affected = new Set();
+    for (const entry of this.entries.values()) {
+      if (entry.dropped || !entry.heldTool || entry.hostClosed || entry.recoveryAttempt)
+        continue;
+      const point = entry.toolRecovery;
+      if (!point || point.invalid || point.timedOut || point.interrupted)
+        continue;
+      if (this.persistedHeld.has(entry))
+        continue;
+      entry.hostClosed = true;
+      if (entry.accountKey)
+        affected.add(entry.accountKey);
+    }
+    this.persistAccounts(affected);
+  }
+
+  // 与会话共用锁内比较和原子替换。只改当前批次的标记，不释放持锁者或刷新 TTL。
+  markToolTimeout(entry, checkpoint) {
+    if (this.entries.get(entry.key) !== entry || entry.dropped || !entry.heldTool
+      || entry.toolRecovery !== checkpoint || entry.recoveryAttempt) return;
+    entry.toolRecovery = { ...checkpoint, timedOut: true };
+    if (this.persistAccount(entry.accountKey, entry.key) === false) entry.toolRecovery = checkpoint;
+    else this.persistedHeld.delete(entry);
+  }
+
+  // 原线程只接收一次可核对的追问。落盘冲突时不发送，发送结果未知时保留占位。
+  claimInterruptedTurn(entry, checkpoint) {
+    if (this.entries.get(entry.key) !== entry || entry.dropped || entry.heldTool
+      || entry.toolRecovery !== checkpoint || !checkpoint?.interrupted || checkpoint.interrupted.attempted) return false;
+    entry.toolRecovery = { ...checkpoint, interrupted: { ...checkpoint.interrupted, attempted: true } };
+    if (this.persistAccount(entry.accountKey, entry.key) !== false) return true;
+    entry.toolRecovery = checkpoint;
+    return false;
+  }
+
+  // 保持同一条目和旧响应引用的身份。新前缀与新引用一起提交，失败时仍指向已尝试的记录。
+  commitInterruptedTurn(entry, patch, responseId) {
+    if (this.entries.get(entry.key) !== entry || entry.dropped || !entry.toolRecovery?.interrupted?.attempted
+      || (responseId && (this.responses.has(responseId) || this.responses.size >= this.max))) return false;
+    const next = { ...entry, ...patch, lastUsed: this.now() };
+    this.entries.set(entry.key, next);
+    if (responseId) this.responses.set(responseId, { entry, lastUsed: next.lastUsed });
+    let saved = false;
+    try {
+      saved = this.persistAccount(entry.accountKey, entry.key) !== false;
+    } finally {
+      this.entries.set(entry.key, entry);
+      if (!saved && responseId) this.responses.delete(responseId);
+    }
+    if (saved) Object.assign(entry, next);
+    return saved;
+  }
+
+  canRecover(entry, responseId) {
+    if (!entry.heldTool || entry.recoveryAttempt || this.entries.size >= this.max
+      || (responseId && (this.responses.has(responseId) || this.responses.size >= this.max))) return false;
+    const family = entry.forkOf ?? digest(entry.key);
+    for (const other of this.entries.values()) {
+      if (other === entry || (other.forkOf !== family && digest(other.key) !== family)) continue;
+      if (other.busy || (other.heldTool && !other.recoveryAttempt)) return false;
+    }
+    return true;
+  }
+
+  // 从此处起创建结果可能未知。即使未能提交分支，也不再自动为本批次发起第二次创建。
+  claimRecovery(entry, responseId, jamId) {
+    if (this.entries.get(entry.key) !== entry || entry.dropped || !this.canRecover(entry, responseId)) return false;
+    entry.recoveryAttempt = digest(jamId);
+    if (this.persistAccount(entry.accountKey, entry.key) !== false) return true;
+    delete entry.recoveryAttempt;
+    return false;
+  }
+
+  // 候选创建或收尾结果不明时，迟到的设备调用不能因桥上下文已释放而落到本机执行。
+  isRecoveryJam(jamId) {
+    if (!jamId) return false;
+    const id = digest(jamId);
+    for (const entry of this.entries.values())
+      if (entry.recoveryAttempt === id
+        || ((entry.recoveryRootHash || entry.toolRecovery?.interrupted) && entry.jamId === jamId)) return true;
+    return false;
+  }
+
+  canFork(entry, point, question, responseId) {
+    if (this.entries.size >= this.max || (responseId && (this.responses.has(responseId) || this.responses.size >= this.max)))
+      return false;
+    const family = entry.forkOf ?? digest(entry.key);
+    for (const other of this.entries.values()) {
+      if (other.forkOf !== family && digest(other.key) !== family) continue;
+      if (other.heldTool || (other !== entry && other.busy)
+        || other.rewindPoints?.some(p => p.hash === point.hash && p.question === question)) return false;
+    }
+    return true;
+  }
+
+  // 分支沿用最初的锁和响应引用。回退后新建分支时不覆盖旧映射。
+  keyForDerived(history, hasPending, resultJam) {
+    this.sweep();
+    const { scope, hash } = history.snapshot;
+    let best;
+    let pending = false;
+    for (const entry of this.entries.values()) {
+      if (entry.dropped || entry.derived?.scope !== scope) continue;
+      if (resultJam && entry.jamId !== resultJam) continue;
+      if (history.offset(entry) < 0) {
+        if (hasPending(entry.jamId)) pending = true;
+        continue;
+      }
+      if (!best || entry.derived.count > best.derived.count) best = entry;
+    }
+    if (best) return best.key;
+    if (pending || resultJam) return "";
+    let key = scope;
+    // 未绑定的占位条目可能正在创建。仍须等待同一把锁，并在取锁后复核。
+    while (this.entries.get(key)?.jamId) key = digest(`${key}\0${hash}`);
+    return key;
+  }
+
   async acquire(key, { waitMs = 0 } = {}) {
     this.sweep();
     const deadline = Date.now() + Math.max(0, Number(waitMs) || 0);
@@ -396,11 +593,11 @@ export class ConversationRegistry {
           lastUsed: this.now(),
         };
         this.entries.set(key, created);
-        return { entry: created, busy: false, release: () => this.release(key, created) };
+        return this.claim(key, created);
       }
       if (!entry.busy) {
         entry.busy = true;
-        return { entry, busy: false, release: () => this.release(key, entry) };
+        return this.claim(key, entry);
       }
       if (Date.now() >= deadline)
         return { entry, busy: true, release: () => {} };
@@ -408,9 +605,25 @@ export class ConversationRegistry {
     }
   }
 
+  claim(key, entry) {
+    // bindIfCurrent 会在调用者收尾之前清除 busy，同一个 entry 可能已被下一轮重新取得。
+    const { jamId, generation } = entry;
+    const release = () => {
+      if (this.holders.get(entry) !== release)
+        return;
+      this.holders.delete(entry);
+      this.release(key, entry);
+    };
+    this.holders.set(entry, release);
+    const isCurrent = () => this.holders.get(entry) === release
+      && this.entries.get(key) === entry && entry.busy && !entry.dropped
+      && entry.jamId === jamId && entry.generation === generation;
+    return { entry, busy: false, isCurrent, release };
+  }
+
   release(key, entry) {
     entry.busy = false;
-    entry.lastUsed = this.now();
+    // lastUsed 由绑定或结算更新。拒绝、探测失败和投递前取消不能让旧线程跳过下次探测。
     if (!entry.jamId && this.entries.get(key) === entry) {
       entry.dropped = true;
       this.entries.delete(key);
@@ -433,6 +646,7 @@ export class ConversationRegistry {
       generation: this.nextGeneration++,
       lastUsed: this.now(),
       ...patch,
+      ...patch?.heldTool === true ? { ownerPid: this.pid, hostClosed: undefined } : { ownerPid: undefined, hostClosed: undefined },
     };
     this.entries.set(key, entry);
     for (const accountKey of this.trim())
@@ -447,7 +661,12 @@ export class ConversationRegistry {
     if (!entry || this.entries.get(key) !== entry)
       return false;
     const previousAccountKey = entry.accountKey;
-    Object.assign(entry, patch, { busy: false, dropped: false, lastUsed: this.now() });
+    if (!this.matchesDisk(previousAccountKey || patch.accountKey, key)) return false;
+    Object.assign(entry, patch, {
+      busy: false, dropped: false, lastUsed: this.now(),
+      ...patch?.heldTool === true ? { ownerPid: this.pid, hostClosed: undefined } : { ownerPid: undefined, hostClosed: undefined },
+    });
+    this.persistedHeld.delete(entry);
     if (!entry.generation)
       entry.generation = this.nextGeneration++;
     const affected = new Set();
@@ -457,6 +676,51 @@ export class ConversationRegistry {
       affected.add(entry.accountKey);
     this.persistAccounts(affected);
     return true;
+  }
+
+  replaceJamIfCurrent(key, entry, jamId, patch = {}, responseId = "", fork = false) {
+    if (!entry || entry.dropped || this.entries.get(key) !== entry || !jamId || jamId === entry.jamId)
+      return false;
+    // 响应引用是单向归属。候选提交不能覆盖其他线程已经持有的引用，
+    // 也不能把同一引用从父线程静默改指新分支。
+    if (responseId && this.responses.has(responseId)
+      && (fork || this.responses.get(responseId)?.entry !== entry))
+      return false;
+    if (this.hasJam(jamId))
+      return false;
+    // 轮换替换旧映射，用户回退则保留两支及各自的引用。两种提交都只写一次快照。
+    const nextKey = fork ? digest(`${key}\0fork\0${patch.sentHistory.hash}`) : key;
+    if (fork && this.entries.has(nextKey)) return false;
+    const current = {
+      ...entry, ...patch, jamId, busy: false, dropped: false, lastUsed: this.now(), generation: this.nextGeneration++,
+      ...patch?.heldTool === true ? { ownerPid: this.pid, hostClosed: undefined } : { ownerPid: undefined, hostClosed: undefined },
+      ...fork ? { key: nextKey, forkOf: entry.forkOf ?? digest(key) } : {},
+    };
+    const previousResponses = this.responses;
+    const responses = new Map();
+    for (const [id, record] of previousResponses) {
+      if (fork || record.entry !== entry)
+        responses.set(id, record);
+    }
+    if (responseId)
+      responses.set(responseId, { entry: current, lastUsed: current.lastUsed });
+    this.entries.set(nextKey, current);
+    this.responses = responses;
+    let saved = false;
+    try {
+      saved = this.persistAccount(current.accountKey, key) !== false;
+    } finally {
+      if (!saved) {
+        if (fork) this.entries.delete(nextKey);
+        else this.entries.set(key, entry);
+        this.responses = previousResponses;
+      }
+    }
+    if (saved) {
+      if (!fork) entry.dropped = true;
+      this.persistAccounts(this.trim());
+    }
+    return saved && fork ? current : saved;
   }
 
   hasJam(jamId) {
@@ -476,7 +740,7 @@ export class ConversationRegistry {
   }
 
   dropIfCurrent(key, entry) {
-    if (!entry || this.entries.get(key) !== entry)
+    if (!entry || this.entries.get(key) !== entry || !this.matchesDisk(entry.accountKey, key))
       return false;
     entry.dropped = true;
     this.entries.delete(key);
@@ -498,7 +762,7 @@ export class ConversationRegistry {
   }
 
   bindResponse(responseId, entry) {
-    if (!responseId || !entry)
+    if (!responseId || !entry || entry.dropped || !this.matchesDisk(entry.accountKey, entry.key))
       return;
     this.responses.delete(responseId);
     this.responses.set(responseId, { entry, lastUsed: this.now() });

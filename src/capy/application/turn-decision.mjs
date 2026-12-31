@@ -1,0 +1,117 @@
+import { phaseOfEntry, THREAD_PHASE } from "../domain/thread-fsm.mjs";
+import { findPrefixMismatch, hashDigests, replyDigest, shiftedHistoryOffset } from "./conversation.mjs";
+import { isSnapshotOnly, isSystemRole, isTurnUpdate } from "./turn-projection.mjs";
+
+const STALE_PROBE_MS = 300_000;
+
+export function needsReuseProbe(entry, now) {
+  return entry.needsProbe === true || now - entry.lastUsed > STALE_PROBE_MS;
+}
+
+export function hasInterruptedTurn(entry) {
+  return phaseOfEntry(entry).requiresInterruptedCheck;
+}
+
+// 仅略过普通答复回声。调用、回填和合成图片仍按各自路径处理。
+export function isContextOnly(messages, start = 0, isUpdate = isSnapshotOnly) {
+  let found = false;
+  for (let i = start; i < messages.length; i++) {
+    const message = messages[i];
+    if (message.role === "assistant" && !message.toolCalls?.length) continue;
+    if (isSystemRole(message.role) || (message.role === "user" && isUpdate(message))) {
+      found = true;
+      continue;
+    }
+    return false;
+  }
+  return found;
+}
+
+const reject = reason => ({ action: "reject", reason, probe: "none" });
+
+// 非引用请求共用一次前缀核对。工具回声、增量和派生历史不能借用普通全历史的换位依据。
+function prefixOf(entry, state, { messages, digests, history, derived, deltaInput, toolReturn }) {
+  const end = messages.length;
+  let offset = derived ? derived.offset(entry) : entry.sentCount;
+  if (derived && offset < 0) return reject("derived_changed");
+  const raw = hashDigests(digests.slice(0, entry.sentCount)) === entry.prefixHash;
+  let matched = Boolean(derived) || raw;
+  if (!matched && (!deltaInput || toolReturn) && entry.sentHistory) {
+    const shifted = history ? history.offset(entry.sentHistory) : shiftedHistoryOffset(digests, entry.sentHistory);
+    if (shifted === end) return reject(toolReturn && !toolReturn.userTail ? "repeated_tool" : "system_only");
+    if (shifted >= 0) {
+      offset = shifted;
+      matched = true;
+    }
+  }
+  const repeated = !deltaInput && end > 0 && end === offset && matched;
+  if (repeated) {
+    if (toolReturn) return reject("repeated_tool");
+    if (entry.forkOf || state.rootBound || history?.repeatsMemoryTurn(entry)) return reject("repeated_input");
+    if (derived && isSystemRole(messages.at(-1)?.role)) return reject("system_only");
+  }
+  return { matched, raw, offset, repeated };
+}
+
+function changedTurn(entry, state, input, invalid) {
+  const { messages, digests, history, sameScope, toolReturn } = input;
+  if (toolReturn) {
+    if (!sameScope || invalid.prefixMatch || !entry.sentCount || !entry.prefixHash)
+      return reject("unconfirmed_tool");
+    // 只有原桥和恢复路径能核实批次、目录与设备，不能在这里授权创建或结算。
+    return { action: "recover_tools", probe: "read_only" };
+  }
+  if (!sameScope || !history?.canReconcile)
+    return state.rootBound ? reject("tool_history") : { action: "replace", probe: "none", start: 0 };
+  if (messages.length < entry.sentCount
+    && (invalid.mismatch?.role === "length" || hashDigests(digests) === entry.previousPrefixHash))
+    return reject("previous_prefix");
+  const change = history.changed(entry, input.compactionSwitchMode);
+  if (change.reason) return reject(change.reason);
+  if (change.kind === "rewind")
+    return { ...change, action: "fork", start: 0, probe: "read_only", missing: "reject" };
+  if (change.kind === "memory_shift")
+    return { ...change, action: "reuse", start: change.indexes[0], probe: "read_only", missing: "reject" };
+  if (change.kind === "compacted")
+    return { ...change, action: "compact_switch", start: 0, probe: "read_only", missing: "replace" };
+  return { ...change, action: "reuse", probe: "standard", missing: state.rootBound ? "tool_history" : "replace" };
+}
+
+// 在选支和取锁之后使用当前条目。只读请求证据，不接触注册表、设备、文件、时钟或网络。
+// start 到输入末尾是原始增量（含答复回声）。非连续时 indexes 指定投递和上传共用的下标。
+// 结算和中断优先于普通追问。after_return 要等原桥核对和设备准备后再决定是否探测。
+export function decideTurn(entry, input) {
+  const { messages, digests, history, derived, sameScope, deltaInput, toolReturn, now } = input;
+  const state = phaseOfEntry(entry);
+  if (state.phase === THREAD_PHASE.RETIRED) return reject("retired");
+  if (!entry?.jamId) {
+    if (toolReturn) return reject("unconfirmed_tool");
+    if (history && isContextOnly(messages, 0, isTurnUpdate)) return reject("snapshot_only");
+    return { action: "create", start: 0, probe: "none" };
+  }
+  const prefix = prefixOf(entry, state, input);
+  if (prefix.action === "reject") return prefix;
+  if (state.requiresInterruptedCheck) return { action: "resume_interrupted", kind: "after_tool_error", probe: "read_only", missing: "reject" };
+  const { matched, raw, offset, repeated } = prefix;
+  if (!sameScope || !(deltaInput || repeated || (messages.length > offset && matched))) {
+    if (derived) return reject("derived_scope");
+    const reason = !deltaInput && !repeated && messages.length <= entry.sentCount
+      ? (messages.length < entry.sentCount ? "shorter_than_sent" : "same_length_unmatched")
+      : (matched ? "metadata_mismatch" : "prefix_changed");
+    const mismatch = matched ? null : findPrefixMismatch(messages, entry.msgDigests, entry.sentCount, digests);
+    const invalid = { reason, prefixMatch: matched, mismatch };
+    return { ...changedTurn(entry, state, input, invalid), invalid };
+  }
+  const includesPrefix = matched && messages.length > offset && (toolReturn
+    || (deltaInput && offset > 0 && entry.replyHash && replyDigest(messages[offset]) === entry.replyHash));
+  const start = deltaInput && !includesPrefix ? 0 : repeated ? messages.length - 1 : offset;
+  const update = history && !toolReturn && state.phase !== THREAD_PHASE.WAITING_TOOL ? isTurnUpdate : isSnapshotOnly;
+  if (isContextOnly(messages, start, update)) return reject("snapshot_only");
+  const kind = repeated ? "repeated" : deltaInput ? "incremental" : !offset ? "retry"
+    : raw && offset === entry.sentCount ? "matched" : "system_shift";
+  return {
+    action: "reuse", kind, start,
+    probe: toolReturn ? "after_return" : needsReuseProbe(entry, now) ? "standard" : "none",
+    missing: state.rootBound ? "recovery_missing" : "replace",
+  };
+}

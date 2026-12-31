@@ -9,15 +9,28 @@ export const ATTACHMENT_LIMITS = {
 };
 const DATA_URL = /^data:([^;,]+)?(;base64)?,([\s\S]*)$/u;
 const BARE_BASE64 = /^[A-Za-z0-9+/]+={0,2}$/u;
+const MIME_EXTENSIONS = new Map([
+  ["image/jpeg", "jpg"], ["image/png", "png"], ["image/gif", "gif"], ["image/webp", "webp"],
+  ["application/pdf", "pdf"], ["application/json", "json"], ["application/zip", "zip"],
+  ["text/plain", "txt"], ["text/csv", "csv"],
+]);
 function mediaTypeOf(value, fallback = "application/octet-stream") {
   const text = String(value ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
   return /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/u.test(text) ? text : fallback;
 }
 function safeName(name, mediaType, index) {
-  const base = String(name ?? "").split(/[\\/]/u).pop()?.replace(/[\u0000-\u001f<>:"|?*]/gu, "").trim();
+  const raw = String(name ?? "").split(/[\\/]/u).pop()?.replace(/[\u0000-\u001f<>:"|?*]/gu, "").trim() ?? "";
+  const expected = MIME_EXTENSIONS.get(mediaType);
+  let base = raw;
+  if (expected) {
+    const dot = raw.lastIndexOf(".");
+    const extension = dot > 0 ? raw.slice(dot + 1).toLowerCase() : "";
+    if (!extension || extension !== expected)
+      base = `${dot > 0 ? raw.slice(0, dot) : raw}.${expected}`;
+  }
   if (base)
     return Array.from(base).slice(0, 200).join("");
-  const ext = mediaType.split("/")[1]?.replace(/[^a-z0-9]/giu, "") || "bin";
+  const ext = expected || mediaType.split("/")[1]?.replace(/[^a-z0-9]/giu, "") || "bin";
   return `attachment-${index + 1}.${ext}`;
 }
 function limitsOf(partial) {
@@ -39,6 +52,8 @@ function decodeDataUrl(value, fallbackType, limits) {
   if (!match)
     return null;
   const mediaType = mediaTypeOf(match[1], fallbackType);
+  if (match[1] && !/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/iu.test(match[1].trim()))
+    throw new CapyError("invalid_request", "附件 data URL 的 MIME 类型无效");
   const raw = match[3] ?? "";
   let bytes;
   if (match[2]) {
@@ -156,13 +171,13 @@ async function resolvePart(fetchImpl, part, index, signal, limits) {
   const isImagePart = part.type === "image_url" || part.type === "input_image" || part.type === "image";
   const source = isImagePart ? part.url : "data" in part && typeof part.data === "string" ? part.data : part.url ?? "";
   const name = safeName(part.name, fallbackType, index);
-  if (!source)
+  if (typeof source !== "string" || !source)
     throw new CapyError("invalid_request", "附件缺少内容（data URL / http(s) URL / base64）");
   if (source.startsWith("data:")) {
     const decoded = decodeDataUrl(source, fallbackType, limits);
     if (!decoded)
       throw new CapyError("invalid_request", "附件 data URL 无法解析");
-    return { name, mediaType: decoded.mediaType, bytes: decoded.bytes };
+    return { name: safeName(part.name, decoded.mediaType, index), mediaType: decoded.mediaType, bytes: decoded.bytes };
   }
   if (/^https?:\/\//iu.test(source)) {
     return readRemote(fetchImpl, source, name, signal, limits);
@@ -178,11 +193,28 @@ async function resolvePart(fetchImpl, part, index, signal, limits) {
 // DSH 的 read_image 工具结果会在 role:tool 文本之后追加一条合成的 user 消息，
 // 内容为 "Attached image(s) from tool result:" + image_url(data:...)。这张图属于
 // 工具结果回传，应交给工具桥 settle 成 Capy 的 media 结果，而不是当成用户上传附件。
-function isToolImageEcho(message) {
+export function isToolImageEcho(message) {
   if (message?.role !== "user" || !Array.isArray(message.content))
     return false;
-  const firstText = message.content.find((part) => part?.type === "text" || part?.type === "input_text")?.text ?? "";
-  return /^Attached image\(s\) from tool result:\s*$/u.test(String(firstText).trim());
+  const [marker, ...images] = message.content;
+  return ["text", "input_text"].includes(marker?.type)
+    && marker.text?.trim() === "Attached image(s) from tool result:"
+    && images.length > 0 && images.every(part => ["image_url", "input_image", "image"].includes(part?.type) && /^data:image\//iu.test(part.url));
+}
+
+export function toolImagesByCall(messages) {
+  const result = new Map();
+  for (let i = 1; i < messages.length; i++) {
+    const previous = messages[i - 1];
+    if (previous?.role !== "tool" || !previous.toolCallId || !isToolImageEcho(messages[i])) continue;
+    const images = [];
+    for (const part of messages[i].content.slice(1)) {
+      const match = /^data:(image\/[a-z0-9.+-]+);base64,([a-z0-9+/]+={0,2})$/iu.exec(part.url);
+      if (match) images.push({ mediaType: match[1], data: match[2] });
+    }
+    result.set(previous.toolCallId, images);
+  }
+  return result;
 }
 
 function sha256OfBytes(bytes) {
@@ -191,20 +223,29 @@ function sha256OfBytes(bytes) {
 
 // 每个附件带上 messageIndex（属于哪条消息）与 sha256（内容指纹）：
 // 前者让续轮只投递本轮新增消息的附件，后者让相同内容不重复上传。
-export async function collectAttachments(messages, options) {
-  const limits = limitsOf(options.limits);
-  const directFetch = options.directFetch ?? options.fetchImpl;
+export async function collectAttachments(messages, options = {}) {
+  if (!Array.isArray(messages))
+    throw new CapyError("invalid_request", "附件消息必须是数组");
+  const settings = options && typeof options === "object" ? options : {};
+  const limits = limitsOf(settings.limits);
+  const directFetch = settings.directFetch ?? settings.fetchImpl;
   const cleaned = [];
   const attachments = [];
   let totalBytes = 0;
   for (let messageIndex = 0; messageIndex < messages.length; messageIndex += 1) {
     const message = messages[messageIndex];
+    if (!message || typeof message !== "object" || Array.isArray(message))
+      throw new CapyError("invalid_request", "附件消息格式无效");
     if (typeof message.content === "string" || isToolImageEcho(message)) {
       cleaned.push(message);
       continue;
     }
+    if (!Array.isArray(message.content))
+      throw new CapyError("invalid_request", "附件消息 content 必须是字符串或数组");
     const parts = [];
     for (const part of message.content) {
+      if (!part || typeof part !== "object" || Array.isArray(part))
+        throw new CapyError("invalid_request", "附件内容块格式无效");
       if (part.type === "text" || part.type === "input_text" || part.type === "output_text") {
         parts.push(part);
         continue;
@@ -213,7 +254,7 @@ export async function collectAttachments(messages, options) {
         if (attachments.length >= limits.maxFiles) {
           throw new CapyError("invalid_request", `附件数量超过上限（最多 ${limits.maxFiles} 个）`);
         }
-        const attachment = await resolvePart(directFetch, part, attachments.length, options.signal, limits);
+        const attachment = await resolvePart(directFetch, part, attachments.length, settings.signal, limits);
         totalBytes += attachment.bytes.length;
         if (totalBytes > limits.maxTotalBytes) {
           throw new CapyError("invalid_request", "附件总大小超过上限（128 MiB）");
@@ -232,4 +273,89 @@ export async function collectAttachments(messages, options) {
     cleaned.push({ ...message, content: parts });
   }
   return { messages: cleaned, attachments };
+}
+
+// 仅保存已确认的 fileId。名称、媒体类型和消息下标始终来自当前请求。
+export class AttachmentUploads {
+  cache = new Map();
+  pending = new Map();
+  constructor(clock) {
+    this.clock = clock;
+  }
+  lookup(key) {
+    const hit = this.cache.get(key);
+    if (!hit) return;
+    this.cache.delete(key);
+    if (this.clock.now() - hit.at >= 30 * 60_000) return;
+    this.cache.set(key, hit);
+    return hit.fileId;
+  }
+  async upload(account, attachments, signal, send) {
+    signal?.throwIfAborted();
+    if (!attachments?.length) return [];
+    const batch = { controller: new AbortController(), users: 0 };
+    const groups = new Set();
+    const jobs = [];
+    const results = attachments.map(attachment => {
+      const key = attachment.sha256 ? JSON.stringify([account, attachment.sha256]) : null;
+      const cached = key && this.lookup(key);
+      if (cached) return cached;
+      let job = key && this.pending.get(key);
+      if (!job) {
+        job = { ...Promise.withResolvers(), attachment, key, batch };
+        jobs.push(job);
+        if (key) this.pending.set(key, job);
+      }
+      groups.add(job.batch);
+      return job.promise;
+    });
+    for (const group of groups) group.users++;
+    const all = Promise.all(results);
+    let completed = false;
+    if (jobs.length) void this.start(jobs, batch, send);
+    const cancelled = Promise.withResolvers();
+    const abort = () => cancelled.reject(new DOMException("Aborted", "AbortError"));
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
+    try {
+      const ids = await Promise.race([all, cancelled.promise]);
+      signal?.throwIfAborted();
+      completed = true;
+      return attachments.map(({ messageIndex, name, mediaType, bytes }, i) => ({
+        messageIndex: Number.isInteger(messageIndex) ? messageIndex : 0,
+        file: { fileId: ids[i], name, mediaType, sizeBytes: bytes.length },
+      }));
+    } finally {
+      signal?.removeEventListener("abort", abort);
+      // 同一批可以有多个请求等待。最后一个等待者离开后才取消未完成的传输。
+      for (const group of groups) {
+        if (--group.users === 0 && !completed && !group.finished) group.controller.abort();
+      }
+    }
+  }
+  async start(jobs, batch, send) {
+    const complete = (index, file) => {
+      const job = jobs[index];
+      if (job.done) return;
+      if (!file?.fileId) throw new CapyError("upstream_error", "附件上传未返回文件编号");
+      job.done = true;
+      if (job.key && this.pending.get(job.key) === job) {
+        this.pending.delete(job.key);
+        this.cache.set(job.key, { fileId: file.fileId, at: this.clock.now() });
+        if (this.cache.size > 256) this.cache.delete(this.cache.keys().next().value);
+      }
+      job.resolve(file.fileId);
+    };
+    try {
+      const files = await send(jobs.map(job => job.attachment), batch.controller.signal, complete);
+      jobs.forEach((job, index) => complete(index, files[index]));
+    } catch (error) {
+      for (const job of jobs) {
+        if (this.pending.get(job.key) === job) this.pending.delete(job.key);
+        if (!job.done) job.reject(error);
+      }
+    } finally {
+      batch.finished = true;
+    }
+  }
 }

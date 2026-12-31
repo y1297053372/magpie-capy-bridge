@@ -33,7 +33,7 @@ export function createRefreshLock({ replayMs = DEFAULT_REPLAY_MS } = {}) {
 
   /** @type {Map<string, Promise<unknown>>} */
   const inflight = new Map()
-  /** @type {Map<string, { value: unknown, expiresAt: number }>} */
+  /** @type {Map<string, { value: unknown, createdAt: number }>} */
   const replay = new Map()
 
   function assertKey(key) {
@@ -45,17 +45,22 @@ export function createRefreshLock({ replayMs = DEFAULT_REPLAY_MS } = {}) {
     }
   }
 
+  let lastTime
+  function clock() {
+    const at = Date.now()
+    if (!Number.isFinite(at) || at < lastTime) replay.clear()
+    lastTime = Number.isFinite(at) ? at : undefined
+    return at
+  }
+
   /** 清掉所有已过期的回放项。每次 run 前调用一次，避免账号多时 Map 无界增长。 */
   function sweep() {
-    const at = Date.now()
-    let removed = 0
+    const size = replay.size
+    const at = clock()
     for (const [key, entry] of replay) {
-      if (entry.expiresAt <= at) {
-        replay.delete(key)
-        removed += 1
-      }
+      if (at - entry.createdAt >= replayMs) replay.delete(key)
     }
-    return removed
+    return size - replay.size
   }
 
   return {
@@ -67,19 +72,23 @@ export function createRefreshLock({ replayMs = DEFAULT_REPLAY_MS } = {}) {
 
       // ① 成功结果短回放：宿主 auth.refresh 与请求链路各花一次旧 token 的常见场景
       const cached = replay.get(key)
-      if (cached) {
-        if (cached.expiresAt > Date.now()) return Promise.resolve(cached.value)
-        replay.delete(key)
-      }
+      if (cached) return Promise.resolve(cached.value)
 
       // ② 同一 key 的 in-flight 合并：所有等待者拿到同一个 promise（同一个错误对象）
       const pending = inflight.get(key)
       if (pending) return pending
 
       let task = Promise.resolve()
-        .then(fn)
+        .then(() => {
+          const result = fn()
+          if (result === task) throw new TypeError("refresh lock 的回调不能返回自身的刷新任务")
+          return result
+        })
         .then((value) => {
-          replay.set(key, { value, expiresAt: Date.now() + replayMs })
+          if (replayMs > 0) {
+            const createdAt = clock()
+            if (Number.isFinite(createdAt)) replay.set(key, { value, createdAt })
+          }
           return value
         })
       // 失败不缓存：finally 只清理 in-flight，下一次调用会重新执行

@@ -6,58 +6,69 @@ const utf8 = new TextEncoder;
 function byteLength(text) {
   return utf8.encode(text).length;
 }
-function findFrameBoundary(buffer) {
-  let cursor = 0;
-  for (;; ) {
-    const first = LINE_BREAK.exec(buffer.slice(cursor));
-    if (!first)
-      return null;
-    const start = cursor + first.index;
-    const afterFirst = start + first[0].length;
-    const second = LINE_BREAK.exec(buffer.slice(afterFirst));
-    if (!second)
-      return null;
-    if (second.index === 0) {
-      return { index: start, length: first[0].length + second[0].length };
-    }
-    cursor = afterFirst;
-  }
-}
-
 export class SseParser {
   buffer = "";
   bufferBytes = 0;
   maxBufferBytes;
+  #lastChar;
   constructor(options = {}) {
     this.maxBufferBytes = Math.max(1024, options.maxBufferBytes ?? DEFAULT_MAX_BUFFER_BYTES);
   }
+  #append(text) {
+    if (!text)
+      return;
+    // 单独编码两个代理项占 6 字节，拼回原字符只占 4 字节。
+    const pair = /[\uD800-\uDBFF]/u.test(this.#lastChar) && /^[\uDC00-\uDFFF]/u.test(text);
+    const remaining = this.maxBufferBytes - this.bufferBytes;
+    const bytes = text.length > remaining ? text.length : byteLength(text) - (pair ? 2 : 0);
+    if (bytes > remaining) {
+      this.#reset();
+      const limit = this.maxBufferBytes % (1024 * 1024) === 0
+        ? `${this.maxBufferBytes / (1024 * 1024)} MB` : `${this.maxBufferBytes} 字节`;
+      throw new CapyError("upstream_unavailable", `SSE 帧超过 ${limit} 上限，上游可能不是事件流`);
+    }
+    this.buffer += text;
+    this.bufferBytes += bytes;
+  }
+  #reset() {
+    this.buffer = "";
+    this.bufferBytes = 0;
+    this.#lastChar = undefined;
+  }
   feed(chunk) {
-    this.buffer += chunk;
-    this.bufferBytes += byteLength(chunk);
-    if (this.bufferBytes > this.maxBufferBytes) {
-      this.buffer = "";
-      this.bufferBytes = 0;
-      throw new CapyError("upstream_unavailable", `SSE 帧超过 ${Math.round(this.maxBufferBytes / (1024 * 1024))} MB 上限，上游可能不是事件流`);
-    }
+    if (!chunk)
+      return [];
+    if (this.#lastChar === undefined && chunk.startsWith("\uFEFF"))
+      chunk = chunk.slice(1);
     const frames = [];
-    for (;; ) {
-      const boundary = findFrameBoundary(this.buffer);
-      if (!boundary)
-        break;
-      const raw = this.buffer.slice(0, boundary.index);
-      const consumed = this.buffer.slice(0, boundary.index + boundary.length);
-      this.buffer = this.buffer.slice(boundary.index + boundary.length);
-      this.bufferBytes -= byteLength(consumed);
-      const frame = parseFrame(raw);
-      if (frame)
-        frames.push(frame);
+    const breaks = /\r\n?|\n/gu;
+    let start = 0;
+    // 前片的 CR 已完成换行。若它还结束了帧，则接下来的 LF 也属于上一帧。
+    if (this.#lastChar === "\r" && chunk.startsWith("\n")) {
+      breaks.lastIndex = 1;
+      if (!this.buffer)
+        start = 1;
     }
+    let lineStart = !this.buffer || this.#lastChar === "\r" || this.#lastChar === "\n" ? breaks.lastIndex : -1;
+    for (let match; (match = breaks.exec(chunk)); ) {
+      if (match.index === lineStart) {
+        // 只限制当前帧，空行分隔符和下一帧不计入其缓冲。
+        this.#append(chunk.slice(start, match.index));
+        const frame = parseFrame(this.buffer);
+        this.#reset();
+        if (frame)
+          frames.push(frame);
+        start = breaks.lastIndex;
+      }
+      lineStart = breaks.lastIndex;
+    }
+    this.#append(chunk.slice(start));
+    this.#lastChar = chunk.at(-1) ?? "";
     return frames;
   }
   end() {
     const raw = this.buffer;
-    this.buffer = "";
-    this.bufferBytes = 0;
+    this.#reset();
     const frame = raw.trim() ? parseFrame(raw) : null;
     return frame ? [frame] : [];
   }
@@ -78,7 +89,7 @@ function parseFrame(raw) {
     else if (field === "data")
       data = data === null ? value : `${data}
 ${value}`;
-    else if (field === "id")
+    else if (field === "id" && !value.includes("\0"))
       id = value;
     else if (field === "retry") {
       const text = value.trim();
@@ -99,7 +110,7 @@ ${value}`;
   };
 }
 export async function* decodeSseStream(source) {
-  const decoder = new TextDecoder;
+  const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
   const parser = new SseParser;
   for await (const chunk of source) {
     for (const frame of parser.feed(decoder.decode(chunk, { stream: true }))) {

@@ -29,6 +29,8 @@ function sessionPairsOf(text) {
 }
 
 function pairsOf(input) {
+  if (typeof input !== "string")
+    throw new CapyError("invalid_request", "Cookie 输入格式无效");
   const text = input.trim();
   if (!text)
     throw new CapyError("invalid_request", "Cookie 输入不能为空");
@@ -93,6 +95,8 @@ function jwtPayload(token, label) {
 }
 
 export function combineCookieInputs(clerkCookie, sessionCookie) {
+  if (typeof clerkCookie !== "string" || typeof sessionCookie !== "string")
+    throw new CapyError("invalid_request", "Cookie 输入格式无效");
   const first = clerkCookie.trim();
   const second = sessionCookie.trim();
   if (!first)

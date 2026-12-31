@@ -31,10 +31,12 @@ export class ClerkClient {
   }
 
   async sessionJwt(clerk, signal) {
-    if (!clerk.clientJwt) {
+    if (!clerk || typeof clerk !== "object" || typeof clerk.clientJwt !== "string" || !clerk.clientJwt.trim()) {
       throw new CapyError("sign_in_required", "Capy 登录凭据不完整，请重新登录");
     }
-    const sessionId = clerk.sessionId || await this.discoverSessionId(clerk.clientJwt, signal);
+    const sessionId = typeof clerk.sessionId === "string" && clerk.sessionId.trim()
+      ? clerk.sessionId.trim()
+      : await this.discoverSessionId(clerk.clientJwt, signal);
     const url = `${CAPY_FAPI}/v1/client/sessions/${encodeURIComponent(sessionId)}/tokens?${clerkQuery()}`;
     const { response, body, text } = await requestJson(this.fetchImpl, url, {
       method: "POST",
@@ -42,23 +44,21 @@ export class ClerkClient {
       body: "",
       ...signal ? { signal } : {}
     }, 20000);
-    const rotated = response.headers.get("authorization")?.replace(/^Bearer\s+/iu, "").trim();
-    if (rotated && clerk && typeof clerk === "object")
-      clerk.clientJwt = rotated;
     if (!response.ok) {
-      const detail = text.slice(0, 200);
       if (response.status === 429) {
         const retryAfter = parseRetryAfterMs(response.headers.get("retry-after"));
         throw new CapyError("rate_limited", "Clerk 限流（HTTP 429），请稍后重试", {
-          detail,
           ...retryAfter !== null ? { retryAfterMs: retryAfter } : {}
         });
       }
       if (response.status >= 500) {
-        throw new CapyError("upstream_unavailable", `Clerk 服务异常（HTTP ${response.status}），请稍后重试`, { detail });
+        throw new CapyError("upstream_unavailable", `Clerk 服务异常（HTTP ${response.status}），请稍后重试`);
       }
-      throw new CapyError("session_expired", `Capy 会话换票失败（HTTP ${response.status}），请重新登录`, { detail });
+      throw new CapyError("session_expired", `Capy 会话换票失败（HTTP ${response.status}），请重新登录`);
     }
+    const rotated = response.headers.get("authorization")?.replace(/^Bearer\s+/iu, "").trim();
+    if (rotated && clerk && typeof clerk === "object")
+      clerk.clientJwt = rotated;
     const record = body;
     const jwt = typeof record?.jwt === "string" ? record.jwt : typeof record?.response?.jwt === "string" ? record.response.jwt : "";
     if (!jwt)
@@ -74,7 +74,7 @@ export class ClerkClient {
   }
 
   async discoverSessionId(clientJwt, signal) {
-    if (!clientJwt) {
+    if (typeof clientJwt !== "string" || !clientJwt.trim()) {
       throw new CapyError("sign_in_required", "Capy Cookie 缺少 __client，请重新登录");
     }
     const url = `${CAPY_FAPI}/v1/client?${clerkQuery()}`;
@@ -84,18 +84,16 @@ export class ClerkClient {
       ...signal ? { signal } : {}
     }, 20000);
     if (!response.ok) {
-      const detail = text.slice(0, 200);
       if (response.status === 429) {
         const retryAfter = parseRetryAfterMs(response.headers.get("retry-after"));
         throw new CapyError("rate_limited", "Clerk 限流（HTTP 429），请稍后重试", {
-          detail,
           ...retryAfter !== null ? { retryAfterMs: retryAfter } : {}
         });
       }
       if (response.status >= 500) {
-        throw new CapyError("upstream_unavailable", `Clerk 服务异常（HTTP ${response.status}），请稍后重试`, { detail });
+        throw new CapyError("upstream_unavailable", `Clerk 服务异常（HTTP ${response.status}），请稍后重试`);
       }
-      throw new CapyError("session_expired", `读取 Clerk 会话失败（HTTP ${response.status}），请重新登录`, { detail });
+      throw new CapyError("session_expired", `读取 Clerk 会话失败（HTTP ${response.status}），请重新登录`);
     }
     const record = body;
     const sessions = Array.isArray(record?.response?.sessions)

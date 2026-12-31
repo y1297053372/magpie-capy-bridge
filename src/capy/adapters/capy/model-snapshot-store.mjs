@@ -32,13 +32,19 @@ export class ModelSnapshotStore {
   save(models) {
     if (!this.dir || !Array.isArray(models) || models.length === 0)
       return;
+    let tmp = "";
     try {
       fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
       const file = this.file();
-      const tmp = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+      tmp = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify({ version: VERSION, savedAt: new Date().toISOString(), models }, null, 2), { encoding: "utf8", mode: 0o600 });
       fs.renameSync(tmp, file);
     } catch (error) {
+      if (tmp) {
+        try {
+          fs.rmSync(tmp, { force: true });
+        } catch {}
+      }
       this.onWarn?.(`保存模型目录快照失败：${error instanceof Error ? error.message : String(error)}`);
     }
   }

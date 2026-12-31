@@ -1,10 +1,12 @@
 import os from "node:os";
 import { randomUUID } from "node:crypto";
+import { tokenCount } from "../../domain/context-usage.mjs";
 import { ACCOUNT_SUSPENDED_TAG, CapyError, adsNotLoadedError, isAccountSuspended, isAdsNotLoadedMessage, mapUpstream } from "../../domain/errors.mjs";
 import { MAX_429_RETRIES, parseRetryAfterMs, requestJson } from "../platform/http.mjs";
 import { ClerkClient } from "./clerk-client.mjs";
 import { createDesktopVersionProbe, desktopUserAgent } from "./client-version.mjs";
 import { CAPY_APP, clientHeaders, storeHeaders } from "./endpoints.mjs";
+import { compactMetadata } from "./realtime-events.mjs";
 
 function deviceOs() {
   if (process.platform === "win32")
@@ -248,7 +250,7 @@ export class CapyAppClient {
     return { status: "pending" };
   }
 
-  async createJam(jwt, orgId, input, signal, clientId = "") {
+  async createJam(jwt, orgId, input, signal, clientId = "", { retry = true } = {}) {
     const workspace = input.workspace && typeof input.workspace === "object" && !Array.isArray(input.workspace)
       ? input.workspace
       : { kind: "worktree" };
@@ -283,7 +285,7 @@ export class CapyAppClient {
       method: "POST",
       body: JSON.stringify(payload),
       ...signal ? { signal } : {}
-    }, {}, { maxRetries: 3, retryEmpty400: true }, clientId);
+    }, {}, retry ? { maxRetries: 3, retryEmpty400: true } : { maxRetries: 0 }, clientId);
     const record = body;
     const id = String(record.id ?? "").trim();
     if (!id)
@@ -307,7 +309,7 @@ export class CapyAppClient {
     };
   }
 
-  async sendMessage(jwt, orgId, jamId, input, signal, clientId = "") {
+  async sendMessage(jwt, orgId, jamId, input, signal, clientId = "", { retry = true } = {}) {
     const payload = {
       text: input.text,
       mentions: input.mentions && input.mentions.length > 0 ? input.mentions : [],
@@ -327,7 +329,7 @@ export class CapyAppClient {
       method: "POST",
       body: JSON.stringify(payload),
       ...signal ? { signal } : {}
-    }, {}, { maxRetries: MAX_429_RETRIES }, clientId);
+    }, {}, { maxRetries: retry ? MAX_429_RETRIES : 0 }, clientId);
     const record = body;
     return {
       id: typeof record.id === "string" ? record.id : "",
@@ -335,12 +337,12 @@ export class CapyAppClient {
     };
   }
 
-  async getJam(jwt, orgId, jamId, signal, clientId = "") {
+  async getJam(jwt, orgId, jamId, signal, clientId = "", { maxRetries = MAX_429_RETRIES } = {}) {
     const { body, text } = await this.request(jwt, `/orgs/${encodeURIComponent(orgId)}/jams/by-id`, {
       method: "POST",
       body: JSON.stringify({ shapes: { detail: [jamId] } }),
       ...signal ? { signal } : {}
-    }, { accept: "application/x-ndjson" }, { maxRetries: MAX_429_RETRIES }, clientId, true);
+    }, { accept: "application/x-ndjson" }, { maxRetries }, clientId, true);
     const frames = framesFromByIdResponse(body, text);
     let missing = false;
     for (const frame of frames) {
@@ -353,7 +355,9 @@ export class CapyAppClient {
       for (const record of records) {
         if (!record || typeof record !== "object" || Array.isArray(record))
           continue;
-        if (typeof record.id === "string" && record.id && record.id !== jamId)
+        if (record.id && record.id !== jamId)
+          continue;
+        if (!record.id && typeof record.status !== "string" && typeof record.runStatus !== "string" && record.ask === undefined)
           continue;
         return {
           id: String(record.id ?? jamId),
@@ -370,11 +374,11 @@ export class CapyAppClient {
     throw new CapyError("upstream_error", "Capy 线程详情响应为空", { status: 502, detail: "empty" });
   }
 
-  async getJamEvents(jwt, orgId, jamId, signal, clientId = "") {
+  async getJamEvents(jwt, orgId, jamId, signal, clientId = "", { maxRetries = MAX_429_RETRIES } = {}) {
     const body = await this.json(jwt, `/orgs/${encodeURIComponent(orgId)}/jams/${encodeURIComponent(jamId)}/events?limit=500`, {
       method: "GET",
       ...signal ? { signal } : {}
-    }, {}, { maxRetries: MAX_429_RETRIES }, clientId, true);
+    }, {}, { maxRetries }, clientId, true);
     const record = body;
     const items = Array.isArray(record.items) ? record.items : [];
     return items.flatMap((item) => {
@@ -386,11 +390,12 @@ export class CapyAppClient {
       if (!id || !kind)
         return [];
       const payload = value.payload && typeof value.payload === "object" && !Array.isArray(value.payload) ? value.payload : {};
+      const state = kind === "compact" ? value.state ?? payload.state : value.state;
       return [{
         id,
         kind,
-        ...typeof value.state === "string" ? { state: value.state } : {},
-        payload: {
+        ...typeof state === "string" ? { state } : {},
+        payload: kind === "compact" ? compactMetadata(value) : {
           ...typeof payload.code === "string" ? { code: payload.code } : {},
           ...typeof payload.message === "string" ? { message: payload.message } : {},
           ...typeof payload.retryable === "boolean" ? { retryable: payload.retryable } : {}
@@ -417,8 +422,11 @@ export class CapyAppClient {
 
   async getContextUsage(jwt, orgId, jamId, signal, clientId = "") {
     const body = await this.json(jwt, `/orgs/${encodeURIComponent(orgId)}/jams/${encodeURIComponent(jamId)}/events/context-usage`, { method: "GET", ...signal ? { signal } : {} }, {}, { maxRetries: 0 }, clientId);
-    const used = Number(body?.usedTokens);
-    return Number.isFinite(used) && used >= 0 ? { usedTokens: used, windowTokens: Number(body?.windowTokens) || undefined, compactAtTokens: Number(body?.compactAtTokens) || undefined } : null;
+    return {
+      usedTokens: tokenCount(body?.usedTokens),
+      windowTokens: tokenCount(body?.windowTokens) || undefined,
+      compactAtTokens: tokenCount(body?.compactAtTokens) || undefined,
+    };
   }
 
   // 读取线程广告（官方客户端打开线程时展示的广告凭据）。仅广告模型调用；失败由调用方决定是否忽略。
@@ -447,7 +455,9 @@ export class CapyAppClient {
   }
 
   async request(jwt, route, init, extraHeaders = {}, retry, clientId = "", store = false) {
+    init.signal?.throwIfAborted();
     const version = await this.versionProbe.currentVersion();
+    init.signal?.throwIfAborted();
     const userAgent = desktopUserAgent(version);
     const bodyHeaders = {
       ...init.body !== undefined ? { "content-type": "application/json" } : {},
@@ -459,7 +469,11 @@ export class CapyAppClient {
     const result = await requestJson(this.fetchImpl, `${CAPY_APP}${route}`, {
       ...init,
       headers
-    }, 30000, retry);
+    }, 30000, retry).catch(error => {
+      // 通用 HTTP 层会包装取消错误，恢复调用方的取消原因。
+      init.signal?.throwIfAborted();
+      throw error;
+    });
     if (!result.response.ok)
       throw mapUpstream(result.response.status, result.body, result.text.slice(0, 300), parseRetryAfterMs(result.response.headers.get("retry-after")) ?? undefined);
     return result;
@@ -507,7 +521,7 @@ function frameStatus(code) {
     return 401;
   if (/PaidFeatureUnavailable|Quota/iu.test(text))
     return 402;
-  if (/Forbidden|RegionUnsupported/iu.test(text))
+  if (/Forbidden|Region_?Unsupported/iu.test(text))
     return 403;
   if (/RateLimited|RateLimit/iu.test(text))
     return 429;
@@ -531,7 +545,7 @@ function frameError(frame) {
   const message = typeof frame.message === "string" && frame.message.trim()
     ? frame.message.trim()
     : `Capy 线程详情返回错误：${code || "unknown"}`;
-  if (isAdsNotLoadedMessage(message))
+  if (code === "ads_not_loaded" || isAdsNotLoadedMessage(message))
     return adsNotLoadedError();
   const status = frameStatus(code);
   if (status === 0) {
@@ -542,6 +556,8 @@ function frameError(frame) {
     });
   }
   const error = mapUpstream(status, { _tag: code, code, message }, message);
+  if (isAccountSuspended(error) || error.kind === "region_unsupported")
+    return error;
   if (frame.retryable === true && !error.retryable)
     return new CapyError(error.kind, error.message, { status: error.status, retryable: true, detail: error.detail });
   return error;

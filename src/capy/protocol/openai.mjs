@@ -1,11 +1,11 @@
-import { CapyError, retryAfterSeconds, toOpenAiError } from "../domain/errors.mjs";
+import { CapyError, missingFinalReply, retryAfterSeconds, toOpenAiError } from "../domain/errors.mjs";
 export function parseChatRequest(body) {
   if (!isRecord(body))
     throw invalid("请求体必须是 JSON 对象");
   const messagesRaw = body.messages;
   if (!Array.isArray(messagesRaw) || messagesRaw.length === 0)
     throw invalid("messages 为空");
-  const messages = messagesRaw.map(parseMessage);
+  const messages = Array.from(messagesRaw, parseMessage);
   const model = typeof body.model === "string" ? body.model.trim() : "";
   if (!model)
     throw invalid("缺少 model");
@@ -43,7 +43,7 @@ function parseMessage(value) {
     throw invalid("messages 里有非对象项");
   const role = value.role;
   if (role !== "system" && role !== "developer" && role !== "user" && role !== "assistant" && role !== "tool") {
-    throw invalid(`不支持的 role: ${String(role)}`);
+    throw invalid(`不支持的 role: ${typeof role === "string" ? role : "(非字符串)"}`);
   }
   const content = parseContent(value.content);
   const toolCalls = parseToolCalls(value.tool_calls);
@@ -52,8 +52,19 @@ function parseMessage(value) {
     content,
     ...typeof value.name === "string" ? { name: value.name } : {},
     ...typeof value.tool_call_id === "string" ? { toolCallId: value.tool_call_id } : {},
+    ...role === "tool" && (value.isError === true || value.is_error === true) ? { isError: true } : {},
     ...toolCalls ? { toolCalls } : {}
   };
+}
+export function stringifyToolValue(value) {
+  if (typeof value === "string")
+    return value;
+  try {
+    const text = JSON.stringify(value);
+    if (text !== undefined)
+      return text;
+  } catch {}
+  throw invalid("工具参数或结果无法序列化为 JSON");
 }
 function parseToolCalls(value) {
   if (!Array.isArray(value))
@@ -68,7 +79,7 @@ function parseToolCalls(value) {
     if (!id || !name)
       continue;
     const args = fn.arguments;
-    const argsText = typeof args === "string" ? args : args === undefined ? "{}" : JSON.stringify(args);
+    const argsText = args === undefined ? "{}" : stringifyToolValue(args);
     calls.push({ id, name, arguments: argsText });
   }
   return calls.length > 0 ? calls : undefined;
@@ -76,19 +87,23 @@ function parseToolCalls(value) {
 function parseContent(value) {
   if (typeof value === "string")
     return value;
-  if (!Array.isArray(value))
+  if (value == null)
     return "";
-  return value.map((part) => {
+  if (!Array.isArray(value))
+    throw invalid("content 必须是字符串或数组");
+  return Array.from(value, (part) => {
     if (!isRecord(part))
       throw invalid("content part 必须是对象");
     const type = part.type;
     if (type === "text" || type === "input_text" || type === "output_text") {
-      return { type, text: typeof part.text === "string" ? part.text : "" };
+      if (typeof part.text !== "string")
+        throw invalid("content part 的 text 必须是字符串");
+      return { type, text: part.text };
     }
     if (type === "image_url" || type === "input_image" || type === "image") {
       const raw = part.image_url;
       const url = typeof raw === "string" ? raw : isRecord(raw) && typeof raw.url === "string" ? raw.url : typeof part.url === "string" ? part.url : "";
-      if (!url)
+      if (!url.trim())
         throw invalid("image_url 缺少 url");
       return {
         type,
@@ -101,7 +116,9 @@ function parseContent(value) {
       const file = isRecord(part.file) ? part.file : part;
       const name = typeof file.filename === "string" ? file.filename : typeof file.name === "string" ? file.name : undefined;
       const data = typeof file.file_data === "string" ? file.file_data : typeof file.data === "string" ? file.data : undefined;
-      const url = typeof file.url === "string" ? file.url : undefined;
+      const url = typeof file.url === "string" ? file.url : typeof file.file_url === "string" ? file.file_url : undefined;
+      if (!data?.trim() && !url?.trim())
+        throw invalid("input_file 缺少 file_data 或 file_url");
       return {
         type,
         ...name ? { name } : {},
@@ -110,7 +127,7 @@ function parseContent(value) {
         ...url ? { url } : {}
       };
     }
-    throw invalid(`不支持的 content type: ${String(type)}`);
+    throw invalid(`不支持的 content type: ${typeof type === "string" ? type : "(非字符串)"}`);
   });
 }
 function parseTool(value) {
@@ -147,35 +164,88 @@ function encodeContentDelta(meta, text) {
 function encodeReasoningDelta(meta, text) {
   return encodeChunk(meta, { reasoning_content: text });
 }
-function usageOf(usage) {
-  const promptTokens = Math.max(0, usage?.promptTokensOverride ?? usage?.promptTokens ?? 0);
-  const completionTokens = Math.max(0, usage?.completionTokensOverride ?? usage?.completionTokens ?? 0);
+function tokenCount(value) {
+  if (typeof value === "string" && value.trim())
+    value = Number(value);
+  return Number.isSafeInteger(value) ? Math.max(0, value) : undefined;
+}
+
+export function normalizeUsage(usage, text, reasoningText) {
+  const estimate = (value) => {
+    if (value === undefined || typeof usage?.estimateCompletionTokens !== "function")
+      return 0;
+    try {
+      return tokenCount(usage.estimateCompletionTokens(value)) ?? 0;
+    } catch {
+      // 估算是可选补充，不能阻止发送终帧和释放上游。
+      return 0;
+    }
+  };
+  const promptTokens = tokenCount(usage?.promptTokensOverride) ?? tokenCount(usage?.promptTokens) ?? 0;
+  const reasoningTokens = tokenCount(usage?.reasoningTokens) ?? (reasoningText === undefined ? undefined : estimate(reasoningText));
+  const completionTokens = tokenCount(usage?.completionTokensOverride) ?? tokenCount(usage?.completionTokens)
+    ?? estimate(text) + (reasoningText === undefined ? 0 : reasoningTokens);
+  const cached = tokenCount(usage?.cachedTokens);
+  const written = tokenCount(usage?.cacheWriteTokens);
   const promptDetails = {};
-  if (Number.isFinite(usage?.cachedTokens))
-    promptDetails.cached_tokens = Math.max(0, usage.cachedTokens);
-  if (Number.isFinite(usage?.cacheWriteTokens))
-    promptDetails.cache_write_tokens = Math.max(0, usage.cacheWriteTokens);
+  if (cached !== undefined)
+    promptDetails.cached_tokens = cached;
+  if (written !== undefined)
+    promptDetails.cache_write_tokens = written;
+  return { promptTokens, completionTokens, reasoningTokens, promptDetails };
+}
+
+function usageOf(usage, text) {
+  const { promptTokens, completionTokens, reasoningTokens, promptDetails } = normalizeUsage(usage, text);
   return {
     prompt_tokens: promptTokens,
     completion_tokens: completionTokens,
     total_tokens: promptTokens + completionTokens,
     ...Object.keys(promptDetails).length > 0 ? { prompt_tokens_details: promptDetails } : {},
-    ...Number.isFinite(usage?.reasoningTokens) ? { completion_tokens_details: { reasoning_tokens: Math.max(0, usage.reasoningTokens) } } : {}
+    ...reasoningTokens !== undefined ? { completion_tokens_details: { reasoning_tokens: reasoningTokens } } : {}
   };
 }
-function encodeUsageChunk(meta, usage) {
+function encodeUsageChunk(meta, usage, text) {
   return `data: ${JSON.stringify({
     id: meta.id,
     object: "chat.completion.chunk",
     created: meta.created,
     model: meta.model,
     choices: [],
-    usage: usageOf(usage)
+    usage: usageOf(usage, text)
   })}
 
 `;
 }
-export function encodeToolCallCompletion(id, model, created, calls, usage) {
+// 先序列化整批，避免后续参数出错时客户端已收到部分可执行调用。
+export function outputCalls(calls, id, offset = 0) {
+  if (!Array.isArray(calls) || !calls.length)
+    throw new CapyError("upstream_error", "上游工具调用为空");
+  return Array.from(calls, (call, index) => {
+    if (typeof call?.name !== "string" || !call.name.trim())
+      throw new CapyError("upstream_error", "上游工具调用缺少名称");
+    const callId = typeof call.id === "string" && call.id ? call.id : `call_${id}_${offset + index}`;
+    try {
+      return { id: callId, name: call.name, arguments: stringifyToolValue(call.arguments ?? {}) };
+    } catch {
+      throw new CapyError("upstream_error", "上游工具参数无法序列化为 JSON");
+    }
+  });
+}
+
+export function streamEvent(step, id, offset = 0) {
+  if (step.done)
+    throw new CapyError("upstream_unavailable", "上游流在完成前中断");
+  const event = step.value;
+  if (!isRecord(event) || (event.type === "delta" || event.type === "reasoning"
+      || (event.type === "final" && event.text != null)) && typeof event.text !== "string")
+    throw new CapyError("upstream_error", "上游流事件格式错误");
+  if (event.type === "tool")
+    return { type: "tool", calls: outputCalls(event.calls, id, offset) };
+  return event;
+}
+
+export function encodeToolCallCompletion(id, model, created, calls, usage, text = "", reasoning = "") {
   return new Response(JSON.stringify({
     id,
     object: "chat.completion",
@@ -185,8 +255,9 @@ export function encodeToolCallCompletion(id, model, created, calls, usage) {
       index: 0,
       message: {
         role: "assistant",
-        content: null,
-        tool_calls: calls.map((call) => ({
+        content: text || null,
+        ...reasoning ? { reasoning_content: reasoning } : {},
+        tool_calls: outputCalls(calls, id).map((call) => ({
           id: call.id,
           type: "function",
           function: { name: call.name, arguments: call.arguments }
@@ -201,7 +272,7 @@ export function encodeToolCallStream(meta, calls, usage) {
   const body = [
     encodeChunk(meta, { role: "assistant", content: null }),
     encodeChunk(meta, {
-      tool_calls: calls.map((call, index) => ({
+      tool_calls: outputCalls(calls, meta.id).map((call, index) => ({
         index,
         id: call.id,
         type: "function",
@@ -222,6 +293,20 @@ export function encodeToolCallStream(meta, calls, usage) {
     }
   });
 }
+// 每个通道独立暂存片尾高代理项。若在此处截断，不能把半个字符放进 JSON。
+export function completeText(text) {
+  return text.replace(/[\uD800-\uDBFF]$/u, "").toWellFormed();
+}
+export function createDeltaReader() {
+  let pending = "";
+  return (text) => {
+    const chunk = pending + text;
+    const complete = completeText(chunk);
+    pending = chunk.slice(complete.length);
+    return complete;
+  };
+}
+
 export function encodeCompletion(id, model, created, text, usage, reasoning = "", finishReason = "stop") {
   return new Response(JSON.stringify({
     id,
@@ -232,7 +317,7 @@ export function encodeCompletion(id, model, created, text, usage, reasoning = ""
       index: 0,
       message: {
         role: "assistant",
-        content: text,
+        content: finishReason === "length" && typeof text === "string" ? completeText(text) : text,
         ...reasoning ? { reasoning_content: reasoning } : {}
       },
       finish_reason: finishReason === "length" ? "length" : "stop"
@@ -280,6 +365,8 @@ export function encodeChatStream(events, meta, usage, onCancel) {
   let closed = false;
   let roleSent = false;
   let emitted = false;
+  const readText = createDeltaReader();
+  const readReasoning = createDeltaReader();
   let text = "";
   let toolText = "";
   let finishReason = "stop";
@@ -307,12 +394,8 @@ export function encodeChatStream(events, meta, usage, onCancel) {
         if (closed)
           return;
         push(encodeChunk(meta, {}, finishReason));
-        if (usage) {
-          push(encodeUsageChunk(meta, {
-            ...usage,
-            completionTokens: usage.completionTokensOverride ?? usage.estimateCompletionTokens(text + toolText)
-          }));
-        }
+        if (usage)
+          push(encodeUsageChunk(meta, usage, text + toolText));
         push(SSE_DONE);
         closed = true;
         controller.close();
@@ -329,72 +412,54 @@ export function encodeChatStream(events, meta, usage, onCancel) {
       for (;; ) {
         if (closed)
           return;
-        let step;
+        let event;
         try {
-          step = await iterator.next();
+          const step = await iterator.next();
+          if (closed) return;
+          event = streamEvent(step, meta.id);
         } catch (error) {
-          await fail(error);
-          return;
+          return fail(error);
         }
-        if (closed)
-          return;
-        if (step.done) {
-          await fail(new CapyError("upstream_unavailable", "上游流在完成前中断"));
-          return;
-        }
-        const event = step.value;
         if (event.type === "reasoning") {
+          const part = readReasoning(event.text);
+          if (!part) continue;
           sendRole();
-          push(encodeReasoningDelta(meta, event.text));
+          push(encodeReasoningDelta(meta, part));
           return;
         }
         if (event.type === "delta") {
+          if (event.fallback) return fail(missingFinalReply());
+          const part = readText(event.text);
+          if (!part) continue;
           sendRole();
           emitted = true;
-          text += event.text;
-          push(encodeContentDelta(meta, event.text));
+          text += part;
+          push(encodeContentDelta(meta, part));
           return;
         }
         if (event.type === "final") {
           if (!emitted && event.text) {
             sendRole();
             emitted = true;
-            text = event.text;
-            push(encodeContentDelta(meta, event.text));
+            text = completeText(event.text);
+            push(encodeContentDelta(meta, text));
             return;
           }
           continue;
         }
         if (event.type === "tool") {
           sendRole();
-          const calls = Array.isArray(event.calls) ? event.calls : [];
-          if (calls.length > 0) {
-            const mapped = calls.map((call, index) => ({
-              id: typeof call.id === "string" && call.id ? call.id : `call_${meta.id}_${index}`,
-              name: call.name,
-              arguments: call.arguments,
-            }));
-            toolText += mapped.map((call) => `${call.name}${call.arguments}`).join("");
-            push(encodeChunk(meta, {
-              tool_calls: mapped.map((call, index) => ({
-                index,
-                id: call.id,
-                type: "function",
-                function: { name: call.name, arguments: call.arguments }
-              }))
-            }));
-          }
-          push(encodeChunk(meta, {}, "tool_calls"));
-          if (usage) {
-            push(encodeUsageChunk(meta, {
-              ...usage,
-              completionTokens: usage.completionTokensOverride ?? usage.estimateCompletionTokens(text + toolText)
-            }));
-          }
-          push(SSE_DONE);
-          closed = true;
-          controller.close();
-          await closeUpstream();
+          toolText += event.calls.map((call) => `${call.name}${call.arguments}`).join("");
+          push(encodeChunk(meta, {
+            tool_calls: event.calls.map((call, index) => ({
+              index,
+              id: call.id,
+              type: "function",
+              function: { name: call.name, arguments: call.arguments }
+            }))
+          }));
+          finishReason = "tool_calls";
+          await finish();
           return;
         }
         if (event.type === "error") {

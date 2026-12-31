@@ -13,6 +13,8 @@ export class PublicSseNormalizer {
   finished = false;
   finishEmitted = false;
   push(frame) {
+    if (!frame || typeof frame !== "object" || Array.isArray(frame))
+      return [];
     if (this.errored || this.finished)
       return [];
     switch (frame.event) {

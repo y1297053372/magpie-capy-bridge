@@ -2,7 +2,6 @@ import { execFileSync } from "node:child_process";
 import { CapyError } from "../../domain/errors.mjs";
 const REG_PATH = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
 const PROXY_KEYS = [
-  "MAGPIE_CAPY_PROXY",
   "HTTPS_PROXY",
   "https_proxy",
   "HTTP_PROXY",
@@ -34,12 +33,13 @@ function normalizeProxyUrl(raw) {
   let text = String(raw ?? "").trim().replace(/^"|"$/gu, "");
   if (!text)
     return "";
-  if (text === "off" || text === "false" || text === "none")
+  if (/^(?:off|false|none)$/iu.test(text))
     return "";
-  if (/^[a-z]+=/iu.test(text) && text.includes(";")) {
+  if (/^(?:https?|socks|ftp)=/iu.test(text)) {
     const map = new Map;
     for (const part of text.split(";")) {
-      const [key, value] = part.split("=");
+      const [key, ...rest] = part.split("=");
+      const value = rest.join("=");
       if (key && value)
         map.set(key.trim().toLowerCase(), value.trim());
     }
@@ -85,19 +85,38 @@ function systemProxy() {
   cachedSystemProxy = { at: Date.now(), value };
   return value;
 }
-function hostMatchesNoProxy(host, noProxy) {
-  const rules = String(noProxy ?? "").split(",").map((item) => item.trim().toLowerCase()).filter(Boolean);
-  if (rules.length === 0)
+function plainHost(host) {
+  return host.toLowerCase().replace(/\.$/u, "").replace(/^\[|\]$/gu, "");
+}
+export function shouldBypassProxy(target) {
+  let url;
+  try {
+    url = new URL(target);
+  } catch {
     return false;
-  const plain = host.toLowerCase();
-  for (const rule of rules) {
+  }
+  const host = plainHost(url.hostname);
+  if (LOCAL_HOSTS.has(host))
+    return true;
+  const port = url.port || (["https:", "wss:"].includes(url.protocol) ? "443" : "80");
+  for (const item of (process.env.NO_PROXY ?? process.env.no_proxy ?? "").split(",")) {
+    const rule = item.trim();
     if (rule === "*")
       return true;
-    const value = rule.replace(/^\./u, "");
-    if (plain === value || plain.endsWith(`.${value}`))
+    const match = /^(\[[^\]]+\]|[^:]+):(\d+)$/u.exec(rule);
+    if (match && match[2] !== port)
+      continue;
+    const domain = plainHost((match?.[1] ?? rule).replace(/^\*?\./u, ""));
+    if (domain && (host === domain || host.endsWith("." + domain)))
       return true;
   }
   return false;
+}
+function configuredProxy(value) {
+  const url = normalizeProxyUrl(value);
+  if (!url && !/^"?(?:off|false|none)"?$/iu.test(String(value).trim()))
+    throw new CapyError("upstream_unavailable", "代理地址无效，请检查代理配置");
+  return url;
 }
 export function resolveProxyUrl(options = {}) {
   if (options.proxy === false)
@@ -107,12 +126,14 @@ export function resolveProxyUrl(options = {}) {
     if (explicit === "off" || explicit === "false" || explicit === "none")
       return "";
     if (explicit)
-      return normalizeProxyUrl(options.proxy);
+      return configuredProxy(options.proxy);
   }
   const env = options.env ?? process.env;
   const envOff = String(env.MAGPIE_CAPY_PROXY ?? "").trim().toLowerCase();
   if (envOff === "off" || envOff === "false" || envOff === "none")
     return "";
+  if (envOff)
+    return configuredProxy(env.MAGPIE_CAPY_PROXY);
   for (const key of PROXY_KEYS) {
     const value = normalizeProxyUrl(env[key]);
     if (value)
@@ -123,68 +144,62 @@ export function resolveProxyUrl(options = {}) {
 function proxyConnectionError(error) {
   return /ECONNREFUSED|ConnectionRefused|Unable to connect|proxy connect|proxy server/iu.test(String(error?.message ?? error));
 }
+// 仅在真正直连时执行附件的本地 DNS 校验，不把内部回调交给运行时。
+export const CHECK_DIRECT = Symbol("checkDirect");
 export function createProxyFetch(baseFetch, proxyUrl, options = {}) {
   const url = normalizeProxyUrl(proxyUrl);
   if (!url)
     return baseFetch;
   const label = describeProxy(url);
   let warned = false;
-  let undiciAgent = null;
-  let undiciTried = false;
+  let agentPromise;
   const warn = (message) => {
     if (warned)
       return;
     warned = true;
     options.onWarn?.(message);
   };
-  return async function proxyFetch(input, init = {}) {
+  return async function proxyFetch(input, options = {}) {
+    const { [CHECK_DIRECT]: checkDirect, ...init } = options;
     const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-    let host = "";
-    try {
-      host = new URL(target).hostname;
-    } catch {}
-    if (host && (LOCAL_HOSTS.has(host) || hostMatchesNoProxy(host, process.env.NO_PROXY ?? process.env.no_proxy))) {
-      return baseFetch(input, init);
-    }
-    const directInstead = (reason, error) => {
-      if (!allowDirectFallback())
-        throw error;
-      warn(`${reason}，按 MAGPIE_CAPY_PROXY_FALLBACK=direct 本次直连`);
+    const signal = init.signal ?? input?.signal;
+    signal?.throwIfAborted();
+    const direct = async () => {
+      if (checkDirect)
+        await checkDirect();
+      signal?.throwIfAborted();
       return baseFetch(input, init);
     };
+    if (shouldBypassProxy(target))
+      return direct();
+    let transport;
     if (typeof Bun !== "undefined") {
-      const withProxy = { ...init, proxy: url };
-      try {
-        return await baseFetch(input, withProxy);
-      } catch (error) {
-        if (proxyConnectionError(error))
-          return directInstead(`代理 ${label} 连接失败`, error);
-        throw error;
-      }
+      transport = { proxy: url };
+    } else {
+      agentPromise ??= import("undici").then(({ ProxyAgent }) => new ProxyAgent(url)).catch(() => null);
+      const dispatcher = await agentPromise;
+      signal?.throwIfAborted();
+      if (dispatcher)
+        transport = { dispatcher };
     }
-    if (!undiciTried) {
-      undiciTried = true;
+    if (transport) {
       try {
-        const undici = await import("undici");
-        if (typeof undici.ProxyAgent === "function")
-          undiciAgent = new undici.ProxyAgent(url);
-      } catch {
-        undiciAgent = null;
-      }
-    }
-    if (undiciAgent) {
-      const withDispatcher = { ...init, dispatcher: undiciAgent };
-      try {
-        return await baseFetch(input, withDispatcher);
+        return await baseFetch(input, { ...init, ...transport });
       } catch (error) {
-        if (proxyConnectionError(error))
-          return directInstead(`代理 ${label} 连接失败`, error);
+        signal?.throwIfAborted();
+        if (proxyConnectionError(error) && allowDirectFallback()) {
+          warn("代理 " + label + " 连接失败，按 MAGPIE_CAPY_PROXY_FALLBACK=direct 本次直连");
+          return direct();
+        }
+        // 运行时错误可能包含完整的代理 URL 和认证信息。
+        if (url.includes("@") && error?.name !== "AbortError" && error?.name !== "TimeoutError")
+          throw new CapyError("upstream_unavailable", "代理 " + label + " 请求失败");
         throw error;
       }
     }
     warn(`检测到代理 ${label}，但当前 Node 运行时不支持 fetch 代理（未安装 undici）。` + "请改用 magpie 自带 Bun 运行时，或设置 NODE_OPTIONS=--use-env-proxy 后重启。");
     if (allowDirectFallback())
-      return baseFetch(input, init);
+      return direct();
     throw new CapyError("upstream_unavailable", `当前运行时不支持 fetch 代理（${label}）：请安装 undici，或设置 MAGPIE_CAPY_PROXY_FALLBACK=direct 允许直连兜底`);
   };
 }

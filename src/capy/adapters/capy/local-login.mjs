@@ -42,8 +42,9 @@ function stringOf(value) {
 }
 
 function jwtPayload(token) {
-  const part = token.split(".")[1];
-  if (!part)
+  const parts = String(token ?? "").split(".");
+  const part = parts[1];
+  if (parts.length !== 3 || !part)
     throw new CapyError("sign_in_required", "Capy 登录凭据不是有效 JWT");
   try {
     const value = JSON.parse(Buffer.from(part, "base64url").toString("utf8"));

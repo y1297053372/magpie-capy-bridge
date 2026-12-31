@@ -18,33 +18,36 @@ export async function* guardRegionRefusalStream(events) {
   let prefix = "";
   let holding = true;
   try {
-  for await (const event of { [Symbol.asyncIterator]: () => iterator }) {
-    if (holding && event?.type === "delta") {
-      prefix += String(event.text ?? "");
-      const trimmed = prefix.trimStart();
-      if (isRegionRefusalText(prefix)) {
-        throw new CapyError("region_unsupported", "广告免费模型受出口 IP 地区限制：当前出口不在支持地区（请将代理固定到美国/加拿大/英国/澳大利亚等支持地区后重试）", { detail: "region_restricted" });
+    for (;;) {
+      const { value: event, done } = await iterator.next();
+      if (done) return;
+      if (event?.type === "reasoning") {
+        yield event;
+        continue;
       }
-      if (trimmed.length >= HOLD_LIMIT || !REGION_REFUSAL_PREFIX.startsWith(trimmed)) {
-        holding = false;
+      if (holding && event?.type === "delta") {
+        prefix += String(event.text ?? "");
+        const trimmed = prefix.trimStart();
+        if (isRegionRefusalText(prefix)) {
+          throw new CapyError("region_unsupported", "广告免费模型受出口 IP 地区限制：当前出口不在支持地区（请将代理固定到美国/加拿大/英国/澳大利亚等支持地区后重试）", { detail: "region_restricted" });
+        }
+        if (trimmed.length >= HOLD_LIMIT || !REGION_REFUSAL_PREFIX.startsWith(trimmed)) {
+          holding = false;
+          yield { type: "delta", text: prefix };
+          prefix = "";
+        }
+        continue;
+      }
+      if (holding && prefix) {
         yield { type: "delta", text: prefix };
         prefix = "";
       }
-      continue;
-    }
-    if (holding && prefix) {
-      if (isRegionRefusalText(prefix) || REGION_REFUSAL_PREFIX.startsWith(prefix.trimStart())) {
+      holding = false;
+      if (event?.type === "final" && isRegionRefusalText(event.text)) {
         throw new CapyError("region_unsupported", "广告免费模型受出口 IP 地区限制：当前出口不在支持地区（请更换支持地区的固定代理出口后重试）", { detail: "region_restricted" });
       }
-      yield { type: "delta", text: prefix };
-      prefix = "";
+      yield event;
     }
-    holding = false;
-    if (event?.type === "final" && isRegionRefusalText(event.text)) {
-      throw new CapyError("region_unsupported", "广告免费模型受出口 IP 地区限制：当前出口不在支持地区（请更换支持地区的固定代理出口后重试）", { detail: "region_restricted" });
-    }
-    yield event;
-  }
   } finally {
     try { await iterator.return?.(undefined); } catch {}
   }

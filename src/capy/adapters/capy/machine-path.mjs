@@ -130,15 +130,17 @@ export class JamRootRegistry {
   capacity;
   now;
   constructor(options = {}) {
-    this.ttlMs = Math.max(1000, options.ttlMs ?? ROOT_TTL_MS);
-    this.capacity = Math.max(1, options.capacity ?? ROOT_CAPACITY);
+    const ttl = Number(options.ttlMs ?? ROOT_TTL_MS);
+    const capacity = Number(options.capacity ?? ROOT_CAPACITY);
+    this.ttlMs = Number.isFinite(ttl) ? Math.max(1000, ttl) : ROOT_TTL_MS;
+    this.capacity = Number.isFinite(capacity) ? Math.max(1, Math.floor(capacity)) : ROOT_CAPACITY;
     this.now = options.now ?? (() => Date.now());
   }
   get size() {
     return this.entries.size;
   }
   set(jamId, root) {
-    if (!jamId)
+    if (typeof jamId !== "string" || !jamId.trim())
       return;
     this.entries.delete(jamId);
     this.entries.set(jamId, { root, at: this.now() });
@@ -150,7 +152,7 @@ export class JamRootRegistry {
     }
   }
   get(jamId) {
-    if (!jamId)
+    if (typeof jamId !== "string" || !jamId.trim())
       return;
     const entry = this.entries.get(jamId);
     if (!entry)

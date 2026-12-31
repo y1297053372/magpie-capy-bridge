@@ -136,7 +136,7 @@ test("encodeChatStream：reasoning 事件发 reasoning_content，随后正文仍
   assert.equal(chunks[4].choices[0].finish_reason, "stop")
 })
 
-test("encodeChatStream：fallback 正文在 reasoning 后输出 content", async () => {
+test("encodeChatStream：拒绝把旧 fallback 推理副本作为正文交付", async () => {
   const meta = { id: "chatcmpl-1", model: "m", created: 123 }
   const response = encodeChatStream(eventsOf([
     { type: "reasoning", text: "先想" },
@@ -146,11 +146,12 @@ test("encodeChatStream：fallback 正文在 reasoning 后输出 content", async 
   const frames = parseSse(await response.text())
   const chunks = frames.slice(0, -1).map((frame) => JSON.parse(frame))
   assert.equal(chunks[1].choices[0].delta.reasoning_content, "先想")
-  assert.equal(chunks[2].choices[0].delta.content, "先想")
-  assert.equal(chunks[3].choices[0].finish_reason, "stop")
+  assert.equal(chunks.length, 3)
+  assert.equal(chunks[2].error.code, "upstream_error")
+  assert.match(chunks[2].error.message, /未收到最终答复/)
 })
 
-test("组合：reasoning 回落正文经过清洗、工具嗅探与 SSE 编码", async () => {
+test("组合：旧 fallback 经过清洗、工具嗅探与 SSE 编码只报告失败", async () => {
   const events = sniffToolStream(sanitizeMessageUserStream(eventsOf([
     { type: "reasoning", text: "先想" },
     { type: "delta", text: "先想", fallback: true },
@@ -160,8 +161,9 @@ test("组合：reasoning 回落正文经过清洗、工具嗅探与 SSE 编码",
   const frames = parseSse(await response.text())
   const chunks = frames.slice(0, -1).map((frame) => JSON.parse(frame))
   assert.equal(chunks[1].choices[0].delta.reasoning_content, "先想")
-  assert.equal(chunks[2].choices[0].delta.content, "先想")
-  assert.equal(chunks[3].choices[0].finish_reason, "stop")
+  assert.equal(chunks.length, 3)
+  assert.equal(chunks[2].error.code, "upstream_error")
+  assert.match(chunks[2].error.message, /未收到最终答复/)
 })
 
 test("encodeChatStream：上游错误发错误帧 + [DONE]，取消时调用 onCancel", async () => {
@@ -372,7 +374,7 @@ test("sanitizeMessageUserStream：客户端工具信封原样保留", async () =
   assert.equal(events.filter((event) => event.type === "delta").map((event) => event.text).join(""), envelope)
 })
 
-test("sanitizeMessageUserStream：fallback 文本原样透传并保留标记", async () => {
+test("sanitizeMessageUserStream：旧 fallback 中的 message_user 不还原为正文", async () => {
   const envelope = JSON.stringify({ tool_calls: [{ name: "message_user", arguments: { state: "final", text: "x" } }] })
   const events = []
   for await (const event of sanitizeMessageUserStream(eventsOf([
@@ -381,9 +383,9 @@ test("sanitizeMessageUserStream：fallback 文本原样透传并保留标记", a
     { type: "done" },
   ]))) events.push(event)
   assert.equal(events[0].type, "reasoning")
-  assert.equal(events[1].fallback, true)
-  assert.equal(events[1].text, envelope)
-  assert.equal(events[2].type, "done")
+  assert.equal(events.length, 2)
+  assert.equal(events[1].type, "error")
+  assert.match(events[1].error.message, /未收到最终答复/)
 })
 
 test("sniffToolStream：fallback 文本不按工具信封解析", async () => {
@@ -1304,7 +1306,7 @@ test("ChatUseCase：realtime run-end failed 时读取 jamFailure 详情", async 
   assert.equal(events[0].error.kind, "rate_limited")
 })
 
-test("ChatUseCase：realtime 只有 reasoning 后 empty reply 时回落正文", async () => {
+test("ChatUseCase：realtime 只有 reasoning 后 empty reply 时仅报告未收到最终答复", async () => {
   const calls = { public: 0, interrupt: 0 }
   const session = {
     accountId: "tester@example.com",
@@ -1342,14 +1344,13 @@ test("ChatUseCase：realtime 只有 reasoning 后 empty reply 时回落正文", 
   }
   assert.equal(calls.public, 0)
   assert.equal(calls.interrupt, 0)
-  assert.deepEqual(events, [
-    { type: "reasoning", text: "先想" },
-    { type: "delta", text: "先想", fallback: true },
-    { type: "done" },
-  ])
+  assert.deepEqual(events.map(event => event.type), ["reasoning", "error"])
+  assert.equal(events[0].text, "先想")
+  assert.equal(events[1].error.kind, "upstream_error")
+  assert.match(events[1].error.message, /未收到最终答复/)
 })
 
-test("ChatUseCase：realtime 只有 reasoning 就 done 时回落正文", async () => {
+test("ChatUseCase：realtime 只有 reasoning 就 done 时仅报告未收到最终答复", async () => {
   const calls = { public: 0, interrupt: 0 }
   const session = {
     accountId: "tester@example.com",
@@ -1387,11 +1388,10 @@ test("ChatUseCase：realtime 只有 reasoning 就 done 时回落正文", async (
   }
   assert.equal(calls.public, 0)
   assert.equal(calls.interrupt, 0)
-  assert.deepEqual(events, [
-    { type: "reasoning", text: "先想" },
-    { type: "delta", text: "先想", fallback: true },
-    { type: "done" },
-  ])
+  assert.deepEqual(events.map(event => event.type), ["reasoning", "error"])
+  assert.equal(events[0].text, "先想")
+  assert.equal(events[1].error.kind, "upstream_error")
+  assert.match(events[1].error.message, /未收到最终答复/)
 })
 
 test("ChatUseCase：原生 execute 工具调用转成客户端 execute，并中止线程、丢弃复用", async () => {
@@ -1653,7 +1653,7 @@ test("ChatUseCase：realtime 已有正文后 empty reply 不回落", async () =>
   assert.equal(events[2].error.kind, "upstream_error")
 })
 
-test("ChatUseCase：realtime run-end failed 且 jamFailure 为 empty reply 时回落正文", async () => {
+test("ChatUseCase：realtime run-end failed 且 jamFailure 为 empty reply 时仅报告未收到最终答复", async () => {
   const calls = { interrupt: 0 }
   const session = {
     accountId: "tester@example.com",
@@ -1692,11 +1692,10 @@ test("ChatUseCase：realtime run-end failed 且 jamFailure 为 empty reply 时�
     events.push(event)
   }
   assert.equal(calls.interrupt, 0)
-  assert.deepEqual(events, [
-    { type: "reasoning", text: "先想" },
-    { type: "delta", text: "先想", fallback: true },
-    { type: "done" },
-  ])
+  assert.deepEqual(events.map(event => event.type), ["reasoning", "error"])
+  assert.equal(events[0].text, "先想")
+  assert.equal(events[1].error.kind, "upstream_error")
+  assert.match(events[1].error.message, /未收到最终答复/)
 })
 
 test("ChatUseCase：线程创建后 signal 已中止时立即 interrupt 并抛 AbortError", async () => {

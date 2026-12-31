@@ -1,8 +1,9 @@
 import { CapyError } from "../domain/errors.mjs";
-import { estimateTokens } from "../adapters/platform/token-estimate.mjs";
+import { isCjk } from "../adapters/platform/token-estimate.mjs";
 
 const MAX_STOP_SEQUENCES = 16;
 const MAX_STOP_LENGTH = 256;
+const TRAILING_HIGH_SURROGATE = /[\uD800-\uDBFF]$/u;
 
 function invalid(message) {
   return new CapyError("invalid_request", message);
@@ -24,8 +25,8 @@ function rejectNonDefault(record, name, defaultValue) {
 
 function normalizeMaxTokens(value, label) {
   const number = Number(value);
-  if (!Number.isFinite(number) || !Number.isInteger(number) || number < 1)
-    throw invalid(`${label} 必须是正整数`);
+  if (!Number.isSafeInteger(number) || number < 1)
+    throw invalid(`${label} 必须是正整数且不超过 ${Number.MAX_SAFE_INTEGER}`);
   return number;
 }
 
@@ -63,9 +64,9 @@ export function parseResponseOptions(body, options = {}) {
     rejectNonDefault(record, "frequency_penalty", 0);
   }
 
-  const rawMax = responses ? record.max_output_tokens : (record.max_completion_tokens ?? record.max_tokens);
-  if (rawMax !== undefined && rawMax !== null)
-    result.maxOutputTokens = normalizeMaxTokens(rawMax, responses ? "max_output_tokens" : "max_tokens");
+  const maxKey = responses ? "max_output_tokens" : record.max_completion_tokens != null ? "max_completion_tokens" : "max_tokens";
+  if (record[maxKey] != null)
+    result.maxOutputTokens = normalizeMaxTokens(record[maxKey], maxKey);
 
   if (!responses && record.stop !== undefined && record.stop !== null) {
     const list = Array.isArray(record.stop) ? record.stop : [record.stop];
@@ -92,9 +93,20 @@ export function parseResponseOptions(body, options = {}) {
     } else if (type === "json_object") {
       result.responseFormat = { type: "json_object" };
     } else if (type === "json_schema") {
-      const schema = rawFormat.json_schema?.schema ?? rawFormat.json_schema;
+      let schema;
+      if (responses) {
+        // Responses 标准格式直接在 text.format 下声明，兼容旧的 json_schema 包装。
+        const format = rawFormat.json_schema === undefined ? rawFormat : rawFormat.json_schema;
+        if (!isRecord(format) || typeof format.name !== "string" || !format.name.trim())
+          throw invalid("text.format 的 json_schema 必须提供非空 name");
+        if (format.strict != null && typeof format.strict !== "boolean")
+          throw invalid("text.format 的 strict 必须是布尔值");
+        schema = format.schema;
+      } else {
+        schema = rawFormat.json_schema?.schema ?? rawFormat.json_schema;
+      }
       if (!isRecord(schema))
-        throw invalid("response_format.json_schema.schema 必须是 JSON Schema 对象");
+        throw invalid(responses ? "text.format 的 schema 必须是 JSON Schema 对象" : "response_format.json_schema.schema 必须是 JSON Schema 对象");
       result.responseFormat = { type: "json_schema", schema };
     } else {
       throw invalid(`不支持的 response_format.type: ${type || "(空)"}`);
@@ -123,109 +135,66 @@ function earliestStopIndex(text, sequences) {
   return best;
 }
 
-function maxStopLength(sequences) {
-  let max = 0;
-  for (const sequence of sequences)
-    max = Math.max(max, sequence.length);
-  return max;
-}
-
-// 按 estimateTokens 的同一口径截取不超过 budget 个 token 的前缀。
-function clampTextToTokens(text, budget) {
-  if (budget <= 0 || !text)
-    return "";
-  let cjk = 0;
-  let other = 0;
-  let end = 0;
-  for (const ch of text) {
-    const code = ch.codePointAt(0) ?? 0;
-    const isCjk = code >= 11904 && code <= 40959 || code >= 63744 && code <= 64255 || code >= 131072 && code <= 195103 || code >= 12352 && code <= 12543 || code >= 44032 && code <= 55215;
-    if (isCjk)
-      cjk += 1;
-    else
-      other += 1;
-    if (cjk + Math.ceil(other / 4) > budget)
-      break;
-    end += ch.length;
+// 同时保留可能组成 stop 的后缀和片尾高代理项，等码点完整后再扣预算。
+function pendingTailLength(text, sequences) {
+  let held = TRAILING_HIGH_SURROGATE.test(text) ? 1 : 0;
+  for (const sequence of sequences) {
+    const start = Math.max(0, text.length - sequence.length + 1);
+    for (let i = text.indexOf(sequence[0], start); i >= 0 && text.length - i > held; i = text.indexOf(sequence[0], i + 1)) {
+      if (sequence.startsWith(text.slice(i))) {
+        held = text.length - i;
+        break;
+      }
+    }
   }
-  return text.slice(0, end);
+  return held;
 }
 
-// 对文本事件应用 stop 序列与近似 max_tokens 上限；命中时产出带 finishReason 的合成 done
-// 并关闭上游（触发线程中断）。工具事件与推理事件原样透传，不截断工具调用。
+// 与 estimateTokens 同一估算口径，跨分片积累四分之一 token，避免每片单独向上取整。
+// 本地停止时关闭上游。推理、工具参数不计入正文预算，已到达的工具或错误优先交付。
 export async function* applyResponseOptions(events, options) {
   const maxTokens = Number.isInteger(options?.maxOutputTokens) && options.maxOutputTokens > 0 ? options.maxOutputTokens : 0;
-  const stops = Array.isArray(options?.stopSequences) ? options.stopSequences.filter((item) => typeof item === "string" && item.length > 0) : [];
+  const stops = Array.isArray(options?.stopSequences) ? options.stopSequences.filter(item => typeof item === "string" && item.length) : [];
   if (!maxTokens && stops.length === 0) {
     yield* events;
     return;
   }
-  const iterator = events[Symbol.asyncIterator]();
-  const maxStop = maxStopLength(stops);
+  let remaining = maxTokens ? maxTokens * 4 : Infinity;
   let held = "";
-  let emittedTokens = 0;
-  const flushHeld = function* () {
-    if (held) {
-      const text = held;
-      held = "";
-      yield { type: "delta", text };
+  const take = (text) => {
+    if (!maxTokens) return text;
+    let end = 0;
+    for (const ch of text) {
+      const cost = isCjk(ch) ? 4 : 1;
+      if (remaining < cost) {
+        remaining = 0;
+        break;
+      }
+      remaining -= cost;
+      end += ch.length;
     }
+    return text.slice(0, end);
   };
-  try {
-    for (;;) {
-      const step = await iterator.next();
-      if (step.done)
-        return;
-      const event = step.value;
-      if (event.type === "delta" || event.type === "final") {
-        const pending = held + String(event.text ?? "");
-        held = "";
-        let out = pending;
-        let hitStop = false;
-        if (stops.length > 0) {
-          const hit = earliestStopIndex(pending, stops);
-          if (hit >= 0) {
-            out = pending.slice(0, hit);
-            hitStop = true;
-          } else {
-            const keep = Math.max(0, maxStop - 1);
-            if (pending.length > keep) {
-              out = pending.slice(0, pending.length - keep);
-              held = pending.slice(pending.length - keep);
-            } else {
-              out = "";
-              held = pending;
-            }
-          }
-        }
-        if (maxTokens) {
-          const budget = maxTokens - emittedTokens;
-          out = clampTextToTokens(out, budget);
-        }
-        if (out) {
-          emittedTokens += estimateTokens(out);
-          yield event.type === "final" ? { type: "delta", text: out } : { ...event, text: out };
-        }
-        if (hitStop) {
-          yield { type: "done", finishReason: "stop" };
-          return;
-        }
-        if (maxTokens && emittedTokens >= maxTokens) {
-          yield { type: "done", finishReason: "length" };
-          return;
-        }
-        continue;
-      }
-      if (event.type === "tool" || event.type === "error" || event.type === "done") {
-        yield* flushHeld();
-        yield event;
+  for await (const event of events) {
+    if (event.type === "delta" || event.type === "final") {
+      const pending = held + String(event.text ?? "");
+      const stop = earliestStopIndex(pending, stops);
+      const end = stop >= 0 ? stop : pending.length - pendingTailLength(pending, stops);
+      held = stop >= 0 ? "" : pending.slice(end);
+      const text = take(pending.slice(0, end));
+      if (text) yield { type: "delta", text };
+      if (stop >= 0 || !remaining) {
+        yield { type: "done", finishReason: stop >= 0 && text.length === end ? "stop" : "length" };
         return;
       }
-      yield event;
+      continue;
     }
-  } finally {
-    try {
-      await iterator.return?.(undefined);
-    } catch {}
+    if (event.type === "tool" || event.type === "error" || event.type === "done") {
+      const text = take(held.replace(TRAILING_HIGH_SURROGATE, ""));
+      if (text) yield { type: "delta", text };
+      yield event.type === "done" && !remaining ? { type: "done", finishReason: "length" } : event;
+      return;
+    }
+    yield event;
   }
 }

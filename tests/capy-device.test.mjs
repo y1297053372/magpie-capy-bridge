@@ -5,9 +5,13 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { createHash } from "node:crypto"
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, rmSync, utimesSync, writeFileSync } from "node:fs"
+import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
+import { parseClientTools, ToolBridgeHub } from "../src/capy/application/tool-bridge.mjs"
+import { ChatUseCase } from "../src/capy/application/chat.mjs"
+import { ConversationRegistry } from "../src/capy/application/conversation.mjs"
 
 import {
   HeadlessDevice,
@@ -36,6 +40,7 @@ import {
 import { machineResult } from "../src/capy/adapters/capy/device-tunnel.mjs"
 import { NativeToolGuard } from "../src/capy/application/native-tool-guard.mjs"
 import { UA } from "../src/capy/adapters/capy/client-version.mjs"
+import { InvocationRegistry } from "../src/capy/application/invocations.mjs"
 
 class FakeWebSocket {
   static instances = []
@@ -70,9 +75,1669 @@ class FakeWebSocket {
   }
 }
 
+// 走真实的 open / 二进制请求体 / close 和工具桥。握手帧不参与响应断言。
+function tunnelReplay(t, options = {}) {
+  FakeWebSocket.instances = []
+  const hub = new ToolBridgeHub({ waitMs: 600_000, ...options })
+  const clientTools = parseClientTools([{
+    type: "function",
+    function: { name: "bash", parameters: { type: "object", properties: { command: { type: "string" } } } },
+  }])
+  for (const jam of ["slow", "fast"]) hub.register(jam, { clientTools })
+  const events = []
+  const record = (name, fields) => events.push({ name, ...fields })
+  const device = new HeadlessDevice({
+    credential: options.owner ?? {}, hardware: {}, WebSocketImpl: FakeWebSocket, toolBridge: hub,
+    logger: { event: record, warn: record }, reconnectBaseMs: 100, accountKey: options.accountKey,
+  })
+  t.after(() => {
+    device.close()
+    for (const jam of ["slow", "fast"]) hub.unregister(jam)
+  })
+  async function connect() {
+    const ready = device.ensure()
+    const ws = FakeWebSocket.instances.at(-1)
+    ws.open()
+    ws.message(JSON.stringify({ type: "session-config" }))
+    ws.sent.length = 0
+    await ready
+    return ws
+  }
+  function submit(ws, streamId, jam = "slow", changes = {}) {
+    const body = Buffer.from(JSON.stringify({ invocationId: jam, handler: "bash", params: { command: "echo replay" }, ...changes }))
+    ws.message(JSON.stringify({
+      type: "open", streamId, method: "POST", path: "/v1/invocations",
+      headers: { "x-capy-thread": jam, "content-length": String(body.length) },
+    }))
+    const frame = Buffer.alloc(4 + body.length)
+    frame.writeUInt32BE(streamId)
+    body.copy(frame, 4)
+    ws.message(frame)
+    ws.message(JSON.stringify({ type: "close", streamId }))
+  }
+  function post(ws, streamId, jam = "slow") {
+    submit(ws, streamId, jam)
+    const calls = hub.flushHeld(jam)
+    assert.equal(calls.length, 1)
+    assert.equal(hub.pendingFor(jam).length, 1)
+    return (content) => {
+      assert.equal(hub.settle(jam, calls[0].id, { content, isError: false }), true)
+      assert.equal(hub.hasPending(jam), false)
+    }
+  }
+  return { device, hub, connect, post, submit, events }
+}
+
+test("工具历史失配：恢复首轮拦截设备直执行、命令与代理调用，不影响其他线程", async t => {
+  const { hub, device, connect, submit, post } = tunnelReplay(t)
+  const ws = await connect()
+  hub.register("slow", { clientTools: [], toolChoice: "none", recoveryTextOnly: true })
+  for (const [i, [handler, params]] of [
+    ["file_read", { path: "example" }],
+    ["write", { path: "example", content: "ignored" }],
+    ["bash", { command: "echo ignored" }],
+    ["mcp_call", { name: "capy_bridge_call", arguments: { name: "bash" } }],
+  ].entries()) {
+    submit(ws, i + 1, "slow", { invocationId: "blocked-" + i, handler, params })
+    const envelope = takeEnvelope(ws, i + 1)
+    assert.equal(envelope.status, "failed")
+    assert.match(JSON.stringify(envelope), /恢复首轮/u)
+  }
+  submit(ws, 8, "slow", { invocationId: "init-wt", handler: "worktree_ensure", params: {} })
+  await new Promise(r => setTimeout(r, 10))
+  assert.equal(takeEnvelope(ws, 8).status, "succeeded")
+  assert.equal(hub.hasPending("slow"), false)
+  hub.unregister("slow")
+  device.nativeToolGuard = { isRecoveryJam: id => id === "slow" }
+  submit(ws, 9, "slow", { invocationId: "late", handler: "file_read", params: { path: "example" } })
+  assert.match(JSON.stringify(takeEnvelope(ws, 9)), /恢复首轮/u)
+  post(ws, 10, "fast")("ok")
+})
+
+for (const active of [true, false]) {
+  test("恢复首轮：允许三种初始化握手，拒绝模型、文件、命令、MCP 执行与参数查询 " + (active ? "活动上下文" : "迟到请求"), async t => {
+    const { hub, device, connect, submit } = tunnelReplay(t)
+    const base = tempDir()
+    t.after(() => rmSync(base, { recursive: true, force: true }))
+    device.worktreeBase = device.defaultRoot = base
+    if (active) hub.register("slow", { recoveryTextOnly: true, clientTools: [], toolChoice: "none" })
+    else {
+      hub.unregister("slow")
+      device.nativeToolGuard = { isRecoveryJam: jam => jam === "slow" }
+    }
+    hub.register("fast", { clientTools: [{ name: "unrelated" }] })
+    const ws = await connect()
+    let id = 0
+    async function invoke(handler, params = {}) {
+      submit(ws, ++id, "slow", { invocationId: "recovery-" + id, handler, params })
+      await new Promise(resolve => setImmediate(resolve))
+      return takeEnvelope(ws, id)
+    }
+    for (const handler of ["worktree_ensure", "worktree_list"]) {
+      assert.equal((await invoke(handler, { root: "empty" })).status, "succeeded")
+    }
+    // mcp_sync 由隧道提前处理。直接走工具桥时，恢复上下文仍拒绝分派它。
+    if (active) assert.ok(hub.dispatch("slow", { handler: "mcp_sync" }).refusal)
+    const discovery = await invoke("mcp_sync", { servers: [{ serverKey: "local" }] })
+    assert.equal(discovery.status, "succeeded")
+    const [server] = discovery.result.servers
+    assert.equal(server.serverKey, "local")
+    assert.deepEqual(server.tools.map(tool => tool.name), ["capy_bridge_call"])
+    const proxy = { name: "capy_bridge_call", arguments: { name: "unrelated" } }
+    for (const [handler, params] of [
+      ["execute"], ["model_call"], ["bash"], ["shell"], ["read"], ["file_read"], ["write"], ["apply_patch"],
+      ["mcp_list_tools"], ["mcp_get_schema"], ["mcp_call", { name: "unrelated" }], ["mcp_call", proxy],
+      ["mcp_call", { ...proxy, arguments: { ...proxy.arguments, describe: true } }],
+    ]) {
+      const result = await invoke(handler, params)
+      assert.equal(result.status, "failed", handler)
+      assert.match(result.error.message, /恢复首轮只允许文字答复/u)
+    }
+    assert.equal(hub.hasPending("slow"), false)
+    assert.equal(hub.hasPending("fast"), false)
+  })
+}
+
+function query(ws, streamId, jam = "slow") {
+  ws.message(JSON.stringify({ type: "open", streamId, method: "GET", path: `/v1/invocations/${jam}` }))
+  ws.message(JSON.stringify({ type: "close", streamId }))
+}
+
+function responseFrames(ws) {
+  return ws.sent.map((data) => Buffer.isBuffer(data)
+    ? { type: "data", streamId: data.readUInt32BE(0), body: data.subarray(4) }
+    : JSON.parse(data))
+}
+
+function takeResult(ws, streamId) {
+  return takeEnvelope(ws, streamId).result
+}
+
+function takeEnvelope(ws, streamId) {
+  const frames = responseFrames(ws)
+  ws.sent.length = 0
+  assert.deepEqual(frames.map((frame) => frame.streamId), frames.map(() => streamId))
+  assert.equal(frames[0].type, "response")
+  assert.equal(frames[0].status, 200)
+  assert.equal(frames.at(-1).type, "close")
+  const chunks = frames.slice(1, -1)
+  assert.ok(chunks.length && chunks.every((frame) => frame.type === "data" && frame.body.length > 0 && frame.body.length <= 65536))
+  const body = Buffer.concat(chunks.map((frame) => frame.body))
+  assert.equal(Number(frames[0].headers["content-length"]), body.length)
+  return JSON.parse(body.toString("utf8"))
+}
+
+for (const size of [65535, 65536, 65537, 196608, 262144]) {
+  test("隧道按 UTF-8 字节分帧并无损重组，正文长度 " + size, async t => {
+    const { device, connect } = tunnelReplay(t)
+    const ws = await connect()
+    const room = size - Buffer.byteLength(JSON.stringify({ value: "" }))
+    const payload = { value: "x".repeat(room % 4) + "𠮷".repeat(Math.floor(room / 4)) }
+    const raw = Buffer.from(JSON.stringify(payload))
+    assert.equal(raw.length, size)
+    assert.equal(device.respond(42, 200, payload), true)
+    const chunks = responseFrames(ws).slice(1, -1).map(frame => frame.body)
+    const lengths = Array.from({ length: Math.ceil(size / 65536) }, (_, i) => Math.min(65536, size - 65536 * i))
+    assert.deepEqual(chunks.map(chunk => chunk.length), lengths)
+    assert.ok(Buffer.concat(chunks).equals(raw))
+    assert.deepEqual(takeEnvelope(ws, 42), payload)
+  })
+}
+
+test("冷启动 mcp_sync 只投影额外工具和一个固定代理，代理可调用随后解锁的工具", async (t) => {
+  const { hub, connect, submit } = tunnelReplay(t)
+  const ws = await connect()
+  const tools = parseClientTools([{ name: "read" }, { name: "todo_write" }, { name: "mcp__demo__list" }, { name: "capy_bridge_call" }])
+  hub.register("slow", { clientTools: tools })
+  const params = { servers: [{ serverKey: "dsh", launchDigest: "demo" }] }
+  submit(ws, 20, "slow", { invocationId: "sync", handler: "mcp_sync", params })
+  const synced = takeResult(ws, 20)
+  assert.equal(synced.kind, "synced")
+  const listed = synced.servers[0].tools
+  assert.deepEqual(listed.map((tool) => tool.name), ["todo_write", "mcp__demo__list", "capy_bridge_call"])
+  assert.deepEqual(listed.at(-1).inputSchema.required, ["name"])
+  assert.deepEqual([...hub.contextOf("slow").reportedToolNames], listed.map((tool) => tool.name))
+  assert.equal(hub.contextOf("fast").reportedToolNames, null)
+  hub.register("slow", { clientTools: [...tools, { name: "new_plan" }] })
+  submit(ws, 21, "slow", {
+    invocationId: "call", handler: "mcp_call", params: { name: "capy_bridge_call", arguments: { name: "new_plan" } },
+  })
+  const calls = hub.flushHeld("slow")
+  assert.deepEqual(calls.map((call) => call.name), ["new_plan"])
+  assert.equal(hub.settle("slow", calls[0].id, { content: "ok" }), true)
+  assert.match(takeResult(ws, 21).content[0].text, /^ok\n\n\[客户端工具已更新\].*new_plan/)
+})
+
+test("内置网页工具：mcp_sync 列出同名工具与代理，切换声明后旧清单不能授权", async t => {
+  const { hub, connect, submit } = tunnelReplay(t)
+  const ws = await connect()
+  const tools = parseClientTools([{ name: "web_fetch" }, { name: "web_search" }])
+  hub.register("slow", { clientTools: tools })
+  submit(ws, 1, "slow", { invocationId: "discovery", handler: "mcp_sync", params: { servers: [{ serverKey: "demo" }] } })
+  const listed = takeResult(ws, 1).servers[0].tools
+  assert.deepEqual(listed.map(tool => tool.name), ["web_fetch", "web_search", "capy_bridge_call"])
+  assert.equal(hub.callSerial, 0)
+  const direct = { name: "web_fetch", arguments: { url: "synthetic" } }
+  const proxy = { name: "capy_bridge_call", arguments: direct }
+  for (const [id, params] of [[2, direct], [3, proxy]]) {
+    submit(ws, id, "slow", { invocationId: "web-" + id, handler: "mcp_call", params })
+    const offered = hub.flushHeld("slow")
+    assert.deepEqual(offered.map(call => call.name), ["web_fetch"])
+    assert.equal(hub.settle("slow", offered[0].id, { content: "ok" }), true)
+    assert.equal(takeResult(ws, id).content[0].text, "ok")
+  }
+  hub.register("slow", { clientTools: tools.slice(1) })
+  for (const [id, params] of [[4, direct], [5, proxy]]) {
+    submit(ws, id, "slow", { invocationId: "web-" + id, handler: "mcp_call", params })
+    assert.equal(hub.flushHeld("slow").length, 0)
+    const refusal = takeResult(ws, id)
+    assert.equal(refusal.isError, true)
+    assert.equal(refusal.kind, "failure")
+  }
+  assert.equal(hub.callSerial, 2)
+})
+
+test("mcp_sync 未请求任何 server 时不把工具标为已报告", async (t) => {
+  const { hub, connect, submit } = tunnelReplay(t)
+  const ws = await connect()
+  hub.register("fast", { clientTools: [{ name: "todo_write" }] })
+  submit(ws, 22, "fast", { invocationId: "empty", handler: "mcp_sync", params: { servers: [] } })
+  assert.deepEqual(takeResult(ws, 22).servers, [])
+  assert.equal(hub.contextOf("fast").reportedToolNames, null)
+})
+
+test("mcp_sync 按 jam 隔离工具发现，只有不带 jam 的设置页可读取最近工具表", async (t) => {
+  const { hub, connect, submit } = tunnelReplay(t)
+  const ws = await connect()
+  hub.register("slow", { clientTools: [{ name: "a_only" }] })
+  hub.register("fast", { clientTools: [{ name: "b_only" }] })
+  const sync = (jam, id) => {
+    submit(ws, id, jam, { invocationId: "sync_" + id, handler: "mcp_sync", params: { servers: [{ serverKey: "demo" }] } })
+    return takeResult(ws, id).servers[0].tools.map((tool) => tool.name)
+  }
+  assert.deepEqual(sync("slow", 1), ["a_only", "capy_bridge_call"])
+  assert.deepEqual(sync("fast", 2), ["b_only", "capy_bridge_call"])
+  assert.deepEqual(sync("", 3), ["b_only", "capy_bridge_call"])
+  assert.deepEqual(sync("unknown", 4), ["capy_bridge_call"])
+  hub.unregister("slow")
+  assert.deepEqual(sync("slow", 5), ["a_only", "capy_bridge_call"])
+  hub.register("slow", { clientTools: [] })
+  assert.deepEqual(sync("slow", 6), ["capy_bridge_call"])
+  hub.unregister("slow")
+  assert.deepEqual(sync("slow", 7), ["capy_bridge_call"])
+})
+
+test("双 jam 交错 mcp_sync 与批量结算只报告各自的 serverKey 和新工具", async t => {
+  const { hub, connect, submit } = tunnelReplay(t)
+  const ws = await connect()
+  const batches = ["slow", "fast"].map((jam, index) => {
+    const serverKey = "srv_" + jam
+    const name = "lookup_" + jam
+    const clientTools = parseClientTools([{ name }, { name: "read" }, { name: "read_image" }])
+    hub.register(jam, { clientTools })
+    submit(ws, index + 1, jam, {
+      invocationId: "sync-" + jam, handler: "mcp_sync", params: { servers: [{ serverKey }] },
+    })
+    const [server] = takeResult(ws, index + 1).servers
+    assert.equal(server.serverKey, serverKey)
+    assert.deepEqual(server.tools.map(tool => tool.name), [name, "capy_bridge_call"])
+    const results = []
+    function hold(handler, params) {
+      const held = hub.hold(jam, { handler, params, respond: envelope => results.push(envelope.result) })
+      assert.ok(held.callId)
+      return held.callId
+    }
+    const image = hold("read", { path: "a.png" })
+    const ids = Array.from({ length: 24 }, (_, i) => hold("mcp_call",
+      i % 2 ? { name, arguments: {} } : { name: "capy_bridge_call", arguments: { name } }))
+    assert.equal(hub.flushHeld(jam).length, 25)
+    const fresh = "new_" + jam
+    const context = hub.register(jam, { clientTools: [...clientTools, { name: fresh }, { name: fresh }] })
+    return { jam, serverKey, context, fresh, image, ids, results }
+  })
+  await Promise.all(batches.map(async ({ jam, serverKey, context, fresh, image, ids, results }, index) => {
+    const other = batches[1 - index]
+    assert.equal(hub.settle(jam, image, { images: [{ data: Buffer.from([42]).toString("base64") }] }), true)
+    assert.equal(results[0].kind, "media")
+    assert.equal(context.reportedToolNames.has(fresh), false)
+    for (const id of ids) {
+      await Promise.resolve()
+      assert.equal(hub.settle(other.jam, id, { content: "cross" }), false)
+      assert.equal(hub.settle(jam, id, { content: "ok" }), true)
+      assert.equal(hub.settle(jam, id, { content: "duplicate" }), false)
+    }
+    assert.equal(results.length, 25)
+    const notes = results.slice(1).map(result => result.content[0].text).filter(text => text.includes("客户端工具已更新"))
+    assert.equal(notes.length, 1)
+    assert.ok(notes[0].includes("tools." + serverKey + ".capyBridgeCall"))
+    assert.equal(notes[0].split(fresh).length, 2)
+    assert.ok(!notes[0].includes(other.serverKey) && !notes[0].includes(other.fresh))
+    assert.ok(context.reportedToolNames.has(fresh))
+    assert.equal(hub.hasPending(jam), false)
+  }))
+})
+
+test("mcp_sync 按最后报告顺序同步淘汰工具名与 serverKey，仅保留 64 个 jam", async t => {
+  const { hub, connect, submit } = tunnelReplay(t)
+  const ws = await connect()
+  function sync(jam, id, serverKey) {
+    submit(ws, id, jam, { invocationId: "sync-" + id, handler: "mcp_sync", params: { servers: [{ serverKey }] } })
+    assert.equal(takeResult(ws, id).servers[0].serverKey, serverKey)
+  }
+  for (let i = 0; i < 96; i++) {
+    sync("j" + i, i + 1, "k" + i)
+    if (i === 59) sync("j0", 1000, "renewed")
+  }
+  assert.equal(hub.jamServerKeys.size, 64)
+  assert.equal(hub.jamServerKeys.get("j0"), "renewed")
+  for (let i = 1; i < 96; i++) assert.equal(hub.jamServerKeys.get("j" + i), i <= 32 ? undefined : "k" + i)
+  assert.deepEqual([...hub.jamServerKeys.keys()], [...hub.jamReportedNames.keys()])
+})
+
+test("仅设备重连，原桥仍接收会话回填并且只响应新 GET", async t => {
+  const events = []
+  const { hub, connect, submit } = tunnelReplay(t, { batchMs: 1, logger: { event: (name, data) => events.push({name, ...data}) } })
+  const first = await connect()
+  const calls = { create: 0, send: 0, interrupt: 0, read: 0, upload: 0, stream: 0 }
+  const conversations = new ConversationRegistry()
+  const app = {
+    async createJam(_session, _org, { jamId }) {
+      calls.create++
+      t.after(() => hub.unregister(jamId))
+      submit(first, 770, jamId)
+      return { id: jamId, primaryMachine: { kind: "device" }, ask: null }
+    },
+    async sendMessage() { calls.send++ },
+    async interruptJam() { calls.interrupt++ },
+    async getJam() { calls.read++; return { status: "running" } },
+  }
+  const chat = new ChatUseCase({
+    app, conversations, toolBridge: hub, toolsEnabled: true,
+    device: { async ensure() { return { id: "same" } } },
+    ids: { ulid: () => "ws", uuid: () => "demo" }, clock: { now: Date.now },
+    realtime: { async *stream({ onSubscribed, signal }) {
+      onSubscribed()
+      if (++calls.stream === 1) {
+        await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }))
+        return
+      }
+      yield { type: "delta", text: "ok" }
+      yield { type: "done" }
+    } },
+  })
+  t.mock.method(chat, "sessionJwt", async () => {})
+  const ask = { role: "user", content: "demo" }
+  const tools = [{ name: "bash", parameters: { type: "object", properties: { command: { type: "string" } } } }]
+  const turn = (messages, run) => Array.fromAsync(chat.stream({ uid: "test", orgId: "org" },
+    { model: "m", messages, tools }, { conversationKey: "reconnect", ...run }))
+  const [tool] = await turn([ask])
+  assert.equal(tool.calls.length, 1)
+  const entry = conversations.get("reconnect")
+  first.close(1006)
+  const second = await connect()
+  query(second, 2, entry.jamId)
+  const output = await turn([ask, { role: "assistant", toolCalls: tool.calls },
+    { role: "tool", toolCallId: tool.calls[0].id, content: "once" }], {
+    uploadFiles: async () => { calls.upload++; return [] },
+  })
+  assert.deepEqual(output.map(e => e.type), ["delta", "done"])
+  assert.equal(first.sent.length, 0)
+  assert.equal(takeResult(second, 2).stdout, "once")
+  assert.equal(hub.hasPending(entry.jamId), false)
+  assert.equal(conversations.get("reconnect"), entry)
+  assert.equal(entry.busy, false)
+  assert.deepEqual(calls, { create: 1, send: 0, interrupt: 0, read: 0, upload: 0, stream: 2 })
+  const trace = events.filter(e => e.name === "bridge_delivery")
+  assert.deepEqual(trace.map(e => e.phase), ["queued", "offered", "dropped", "returned", "matched", "settled", "written"])
+  assert.equal(new Set(trace.map(e => e.host)).size, 1)
+  assert.match(trace[0].host, /^[0-9a-f]{8}$/)
+  assert.equal(new Set(trace.filter(e => e.phase !== "returned").map(e => e.call)).size, 1)
+  assert.ok(trace[0].call)
+  assert.notEqual(trace[1].request, trace[3].request)
+  assert.equal(trace[3].request, trace[4].request)
+  assert.notEqual(trace[2].connection, trace[6].connection)
+  assert.equal(trace[6].confirmed, null)
+  assert.doesNotMatch(JSON.stringify(trace), /echo replay|once|jam_ws|call_|demo|bash|invocationId/)
+})
+
+test("桥接观测：两实例临时编号独立，写入失败不记录成功", async t => {
+  const events = []
+  const logger = { event: (name, data) => { if (name === "bridge_delivery") events.push(data) } }
+  for (let i = 0; i < 2; i++) {
+    const { connect, post } = tunnelReplay(t, { logger })
+    const ws = await connect()
+    const finish = post(ws, 9)
+    ws.send = () => { throw new Error("offline") }
+    finish("confidential")
+  }
+  assert.equal(new Set(events.map(e => e.host)).size, 2)
+  assert.equal(events.filter(e => e.phase === "write_failed").length, 2)
+  assert.equal(events.some(e => e.phase === "written" || e.confirmed === true), false)
+  assert.doesNotMatch(JSON.stringify(events), /confidential|echo replay|slow|bash/)
+})
+
+test("断线后结算旧 POST 不向新连接写入任何帧，结果仍能查询", async (t) => {
+  const { hub, connect, post, events } = tunnelReplay(t)
+  const first = await connect()
+  const settle = post(first, 770)
+  first.close(1006)
+  const second = await connect()
+  settle("late")
+  assert.deepEqual(responseFrames(second).filter((frame) => frame.type === "response").map((frame) => frame.streamId), [])
+  assert.equal(second.sent.length, 0)
+  assert.equal(first.sent.length, 0)
+  assert.equal(events.filter((event) => event.name === "device_response_dropped" && event.streamId === 770).length, 1)
+  query(second, 2)
+  assert.equal(takeResult(second, 2).stdout, "late")
+  assert.equal(hub.flushHeld("slow").length, 0)
+})
+
+test("重连只响应新 GET，同号旧 GET 和 POST 均解绑，重复查询命中缓存", async (t) => {
+  const { hub, connect, post } = tunnelReplay(t)
+  const first = await connect()
+  const settle = post(first, 770)
+  query(first, 2)
+  const pending = hub.pendingFor("slow")[0]
+  assert.equal(pending.waiters.length, 1)
+  first.close(1006)
+  const second = await connect()
+  query(second, 2)
+  assert.equal(pending.waiters.length, 1)
+  assert.equal(pending.respond, undefined)
+  assert.equal(second.sent.length, 0)
+  settle("once")
+  const result = takeResult(second, 2)
+  assert.equal(result.stdout, "once")
+  query(second, 3)
+  assert.deepEqual(takeResult(second, 3), result)
+  assert.equal(first.sent.length, 0)
+  assert.equal(hub.flushHeld("slow").length, 0)
+})
+
+test("新连接复用同号 POST，旧回调不能写入或结束新流", async (t) => {
+  const { hub, connect, post } = tunnelReplay(t)
+  const first = await connect()
+  const old = post(first, 770)
+  const late = hub.pendingFor("slow")[0].respond
+  first.close(1006)
+  const second = await connect()
+  const current = post(second, 770, "fast")
+  old("old")
+  late({ status: "failed" })
+  assert.equal(second.sent.length, 0)
+  const repeat = hub.pendingFor("fast")[0].respond
+  current("new")
+  repeat({ status: "failed" })
+  assert.equal(takeResult(second, 770).stdout, "new")
+})
+
+test("共用设备的两个 jam 重连后反序回传，慢工具保持挂起且没有重复交付", async (t) => {
+  const { hub, connect, post } = tunnelReplay(t)
+  const first = await connect()
+  const slow = post(first, 770)
+  const fast = post(first, 771, "fast")
+  first.close(1006)
+  const second = await connect()
+  query(second, 2)
+  query(second, 3, "fast")
+  fast("first")
+  assert.equal(takeResult(second, 3).stdout, "first")
+  assert.equal(hub.pendingFor("slow").length, 1)
+  slow("second")
+  assert.equal(takeResult(second, 2).stdout, "second")
+  for (const jam of ["slow", "fast"]) assert.equal(hub.flushHeld(jam).length, 0)
+})
+
+test("连接替换释放全部半包和计时器，旧 close 与迟到数据不影响同号新流", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const { device, connect } = tunnelReplay(t)
+  const first = await connect()
+  const open = (ws, streamId) => ws.message(JSON.stringify({ type: "open", streamId, path: "/v1/invocations" }))
+  for (let i = 1; i <= 16; i++) open(first, i)
+  first.message(Buffer.from([0, 0, 0, 1, 123]))
+  const old = device.streams.get(1)
+  assert.equal(old.bytes, 1)
+  t.mock.timers.tick(30_000)
+  first.readyState = 2 // 旧连接已在关闭中，close 事件可能晚于新连接。
+  const second = await connect()
+  assert.equal(device.streams.size, 0)
+  assert.equal(old.timer, null)
+  open(second, 1)
+  first.close(1006)
+  first.message(Buffer.from([0, 0, 0, 1, 125]))
+  t.mock.timers.tick(30_000)
+  assert.equal(device.streams.get(1).bytes, 0)
+  assert.equal(second.sent.length, 0)
+  t.mock.timers.tick(30_000)
+  assert.equal(device.streams.size, 0)
+  assert.deepEqual(responseFrames(second).map((frame) => frame.type), ["response", "data", "close"])
+  assert.equal(JSON.parse(responseFrames(second)[1].body).error.code, "MachineServer.Timeout")
+})
+
+test("旧异步处理失败时不回写，新连接同号流仍可响应", async (t) => {
+  const { device, connect } = tunnelReplay(t)
+  const first = await connect()
+  const failure = Promise.withResolvers()
+  t.mock.method(device, "handleStream", () => failure.promise, { times: 1 })
+  query(first, 7)
+  first.close(1006)
+  const second = await connect()
+  second.message(JSON.stringify({ type: "open", streamId: 7, method: "GET", path: "/v1/invocations/missing" }))
+  failure.reject(new Error("delayed failure"))
+  await Promise.resolve()
+  assert.equal(second.sent.length, 0)
+  second.message(JSON.stringify({ type: "close", streamId: 7 }))
+  assert.deepEqual(responseFrames(second).map((frame) => frame.type), ["response", "data", "close"])
+  assert.equal(responseFrames(second)[0].status, 404)
+})
+
+test("发送中断立即停止分帧，后续帧不能转发，完整多字节结果可查询", async (t) => {
+  const { connect, post } = tunnelReplay(t)
+  const first = await connect()
+  const settle = post(first, 8)
+  const send = first.send.bind(first)
+  let next
+  first.send = (frame) => {
+    send(frame)
+    if (Buffer.isBuffer(frame)) {
+      first.close(1006)
+      next = connect()
+    }
+  }
+  const large = "回传".repeat(36_000)
+  settle(large)
+  const second = await next
+  assert.deepEqual(responseFrames(first).map((frame) => frame.type), ["response", "data"])
+  assert.equal(second.sent.length, 0)
+  query(second, 9)
+  assert.equal(takeResult(second, 9).stdout, large)
+})
+
+test("本地写入失败即停，不补发关闭帧，结果仍可再次查询", async (t) => {
+  const { events, connect, post } = tunnelReplay(t)
+  const ws = await connect()
+  const settle = post(ws, 10)
+  const send = ws.send.bind(ws)
+  let attempts = 0
+  ws.send = (frame) => {
+    if (++attempts === 2) throw new Error("send failed")
+    send(frame)
+  }
+  const large = "x".repeat(150_000)
+  settle(large)
+  assert.equal(attempts, 2)
+  assert.deepEqual(responseFrames(ws).map((frame) => frame.type), ["response"])
+  assert.equal(events.filter((event) => event.name === "device_response_send_failed" && event.streamId === 10).length, 1)
+  ws.sent.length = 0
+  query(ws, 11)
+  assert.equal(takeResult(ws, 11).stdout, large)
+})
+
+function replayClock(t) {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1000 })
+  t.mock.method(Math, "random", () => 0)
+  return (ms) => t.mock.timers.tick(ms)
+}
+
+test("握手后未知流 4003 最多退避重连三次，稳定在线后恢复预算", async (t) => {
+  const tick = replayClock(t)
+  const { device, connect, events } = tunnelReplay(t)
+  let ws = await connect()
+  const disconnect = () => ws.close(4003, "Response on unknown stream: 770")
+  for (const delay of [100, 200, 400]) {
+    const count = FakeWebSocket.instances.length
+    disconnect()
+    assert.equal(events.at(-1).reason, "unknown_stream")
+    assert.equal(events.at(-1).willReconnect, true)
+    tick(delay - 1)
+    assert.equal(FakeWebSocket.instances.length, count)
+    tick(1)
+    assert.equal(FakeWebSocket.instances.length, count + 1)
+    ws = await connect()
+  }
+  disconnect()
+  assert.equal(events.at(-1).willReconnect, false)
+  tick(60_000)
+  assert.equal(FakeWebSocket.instances.length, 4)
+  ws = await connect()
+  tick(60_000)
+  disconnect()
+  tick(100)
+  assert.equal(FakeWebSocket.instances.length, 6)
+  await connect()
+  assert.equal(device.ready, true)
+})
+
+test("未知流触发的自动重连若一直握手失败也受同一预算限制", async (t) => {
+  const tick = replayClock(t)
+  const { connect } = tunnelReplay(t)
+  const ws = await connect()
+  ws.close(4003, "Response on unknown stream: 770")
+  for (const delay of [100, 200, 400]) {
+    const count = FakeWebSocket.instances.length
+    tick(delay)
+    assert.equal(FakeWebSocket.instances.length, count + 1)
+    FakeWebSocket.instances.at(-1).close(1006)
+    await new Promise(setImmediate)
+  }
+  tick(60_000)
+  assert.equal(FakeWebSocket.instances.length, 4)
+})
+
+test("明确拒绝、含糊的 4003 和握手前未知流均不启动自动重连", async (t) => {
+  const tick = replayClock(t)
+  const { device, connect, events } = tunnelReplay(t)
+  for (const [code, reason] of [[4003, "forbidden"], [4003, ""], [4003, "Response on unknown stream: 770 extra"], [4403, "Response on unknown stream: 770"]]) {
+    const ws = await connect()
+    const count = FakeWebSocket.instances.length
+    ws.close(code, reason)
+    assert.equal(events.at(-1).willReconnect, false)
+    tick(60_000)
+    assert.equal(FakeWebSocket.instances.length, count)
+  }
+  const pending = device.ensure()
+  FakeWebSocket.instances.at(-1).close(4003, "Response on unknown stream: 770")
+  await assert.rejects(pending, { code: "device_connect_failed" })
+  tick(60_000)
+  assert.equal(FakeWebSocket.instances.length, 5)
+})
+
+test("握手阶段无法分类的 4003 保留一次账号探测，运行时不再重试或误判为配对失效", async (t) => {
+  FakeWebSocket.instances = []
+  let probes = 0
+  let retries = 0
+  class ClosingSocket extends FakeWebSocket {
+    constructor(...args) {
+      super(...args)
+      queueMicrotask(() => this.close(4003))
+    }
+  }
+  const runtime = new HeadlessDeviceRuntime({
+    WebSocketImpl: ClosingSocket, hardware: {}, env: {},
+    clock: { sleep: async () => { retries++ } },
+  })
+  t.after(() => runtime.close())
+  await assert.rejects(runtime.connect({}, undefined, async () => { probes++ }), { code: "device_connect_failed" })
+  assert.equal(probes, 1)
+  assert.equal(retries, 0)
+  assert.equal(FakeWebSocket.instances.length, 1)
+})
+
+test("收到配置后同一轮事件中立刻被拒绝，不误报在线或继续自动重连", async (t) => {
+  const tick = replayClock(t)
+  const { device, connect } = tunnelReplay(t)
+  const first = await connect()
+  first.close(1006)
+  tick(100)
+  const second = FakeWebSocket.instances.at(-1)
+  second.open()
+  second.message(JSON.stringify({ type: "session-config" }))
+  second.close(4003, "forbidden")
+  await new Promise(setImmediate)
+  assert.equal(device.ready, false)
+  tick(60_000)
+  assert.equal(FakeWebSocket.instances.length, 2)
+})
+
+for (const long of [false, true]) {
+  test("1006 自动重连：" + (long ? "跨静默宽限" : "短断线") + " 旧响应不写入新流，合法查询取回一次结算", async t => {
+    const tick = replayClock(t)
+    const { hub, device, connect, post, submit, events } = tunnelReplay(t)
+    device.reconnectBaseMs = 2000
+    const first = await connect()
+    const settle = post(first, 770)
+    first.close(1006)
+    assert.equal(events.at(-1).reason, "disconnected")
+    const delays = long ? [2000, 4000, 8000, 16000, 30000] : [2000]
+    for (const [index, delay] of delays.entries()) {
+      tick(delay - 1)
+      assert.equal(FakeWebSocket.instances.length, index + 1)
+      tick(1)
+      assert.equal(FakeWebSocket.instances.length, index + 2)
+      if (index < delays.length - 1) {
+        FakeWebSocket.instances.at(-1).close(1006)
+        await new Promise(setImmediate)
+      }
+    }
+    const live = await connect()
+    assert.equal(hub.pendingFor("slow").length, 1)
+    query(live, 2)
+    settle("once")
+    const answer = takeResult(live, 2)
+    assert.equal(answer.stdout, "once")
+    submit(live, 3)
+    assert.deepEqual(takeResult(live, 3), answer)
+    assert.equal(hub.flushHeld("slow").length, 0)
+    assert.equal(first.sent.length, 0)
+    assert.equal(hub.callSerial, 1)
+  })
+}
+
+test("1006 自动重连握手被拒绝后停止，主动关闭也会取消排队重连", async (t) => {
+  const tick = replayClock(t)
+  const { device, connect } = tunnelReplay(t)
+  const first = await connect()
+  first.close(1006)
+  tick(99)
+  assert.equal(FakeWebSocket.instances.length, 1)
+  tick(1)
+  assert.equal(FakeWebSocket.instances.length, 2)
+  FakeWebSocket.instances.at(-1).close(4003, "forbidden")
+  await new Promise(setImmediate)
+  tick(60_000)
+  assert.equal(FakeWebSocket.instances.length, 2)
+  const third = await connect()
+  third.close(1006)
+  device.close()
+  tick(60_000)
+  assert.equal(FakeWebSocket.instances.length, 3)
+})
+
+test("主动关闭只解绑本连接，保留待结算工具，不响应迟到帧或再建连", async (t) => {
+  const tick = replayClock(t)
+  const { device, hub, connect, post } = tunnelReplay(t)
+  const ws = await connect()
+  const settle = post(ws, 1)
+  query(ws, 2)
+  ws.message(JSON.stringify({ type: "open", streamId: 3 }))
+  device.close()
+  assert.equal(device.streams.size, 0)
+  assert.equal(device.responses.size, 0)
+  assert.equal(hub.pendingFor("slow")[0].waiters.length, 0)
+  settle("finished")
+  ws.close(1006)
+  tick(60_000)
+  await assert.rejects(device.ensure())
+  assert.equal(ws.sent.length, 0)
+  assert.equal(FakeWebSocket.instances.length, 1)
+})
+
+function lookup(ws, streamId, id, jam, cancel = false) {
+  ws.message(JSON.stringify({
+    type: "open", streamId, method: cancel ? "POST" : "GET",
+    path: `/v1/invocations/${id}${cancel ? "/cancel" : ""}`,
+    headers: jam ? { "x-capy-thread": jam } : {},
+  }))
+  ws.message(JSON.stringify({ type: "close", streamId }))
+}
+
+function takeStatus(ws, streamId, status) {
+  const frames = responseFrames(ws)
+  assert.deepEqual(frames.map((frame) => frame.streamId), [streamId, streamId, streamId])
+  assert.equal(frames[0].status, status)
+  assert.equal(frames.at(-1).type, "close")
+  ws.sent.length = 0
+  return JSON.parse(frames[1].body)
+}
+
+test("重连重发相同 POST 只交付一次，结算前后重发都取回原结果", async (t) => {
+  const { hub, connect, post, submit } = tunnelReplay(t)
+  const first = await connect()
+  const settle = post(first, 770)
+  first.close(1006)
+  const second = await connect()
+  submit(second, 2)
+  assert.equal(hub.flushHeld("slow").length, 0)
+  assert.equal(hub.pendingFor("slow").length, 1)
+  assert.equal(second.sent.length, 0)
+  settle("once")
+  const original = takeResult(second, 2)
+  assert.equal(original.stdout, "once")
+  submit(second, 3)
+  assert.deepEqual(takeResult(second, 3), original)
+  query(second, 4)
+  assert.deepEqual(takeResult(second, 4), original)
+  assert.equal(hub.flushHeld("slow").length, 0)
+  assert.equal(first.sent.length, 0)
+})
+
+test("并发重复 POST 和 GET 各回包一次，断线只移除原等待者", async (t) => {
+  const { hub, connect, post, submit } = tunnelReplay(t)
+  const first = await connect()
+  const settle = post(first, 1)
+  submit(first, 2)
+  query(first, 3)
+  const pending = hub.pendingFor("slow")[0]
+  assert.equal(pending.waiters.length, 2)
+  first.close(1006)
+  assert.equal(pending.waiters.length, 0)
+  const next = await connect()
+  submit(next, 4)
+  submit(next, 5)
+  query(next, 6)
+  settle("done")
+  assert.deepEqual(responseFrames(next).map((frame) => frame.streamId), [4, 4, 4, 5, 5, 5, 6, 6, 6])
+  assert.equal(hub.flushHeld("slow").length, 0)
+})
+
+test("跨宿主交接：原实例仍在线时新 GET 和 POST 不能接管，只有原桥能结算和回包", async t => {
+  const base = tempDir()
+  const invocationLedgerFile = join(base, "invocation-ledger.json")
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  const a = tunnelReplay(t, { invocationLedgerFile })
+  const old = await a.connect()
+  const settle = a.post(old, 1)
+  const b = tunnelReplay(t, { invocationLedgerFile })
+  const fresh = await b.connect()
+  for (const phase of [0, 1]) {
+    lookup(fresh, 2, "slow", "slow")
+    assert.equal(takeEnvelope(fresh, 2).error.code, "MachineServer.ResultUnavailable")
+    b.submit(fresh, 3)
+    assert.equal(takeEnvelope(fresh, 3).error.code, "MachineServer.ResultUnavailable")
+    assert.equal(b.hub.flushHeld("slow").length, 0)
+    if (phase === 0) {
+      settle("completed-on-original")
+      assert.equal(takeResult(old, 1).stdout, "completed-on-original")
+      assert.equal(fresh.sent.length, 0)
+    }
+  }
+  query(old, 4)
+  assert.equal(takeResult(old, 4).stdout, "completed-on-original")
+  assert.deepEqual([a.hub.callSerial, b.hub.callSerial], [1, 0])
+})
+
+test("重启后只凭调用摘要阻止同号重放，迟到结果不写入新连接且新编号仍可执行", async (t) => {
+  const base = tempDir()
+  const ledgerFile = join(base, "invocation-ledger.json")
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+
+  const first = tunnelReplay(t, { invocationLedgerFile: ledgerFile })
+  const oldWs = await first.connect()
+  const late = first.post(oldWs, 1)
+  first.device.close()
+  const ledgerText = readFileSync(ledgerFile, "utf8")
+  assert.equal(ledgerText.includes("echo replay"), false)
+  assert.equal(ledgerText.includes("slow"), false)
+
+  const second = tunnelReplay(t, { invocationLedgerFile: ledgerFile })
+  const newWs = await second.connect()
+  second.submit(newWs, 2)
+  const replay = takeEnvelope(newWs, 2)
+  assert.equal(replay.error.code, "MachineServer.ResultUnavailable")
+  assert.equal(second.hub.flushHeld("slow").length, 0)
+
+  late("late-result")
+  assert.equal(newWs.sent.length, 0)
+  query(newWs, 3)
+  assert.equal(takeEnvelope(newWs, 3).error.code, "MachineServer.ResultUnavailable")
+
+  second.submit(newWs, 5, "slow", { params: { command: "echo changed" } })
+  assert.equal(takeStatus(newWs, 5, 409).error, "invocation identity conflict")
+
+  second.submit(newWs, 4, "slow", { invocationId: "new-call" })
+  const calls = second.hub.flushHeld("slow")
+  assert.equal(calls.length, 1)
+  assert.equal(second.hub.settle("slow", calls[0].id, { content: "new-result" }), true)
+  const fresh = takeEnvelope(newWs, 4)
+  assert.equal(fresh.result?.stdout ?? fresh.stdout, "new-result")
+})
+
+test("旧进程的迟到结算不能改写过期后重新占用的同号防重记录", (t) => {
+  const base = tempDir()
+  const ledgerFile = join(base, "invocation-ledger.json")
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  let now = 0
+  const options = { now: () => now, resultTtlMs: 1000, invocationLedgerFile: ledgerFile }
+  const oldRegistry = new InvocationRegistry(options)
+  const oldClaim = oldRegistry.begin("jam", {
+    scope: "scope", invocationId: "same-id", handler: "write", params: { value: "old" }, respond: () => {}
+  })
+  assert.ok(oldClaim.entry)
+
+  now = 1001
+  const newRegistry = new InvocationRegistry(options)
+  const newClaim = newRegistry.begin("jam", {
+    scope: "scope", invocationId: "same-id", handler: "write", params: { value: "new" }, respond: () => {}
+  })
+  assert.ok(newClaim.entry)
+  oldRegistry.complete(oldClaim.entry, { status: "succeeded", result: { value: "late" } })
+  const afterLate = JSON.parse(readFileSync(ledgerFile, "utf8"))
+  assert.equal(afterLate.records.length, 1)
+  assert.equal(afterLate.records[0].state, "pending")
+  assert.equal(newRegistry.complete(newClaim.entry, { status: "succeeded", result: { value: "new" } }), true)
+})
+
+test("防重文件不可写时保留当前进程内存记录并只告警一次", (t) => {
+  const base = tempDir()
+  const blockedFile = join(base, "ledger-directory")
+  mkdirSync(blockedFile)
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  let warnings = 0
+  const registry = new InvocationRegistry({ invocationLedgerFile: blockedFile, onWarn: () => warnings += 1 })
+  const first = registry.begin("jam", {
+    scope: "scope", invocationId: "same-id", handler: "write", params: { value: "one" }, respond: () => {}
+  })
+  assert.ok(first.entry)
+  const duplicate = registry.begin("jam", {
+    scope: "scope", invocationId: "same-id", handler: "write", params: { value: "one" }, respond: () => {}
+  })
+  assert.equal(duplicate.entry, undefined)
+  assert.equal(duplicate.held, true)
+  assert.equal(warnings, 1)
+})
+
+test("另一个进程持有防重锁时安全返回结果未知，不开始新的工具调用", (t) => {
+  const base = tempDir()
+  const ledgerFile = join(base, "invocation-ledger.json")
+  const lockFile = `${ledgerFile}.lock`
+  writeFileSync(lockFile, "")
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  let response
+  const registry = new InvocationRegistry({ invocationLedgerFile: ledgerFile })
+  const claim = registry.begin("jam", {
+    scope: "scope", invocationId: "same-id", handler: "write", params: { value: "one" },
+    respond: (envelope) => { response = envelope }
+  })
+  assert.equal(claim.held, true)
+  assert.equal(claim.cached, true)
+  assert.equal(response.error.code, "MachineServer.ResultUnavailable")
+  assert.equal(registry.pending.size, 0)
+})
+
+test("超过 30 秒的遗留防重锁可以回收并建立调用记录", (t) => {
+  const base = tempDir()
+  const ledgerFile = join(base, "invocation-ledger.json")
+  const lockFile = `${ledgerFile}.lock`
+  writeFileSync(lockFile, "")
+  utimesSync(lockFile, new Date(0), new Date(0))
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  const registry = new InvocationRegistry({ invocationLedgerFile: ledgerFile })
+  const claim = registry.begin("jam", {
+    scope: "scope", invocationId: "same-id", handler: "write", params: { value: "one" }, respond: () => {}
+  })
+  assert.ok(claim.entry)
+  assert.equal(registry.pending.size, 1)
+})
+
+test("在途和缓存的同号异参或异 handler 均冲突，不覆盖原结果", async (t) => {
+  const { hub, connect, post, submit } = tunnelReplay(t)
+  const ws = await connect()
+  const settle = post(ws, 1)
+  submit(ws, 2, "slow", { params: { command: "echo different" } })
+  takeStatus(ws, 2, 409)
+  settle("original")
+  assert.equal(takeResult(ws, 1).stdout, "original")
+  submit(ws, 3, "slow", { handler: "read", params: { path: "unused" } })
+  takeStatus(ws, 3, 409)
+  query(ws, 4)
+  assert.equal(takeResult(ws, 4).stdout, "original")
+  assert.equal(hub.flushHeld("slow").length, 0)
+})
+
+test("不同 jam 可有同号调用，未指定 jam 的歧义查询和取消均拒绝", async (t) => {
+  const { hub, connect, submit } = tunnelReplay(t)
+  const ws = await connect()
+  submit(ws, 1)
+  submit(ws, 2, "fast", { invocationId: "slow" })
+  const [slow] = hub.flushHeld("slow")
+  const [fast] = hub.flushHeld("fast")
+  assert.notEqual(slow.id, fast.id)
+  lookup(ws, 3, "slow")
+  takeStatus(ws, 3, 409)
+  lookup(ws, 4, "slow", "", true)
+  takeStatus(ws, 4, 409)
+  lookup(ws, 5, "slow", "other")
+  takeStatus(ws, 5, 404)
+  assert.equal(hub.settle("slow", slow.id, { content: "left" }), true)
+  assert.equal(takeResult(ws, 1).stdout, "left")
+  lookup(ws, 6, "slow")
+  takeStatus(ws, 6, 409)
+  assert.equal(hub.settle("fast", fast.id, { content: "right" }), true)
+  assert.equal(takeResult(ws, 2).stdout, "right")
+  for (const [jam, value] of [["slow", "left"], ["fast", "right"]]) {
+    lookup(ws, 7, "slow", jam)
+    assert.equal(takeResult(ws, 7).stdout, value)
+  }
+})
+
+test("两个设备实例共享摘要时，无 jam 的同号查询和取消不会误选本地挂起调用", async (t) => {
+  const base = tempDir()
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  const options = { invocationLedgerFile: join(base, "invocation-ledger.json") }
+  const left = tunnelReplay(t, options)
+  const first = await left.connect()
+  const settle = left.post(first, 1)
+  const right = tunnelReplay(t, options)
+  const second = await right.connect()
+  right.submit(second, 2, "fast", { invocationId: "slow" })
+  const [fast] = right.hub.flushHeld("fast")
+  for (const ws of [first, second]) {
+    lookup(ws, 3, "slow")
+    takeStatus(ws, 3, 409)
+    lookup(ws, 4, "slow", "", true)
+    takeStatus(ws, 4, 409)
+  }
+  assert.equal(left.hub.hasPending("slow"), true)
+  assert.equal(right.hub.hasPending("fast"), true)
+  settle("left")
+  assert.equal(takeResult(first, 1).stdout, "left")
+  assert.equal(right.hub.settle("fast", fast.id, { content: "right" }), true)
+  assert.equal(takeResult(second, 2).stdout, "right")
+  lookup(first, 5, "slow", "slow")
+  assert.equal(takeResult(first, 5).stdout, "left")
+  lookup(first, 6, "slow", "fast")
+  assert.equal(takeEnvelope(first, 6).error.code, "MachineServer.ResultUnavailable")
+  lookup(second, 7, "slow")
+  takeStatus(second, 7, 409)
+})
+
+test("取消尚未交付的调用会清除批次，回传和重复 POST 不再执行", async (t) => {
+  const { hub, connect, submit } = tunnelReplay(t)
+  const ws = await connect()
+  submit(ws, 1)
+  const [{ callId }] = hub.pendingFor("slow")
+  submit(ws, 2)
+  lookup(ws, 3, "slow", "slow", true)
+  assert.deepEqual(responseFrames(ws).map((frame) => frame.streamId), [1, 1, 1, 2, 2, 2, 3, 3, 3])
+  assert.equal(JSON.parse(responseFrames(ws)[7].body).status, "cancelled")
+  ws.sent.length = 0
+  assert.equal(hub.flushHeld("slow").length, 0)
+  assert.equal(hub.settle("slow", callId, { content: "late" }), false)
+  submit(ws, 4)
+  assert.equal(takeResult(ws, 4).isError, true)
+  assert.equal(hub.hasPending("slow"), false)
+})
+
+test("本地直执行的写入和编辑在重发时不重复修改文件", async (t) => {
+  const { device, hub, connect, submit } = tunnelReplay(t)
+  const base = tempDir()
+  const file = join(base, "replay.txt")
+  t.after(() => {
+    rmSync(file, { force: true })
+    rmdirSync(base)
+  })
+  device.worktreeBase = base
+  device.defaultRoot = base
+  device.bindWorkspace("local", base)
+  const ws = await connect()
+  const write = { invocationId: "write", handler: "write", params: { path: file, content: "start" } }
+  submit(ws, 1, "local", write)
+  submit(ws, 2, "local", write)
+  await new Promise(setImmediate)
+  assert.deepEqual(responseFrames(ws).map((f) => f.streamId), [1, 1, 1, 2, 2, 2])
+  assert.equal(JSON.parse(responseFrames(ws)[1].body).status, "succeeded")
+  ws.sent.length = 0
+  const edit = { invocationId: "edit", handler: "edit", params: { path: file, oldString: "start", newString: "changed" } }
+  submit(ws, 3, "local", edit)
+  await new Promise(setImmediate)
+  assert.equal(takeResult(ws, 3).replacements, 1)
+  assert.equal(readFileSync(file, "utf8"), "changed")
+  submit(ws, 4, "local", write)
+  assert.equal(takeResult(ws, 4).kind, "write")
+  assert.equal(readFileSync(file, "utf8"), "changed")
+  writeFileSync(file, "start")
+  submit(ws, 5, "local", edit)
+  assert.equal(takeResult(ws, 5).replacements, 1)
+  assert.equal(readFileSync(file, "utf8"), "start")
+  assert.equal(hub.invocations.pending.size, 0)
+})
+
 function tempDir() {
   return mkdtempSync(join(tmpdir(), "magpie-capy-test-"))
 }
+
+const spoolJam = "jam_demo"
+const spoolPath = "~/.capy/tool-outputs/jam_demo:call_one.log"
+const spoolText = "第一行\r\n" + "🌊".repeat(22000) + "\r\n最后一行\n"
+const spoolSha = text => createHash("sha256").update(text).digest("hex")
+
+async function spoolTunnel(t, options = {}) {
+  const base = tempDir()
+  const root = join(base, ".capy", "worktrees", spoolJam)
+  const project = join(base, "project")
+  mkdirSync(project)
+  mkdirSync(root, { recursive: true })
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  const tunnel = tunnelReplay(t, {
+    accountKey: "offline-account", owner: { orgId: "offline-org", deviceId: "offline-device" }, ...options,
+  })
+  const { device, hub, connect, submit } = tunnel
+  device.worktreeBase = base
+  device.defaultRoot = root
+  device.bindWorkspace(spoolJam, root)
+  const clientTools = parseClientTools(["bash", "write", "read", "edit", "apply_patch"].map(name => ({ name })))
+  hub.register(spoolJam, { clientTools, clientRoot: project })
+  t.after(() => hub.unregister(spoolJam))
+  let ws = await connect()
+  let stream = 0
+  function send(handler, params, invocationId = "operation-" + (stream + 1)) {
+    submit(ws, ++stream, spoolJam, { handler, params, invocationId })
+    return stream
+  }
+  async function result(...args) {
+    const id = send(...args)
+    await new Promise(setImmediate)
+    assert.equal(hub.flushHeld(spoolJam).length, 0, "内部输出不应再次交给客户端")
+    return takeEnvelope(ws, id)
+  }
+  function source(content = spoolText, invocationId = "jam_demo:call_one") {
+    const id = send("bash", { command: "echo synthetic" }, invocationId)
+    const [call] = hub.flushHeld(spoolJam)
+    assert.equal(call.name, "bash")
+    assert.equal(hub.settle(spoolJam, call.id, { content }), true)
+    assert.equal(takeResult(ws, id).stdout, content)
+    return call.id
+  }
+  async function reconnect() {
+    ws.close(1006)
+    ws = await connect()
+  }
+  return { ...tunnel, root, project, clientTools, send, result, source, reconnect, socket: () => ws }
+}
+
+test("tool-outputs 桥接：已结算长输出不写入项目，重连后按行及原始字节读回", async t => {
+  const { source, result, reconnect, project, root, hub, events } = await spoolTunnel(t)
+  source()
+  const params = { path: spoolPath, content: spoolText }
+  const saved = await result("write", params, "save")
+  assert.deepEqual(saved, { status: "succeeded", result: {
+    kind: "write", path: spoolPath, bytes: Buffer.byteLength(spoolText), sha256: spoolSha(spoolText), isError: false,
+  } })
+  await reconnect()
+  assert.deepEqual(await result("write", params, "save"), saved)
+  const expanded = join(root, spoolPath.replace(":", "_")).replaceAll("/", "\\")
+  const read = await result("read", { path: expanded, offset: 3, limit: 2 })
+  assert.deepEqual(read.result, { kind: "read", path: expanded, offset: 3, totalLines: 4, content: "最后一行\n", isError: false })
+  const full = await result("file_read", { path: spoolPath.replaceAll("/", "\\") })
+  assert.deepEqual(full.result.content, { text: spoolText })
+  assert.equal(full.result.sha, spoolSha(spoolText))
+  assert.equal(hub.invocations.pending.size, 0)
+  assert.deepEqual(readdirSync(project), [])
+  assert.deepEqual(readdirSync(root), [])
+  assert.doesNotMatch(JSON.stringify(events), /第一行|call_one|jam_demo|tool-outputs|echo synthetic/)
+})
+
+const indexedSpool = "~/.capy/tool-outputs/jam_demo:call_batch:1.log"
+const shellFooter = "\nCommand exited with code 0 in 0.0s."
+// 合成同样的行数、字节数和重复周期，不使用实际命令或输出。
+const repeatedBlock = Array.from({ length: 8 }, (_, i) => ("synthetic row " + i).padEnd(70, ".") + "\r\n").join("") + "\r\n"
+const repeatedStdout = "example\r\n\r\n" + repeatedBlock.repeat(86)
+
+test("tool-outputs 带序号的并行转存按完整编号隔离，保留成功状态行并可在重连后读回", async t => {
+  const { source, result, reconnect, hub, project, root } = await spoolTunnel(t)
+  source("second", "jam_demo:call_batch:2")
+  source(repeatedStdout, "jam_demo:call_batch:1")
+  const content = repeatedStdout + shellFooter
+  assert.equal(Buffer.byteLength(content), 49755)
+  const params = { path: indexedSpool, content }
+  const saved = await result("write", params, "indexed-save")
+  assert.equal(saved.result.bytes, Buffer.byteLength(content))
+  assert.equal(saved.result.sha256, spoolSha(content))
+  const sibling = indexedSpool.replace(":1.log", ":2.log")
+  assert.equal((await result("write", { path: sibling, content: "second" })).result.bytes, 6)
+  await reconnect()
+  assert.deepEqual(await result("write", params, "indexed-save"), saved)
+  assert.equal((await result("file_read", { path: indexedSpool })).result.content.text, content)
+  assert.equal((await result("read", { path: indexedSpool, offset: 778 })).result.content, shellFooter.slice(1))
+  assert.equal((await result("read", { path: sibling })).result.content, "second")
+  assert.equal(hub.invocations.pending.size, 0)
+  assert.deepEqual(readdirSync(project), [])
+  assert.deepEqual(readdirSync(root), [])
+})
+
+test("tool-outputs 命令成功状态行只用于核对，普通编号也按完整写入文本读回", async t => {
+  const { source, result, project } = await spoolTunnel(t)
+  source()
+  const content = spoolText + shellFooter
+  const write = await result("write", { path: spoolPath, content })
+  assert.equal(write.result.sha256, spoolSha(content))
+  assert.equal((await result("file_read", { path: spoolPath })).result.content.text, content)
+  assert.deepEqual(readdirSync(project), [])
+})
+
+test("tool-outputs 带序号的重复长输出无法核对编号时明确失败，不再次交付或伪造文件", async t => {
+  const trace = []
+  const { source, result, hub, project } = await spoolTunnel(t, {
+    logger: { event(name, fields) { if (name === "tool_output") trace.push(fields) } },
+  })
+  source(repeatedStdout, "other-origin")
+  const params = { path: indexedSpool, content: repeatedStdout + shellFooter }
+  const failed = await result("write", params, "repeat-save")
+  assert.equal(failed.status, "failed")
+  assert.equal(failed.error.code, "MachineServer.FileError")
+  assert.match(failed.error.message, /未写入/)
+  assert.deepEqual(await result("write", params, "repeat-save"), failed)
+  assert.equal(trace.length, 1)
+  assert.equal(trace[0].matched, false)
+  assert.equal(trace[0].reason, "unverified_repeat")
+  assert.doesNotMatch(JSON.stringify([trace, failed]), /jam_demo|call_batch|other-origin|synthetic row|tool-outputs/)
+  assert.equal(hub.invocations.outputs.files.size, 0)
+  assert.equal(hub.invocations.pending.size, 0)
+  assert.deepEqual(readdirSync(project), [])
+})
+
+test("tool-outputs 带序号转存不能按主编号、相似尾注、普通写入或任意重复文本认领", async t => {
+  const { source, send, hub, socket, project } = await spoolTunnel(t)
+  source("same", "jam_demo:call_batch")
+  source(repeatedStdout, "other-origin")
+  source("first", "jam_demo:call_batch:2")
+  const sibling = indexedSpool.replace(":1.log", ":2.log")
+  for (const [path, content] of [
+    [indexedSpool, "same"], [indexedSpool, "same" + shellFooter],
+    [indexedSpool, repeatedStdout], [indexedSpool, "different\n" + repeatedStdout + shellFooter],
+    [spoolPath, repeatedStdout + shellFooter], [join(project, indexedSpool), repeatedStdout + shellFooter],
+    [indexedSpool.replace(":1.log", ":1:2.log"), repeatedStdout + shellFooter],
+    [sibling, "first" + shellFooter + "\n"], [sibling, "first" + shellFooter.replace("0.0s", "1.0s")],
+    [sibling, "first" + shellFooter.replace("code 0", "code 1")],
+  ]) {
+    const id = send("write", { path, content })
+    const [write] = hub.flushHeld(spoolJam)
+    assert.equal(write?.name, "write")
+    hub.fail(spoolJam, write.id, "未执行")
+    takeEnvelope(socket(), id)
+  }
+  assert.equal(hub.invocations.outputs.files.size, 0)
+})
+
+test("tool-outputs 异号重复保护只看同设备同线程的成功命令，保留短输出和非重复输出", async t => {
+  const { source, send, hub, socket, device } = await spoolTunnel(t)
+  const fromOtherDevice = hub.hold(spoolJam, {
+    scope: "other-device", invocationId: "foreign", handler: "bash", params: { command: "echo test" },
+  })
+  hub.flushHeld(spoolJam)
+  hub.settle(spoolJam, fromOtherDevice.callId, { content: repeatedStdout })
+  const other = new Array(512).fill("line").join("\n")
+  const foreign = hub.invocations.begin("jam_other", { scope: device.invocationScope, invocationId: "foreign" }).entry
+  foreign.callId = "client"
+  hub.invocations.complete(foreign, { status: "succeeded", result: {
+    kind: "bash", stdout: other, exitCode: 0, isError: false, durationMs: 0, timedOut: false, stderr: "",
+  } })
+  const short = new Array(511).fill("row").join("\n")
+  const varied = Array.from({ length: 512 }, (_, i) => "line " + i).join("\n")
+  source(short, "short")
+  source(varied, "varied")
+  for (const text of [repeatedStdout, other, short, varied]) {
+    const id = send("write", { path: indexedSpool, content: text + shellFooter })
+    const [write] = hub.flushHeld(spoolJam)
+    assert.equal(write?.name, "write")
+    hub.fail(spoolJam, write.id, "未执行")
+    takeEnvelope(socket(), id)
+  }
+})
+
+test("tool-outputs 命令状态行不适用于读取结果，带序号与下划线原名不能串读", async t => {
+  const { source, send, result, socket, hub } = await spoolTunnel(t)
+  const readId = send("read", { path: "sample.txt" }, "jam_demo:call_batch:1")
+  const [read] = hub.flushHeld(spoolJam)
+  hub.settle(spoolJam, read.id, { content: repeatedStdout })
+  takeEnvelope(socket(), readId)
+  const id = send("write", { path: indexedSpool, content: repeatedStdout + shellFooter })
+  const [write] = hub.flushHeld(spoolJam)
+  assert.equal(write?.name, "write")
+  hub.fail(spoolJam, write.id, "未执行")
+  takeEnvelope(socket(), id)
+  const plain = indexedSpool.replaceAll(":", "_")
+  source("separate", "jam_demo:call_batch_1")
+  await result("write", { path: plain, content: "separate" })
+  await result("write", { path: indexedSpool, content: repeatedStdout })
+  assert.equal((await result("file_read", { path: indexedSpool })).result.content.text, repeatedStdout)
+  assert.equal((await result("file_read", { path: plain })).result.content.text, "separate")
+})
+
+test("tool-outputs 设备直执行：file_write 不建目录，保留摘要、冲突和分页语义", async t => {
+  const { hub, result, root, project } = await spoolTunnel(t)
+  hub.unregister(spoolJam)
+  writeFileSync(join(root, "source.txt"), spoolText)
+  assert.equal((await result("file_read", { path: "source.txt" }, "call_one")).result.sha, spoolSha(spoolText))
+  const path = spoolPath.replace(":", "_")
+  const saved = await result("file_write", { path, content: spoolText })
+  assert.deepEqual(saved.result, { kind: "written", sha: spoolSha(spoolText), bytes: Buffer.byteLength(spoolText), isError: false })
+  assert.deepEqual(readdirSync(root), ["source.txt"])
+  const conflict = await result("file_write", { path, content: "changed", baseSha: "stale" })
+  assert.deepEqual(conflict.result, { kind: "conflict", currentSha: saved.result.sha, isError: false })
+  const read = await result("read", { path: spoolPath, offset: 2, limit: 1, maxChars: 200 })
+  assert.equal(read.result.content, "🌊".repeat(200) + "... (line truncated to 200 chars)")
+  assert.equal((await result("file_write", { path, content: "changed", baseSha: saved.result.sha })).result.sha, spoolSha("changed"))
+  assert.equal((await result("file_read", { path: spoolPath })).result.content.text, "changed")
+  assert.deepEqual(readdirSync(project), [])
+  assert.deepEqual(readdirSync(root), ["source.txt"])
+})
+
+test("tool-outputs 对照：同名伪装、未核对输出、任意绝对路径、重定向和补丁仍需客户端执行", async t => {
+  const { hub, send, source, socket, project, root } = await spoolTunnel(t)
+  source()
+  for (const [handler, params] of [
+    ...["notes.log", spoolPath.replace("jam_demo", "jam_other"), spoolPath.replace("call_one", "call_unknown"),
+      "sub/" + spoolPath, "../" + spoolPath, "./" + spoolPath, join(project, spoolPath), join(root + "_copy", spoolPath),
+      spoolPath.replace("call_one", "call_one/../call_one"), spoolPath + ".txt",
+    ].map(path => ["write", { path, content: spoolText }]),
+    ["write", { path: spoolPath, content: "user log" }],
+    ["bash", { command: "echo demo > " + spoolPath }],
+    ["apply_patch", { patch: "*** Begin Patch\n*** Add File: " + spoolPath + "\n+x\n*** End Patch" }],
+  ]) {
+    const id = send(handler, params)
+    const [call] = hub.flushHeld(spoolJam)
+    assert.equal(call?.name, handler)
+    const args = JSON.parse(call.arguments)
+    if (handler === "bash") assert.equal(args.command, params.command)
+    if (handler === "apply_patch") assert.match(args.patch, /Add File: .*tool-outputs/)
+    if (params.content === "user log")
+      assert.equal(args.path, join(project, process.platform === "win32" ? spoolPath.replace(":", "_") : spoolPath))
+    hub.fail(spoolJam, call.id, "未执行")
+    assert.equal(takeResult(socket(), id).kind, "failure")
+  }
+  assert.deepEqual(readdirSync(project), [])
+})
+
+test("tool-outputs 已确认文件仅在内存中编辑，条件写入冲突不会覆盖，重复 POST 和 GET 不重做", async t => {
+  const { result, source, socket, send, project } = await spoolTunnel(t)
+  source()
+  const path = spoolPath
+  const first = await result("file_write", { path, content: spoolText, baseSha: "stale" })
+  assert.deepEqual(first.result, { kind: "conflict", currentSha: null, isError: false })
+  const saved = await result("file_write", { path, content: spoolText })
+  const edit = { path, oldString: "第一行", newString: "第壹行" }
+  const changed = await result("edit", edit, "edit")
+  assert.equal(changed.result.replacements, 1)
+  assert.deepEqual(await result("edit", edit, "edit"), changed)
+  const conflict = await result("file_write", { path, content: "changed", baseSha: saved.result.sha })
+  assert.deepEqual(conflict.result, { kind: "conflict", currentSha: spoolSha(spoolText.replace("一", "壹")), isError: false })
+  const id = send("edit", { ...edit, newString: "另一行" }, "edit")
+  assert.equal(takeStatus(socket(), id, 409).error, "invocation identity conflict")
+  lookup(socket(), 50, "edit", spoolJam)
+  assert.deepEqual(takeEnvelope(socket(), 50), changed)
+  lookup(socket(), 51, "edit", spoolJam, true)
+  takeStatus(socket(), 51, 409)
+  assert.equal((await result("read", { path, limit: 1 })).result.content, "第壹行")
+  assert.deepEqual(readdirSync(project), [])
+})
+
+test("tool-outputs 权限：拒绝无声明、工具限制、必填参数缺失及设备禁用，不消耗合法调用", async t => {
+  const { result, source, hub, device, clientTools } = await spoolTunnel(t)
+  source()
+  const params = { path: spoolPath, content: spoolText }
+  for (const changes of [
+    { clientTools: [] }, { toolChoice: "none" }, { toolChoice: { name: "bash" } },
+    { clientTools: [{ name: "write", parameters: { required: ["description"] } }] },
+  ]) {
+    hub.register(spoolJam, { clientTools, toolChoice: "auto", ...changes })
+    assert.equal((await result("write", params)).result.isError, true)
+  }
+  hub.register(spoolJam, { clientTools })
+  assert.equal((await result("write", params)).result.bytes, Buffer.byteLength(spoolText))
+  hub.register(spoolJam, { toolChoice: "none" })
+  assert.equal((await result("read", { path: spoolPath })).result.isError, true)
+  hub.unregister(spoolJam)
+  device.capability = "off"
+  assert.equal((await result("read", { path: spoolPath })).error.code, "MachineServer.Unavailable")
+  device.capability = "files"
+  device.nativeToolGuard = { reasonOf: () => "blocked" }
+  assert.equal((await result("file_read", { path: spoolPath })).error.code, "MachineServer.Unavailable")
+})
+
+test("tool-outputs 取消的调用、在途调用和其他设备或 jam 的结果不授权转存", async t => {
+  const { hub, source, send, socket, clientTools, device } = await spoolTunnel(t)
+  const params = { path: spoolPath, content: spoolText }
+  function ordinary(jam = spoolJam, path = spoolPath, scope = device.invocationScope) {
+    const held = hub.hold(jam, { scope, invocationId: "save-" + (++serial), handler: "write", params: { ...params, path } })
+    assert.ok(held.callId)
+    hub.flushHeld(jam)
+    hub.fail(jam, held.callId, "未执行")
+  }
+  let serial = 0
+  const stream = send("bash", { command: "echo synthetic" }, "call_one")
+  const [pending] = hub.flushHeld(spoolJam)
+  ordinary()
+  lookup(socket(), 99, "call_one", spoolJam, true)
+  assert.ok(responseFrames(socket()).some(frame => frame.streamId === stream))
+  socket().sent.length = 0
+  assert.equal(hub.settle(spoolJam, pending.id, { content: spoolText }), false)
+  ordinary()
+  source(spoolText, "call_two")
+  ordinary(spoolJam, spoolPath.replace("one", "two"), "another-device")
+  hub.register("jam_other", { clientTools })
+  ordinary("jam_other", spoolPath.replace("demo", "other").replace("one", "two"))
+  hub.unregister("jam_other")
+})
+
+test("tool-outputs 重启只识别已转存摘要，不把工作区旧文件或原工具当作缓存", async t => {
+  const base = tempDir()
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  const options = { invocationLedgerFile: join(base, "invocation-ledger.json") }
+  const first = await spoolTunnel(t, options)
+  first.source()
+  const params = { path: spoolPath, content: spoolText }
+  const saved = await first.result("write", params, "save")
+  assert.equal(saved.result.kind, "write")
+  first.device.close()
+  const second = await spoolTunnel(t, options)
+  const dir = join(second.project, "~", ".capy", "tool-outputs")
+  mkdirSync(dir, { recursive: true })
+  const old = join(dir, "jam_demo_call_one.log")
+  writeFileSync(old, "prior")
+  assert.equal((await second.result("write", params, "save")).error.code, "MachineServer.ResultUnavailable")
+  assert.equal((await second.result("read", { path: spoolPath })).error.code, "MachineServer.FileError")
+  assert.deepEqual((await second.result("file_read", { path: spoolPath })).result, { kind: "missing", isError: false })
+  assert.equal(readFileSync(old, "utf8"), "prior")
+  assert.deepEqual(readdirSync(base), ["invocation-ledger.json"])
+  assert.doesNotMatch(readFileSync(options.invocationLedgerFile, "utf8"), /jam_demo|call_one|tool-outputs|第一行|synthetic|prior/)
+})
+
+test("tool-outputs 空闲到期、读回续期与失败写入都不改变原调用的防重期限", async t => {
+  let now = 0
+  const { source, result, hub } = await spoolTunnel(t, { now: () => now, outputIdleMs: 1000, outputMaxBytes: 8 })
+  source("文件", "call_one")
+  const path = spoolPath
+  const saved = await result("write", { path, content: "文件" })
+  assert.equal(saved.result.bytes, 6)
+  now = 999
+  assert.equal((await result("read", { path })).result.content, "文件")
+  now = 1500
+  const oversized = await result("file_write", { path, baseSha: saved.result.sha256, content: "文件名" })
+  assert.equal(oversized.error.code, "MachineServer.FileError")
+  assert.equal((await result("file_read", { path })).result.content.text, "文件")
+  now = 2500
+  const missing = await result("read", { path })
+  assert.match(missing.error.message, /not-found.*不要盲目原样重试/)
+  assert.equal((await result("file_read", { path })).result.kind, "missing")
+  assert.equal(hub.invocations.outputs.bytes, 0)
+  assert.equal((await result("bash", { command: "echo synthetic" }, "call_one")).result.stdout, "文件")
+})
+
+for (const [limit, options] of [["字节", { outputMaxBytes: 12 }], ["条数", { outputMaxFiles: 2 }]]) {
+  test("tool-outputs 达到" + limit + "上限淘汰最久未访问的文件，读取已淘汰项明确缺失", async t => {
+    const { source, result, hub, project } = await spoolTunnel(t, options)
+    const path = i => spoolPath.replace("one", String(i))
+    for (let i = 1; i <= 3; ++i) {
+      const content = "🌊0" + i
+      source(content, "call_" + i)
+      if (i === 3) assert.equal((await result("read", { path: path(1) })).result.content, "🌊01")
+      assert.equal((await result("write", { path: path(i), content })).result.bytes, 6)
+    }
+    assert.equal((await result("file_read", { path: path(2) })).result.kind, "missing")
+    assert.equal((await result("read", { path: path(1) })).result.content, "🌊01")
+    assert.equal((await result("read", { path: path(3) })).result.content, "🌊03")
+    assert.equal(hub.invocations.outputs.bytes, 12)
+    assert.deepEqual(readdirSync(project), [])
+  })
+}
+
+test("tool-outputs 同 jam、同编号的并行设备在同一工具桥反序回填，互不串读", async t => {
+  const { hub, device } = await spoolTunnel(t)
+  const scopes = [device.invocationScope, "different-device"]
+  const pending = scopes.map(scope => hub.hold(spoolJam,
+    { scope, invocationId: "call_one", handler: "bash", params: { command: "echo synthetic" } }))
+  assert.equal(hub.flushHeld(spoolJam).length, 2)
+  function immediate(index, handler, params) {
+    let result
+    const call = hub.hold(spoolJam, { scope: scopes[index], handler, params, invocationId: handler, respond: env => { result = env.result } })
+    assert.equal(call.immediate, true)
+    return result
+  }
+  for (const i of [1, 0]) {
+    const content = "result" + i
+    assert.equal(hub.settle(spoolJam, pending[i].callId, { content }), true)
+    assert.equal(immediate(i, "write", { path: spoolPath, content }).kind, "write")
+  }
+  for (const i of [0, 1])
+    assert.equal(immediate(i, "read", { path: spoolPath }).content, "result" + i)
+  assert.equal(hub.flushHeld(spoolJam).length, 0)
+})
+
+test("tool-outputs 复用已过期的原调用编号时，新调用不能读到仍活跃的上一代输出", async t => {
+  let now = 0
+  const { source, result } = await spoolTunnel(t, { now: () => now, resultTtlMs: 1000 })
+  source("old", "call_one")
+  const path = spoolPath
+  await result("write", { path, content: "old" })
+  now = 900
+  assert.equal((await result("read", { path })).result.content, "old")
+  now = 1001
+  source("new", "call_one")
+  assert.equal((await result("file_read", { path })).result.kind, "missing")
+  assert.equal((await result("write", { path, content: "new" })).result.kind, "write")
+  assert.equal((await result("file_read", { path })).result.content.text, "new")
+})
+
+test("tool-outputs 以桥接 call ID 关联 MCP 文本，诊断不含原始标识、命令、输出或路径", async t => {
+  const trace = []
+  const { hub, send, socket, result, clientTools } = await spoolTunnel(t, {
+    logger: { event(name, fields) { if (name === "tool_output") trace.push(fields) } },
+  })
+  hub.register(spoolJam, { clientTools: [...clientTools, { name: "lookup" }] })
+  const id = send("mcp_call", { name: "lookup", arguments: {} }, "private-invocation")
+  const [call] = hub.flushHeld(spoolJam)
+  hub.settle(spoolJam, call.id, { content: spoolText })
+  takeEnvelope(socket(), id)
+  const path = spoolPath.replace("call_one", call.id)
+  await result("write", { path, content: spoolText })
+  assert.equal((await result("read", { file_path: path, limit: 1 })).result.content, "第一行")
+  assert.equal(trace.length, 2)
+  assert.equal(trace[0].bytes, Buffer.byteLength(spoolText))
+  assert.doesNotMatch(JSON.stringify(trace), /jam_demo|call_|lookup|private-invocation|tool-outputs|第一行|[\\/]/)
+})
+
+test("tool-outputs 新宿主复用编号后，旧实例不能用本机缓存覆盖新结果", async t => {
+  const base = tempDir()
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  let now = 0
+  const options = { invocationLedgerFile: join(base, "invocation-ledger.json"), now: () => now, resultTtlMs: 1000 }
+  const first = await spoolTunnel(t, options)
+  const path = spoolPath
+  first.source("old", "call_one")
+  await first.result("write", { path, content: "old" }, "save-old")
+  now = 1001
+  const second = await spoolTunnel(t, options)
+  second.source("new", "call_one")
+  assert.equal((await first.result("file_read", { path }, "read-old")).result.kind, "missing")
+  await second.result("write", { path, content: "new" }, "save-new")
+  assert.equal((await first.result("edit", { path, oldString: "old", newString: "bad" }, "late")).error.code, "MachineServer.FileError")
+  assert.equal((await second.result("file_read", { path }, "read-new")).result.content.text, "new")
+})
+
+test("tool-outputs 无账号归属、无调用编号、在途别名冲突或已失败的原工具均需保留客户端审批", async t => {
+  for (const reason of ["account", "id", "ambiguous", "failed"]) {
+    const { source, send, socket, hub } = await spoolTunnel(t, { accountKey: reason === "account" ? "" : "demo" })
+    const content = reason === "failed" ? "Error: synthetic" : "output"
+    source(content, "call_one")
+    if (reason === "ambiguous") {
+      send("bash", { command: "echo synthetic" }, "jam_demo:call_one")
+      hub.flushHeld(spoolJam)
+    }
+    const id = send("write", { path: spoolPath, content }, reason === "id" ? "" : "save")
+    const [write] = hub.flushHeld(spoolJam)
+    assert.equal(write?.name, "write", reason)
+    hub.fail(spoolJam, write.id, "未执行")
+    assert.equal(takeResult(socket(), id).isError, true)
+  }
+})
+
+test("tool-outputs 首次转存超限明确失败，后续读取不会误用工作区文件", async t => {
+  const { source, result, project, hub } = await spoolTunnel(t, { outputMaxBytes: 5 })
+  source("文件")
+  const path = spoolPath
+  assert.equal((await result("write", { path, content: "文件" })).error.code, "MachineServer.FileError")
+  assert.equal((await result("file_read", { path })).result.kind, "missing")
+  assert.deepEqual(readdirSync(project), [])
+  assert.equal(hub.invocations.outputs.bytes, 0)
+})
+
+test("tool-outputs 设备直执行：并行到达的编辑和读取不会因前次落盘摘要丢掉刚修改的正文", async t => {
+  const base = tempDir()
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  const { source, result, send, hub, socket, root } = await spoolTunnel(t, {
+    invocationLedgerFile: join(base, "invocation-ledger.json"),
+  })
+  const path = spoolPath
+  source("original")
+  await result("write", { path, content: "original" })
+  hub.unregister(spoolJam)
+  const edit = send("edit", { path, oldString: "original", newString: "changed" })
+  const read = send("file_read", { path })
+  await new Promise(setImmediate)
+  const frames = responseFrames(socket())
+  for (const id of [edit, read]) {
+    const matching = frames.filter(frame => frame.streamId === id)
+    assert.deepEqual(matching.map(frame => frame.type), ["response", "data", "close"])
+    const envelope = JSON.parse(matching[1].body)
+    if (id === edit) assert.equal(envelope.result.replacements, 1)
+    else assert.equal(envelope.result.content?.text, "changed")
+  }
+  assert.deepEqual(readdirSync(root), [])
+})
+
+test("tool-outputs 未命中分类只在同作用域核对，并能区分缺少原结果、编号不符和正文不符", async t => {
+  const trace = []
+  const { source, send, socket, hub } = await spoolTunnel(t, {
+    logger: { event(name, fields) { if (name === "tool_output") trace.push(fields) } },
+  })
+  for (const reason of ["no_source", "different_id", "different_text"]) {
+    if (reason === "different_id") source("body", "call_two")
+    if (reason === "different_text") source("another", "call_one")
+    const id = send("write", { path: spoolPath, content: "body" })
+    const [write] = hub.flushHeld(spoolJam)
+    assert.equal(write.name, "write")
+    hub.fail(spoolJam, write.id, "未执行")
+    takeEnvelope(socket(), id)
+    const event = trace.at(-1)
+    assert.equal(event.matched, false)
+    assert.equal(event.reason, reason)
+    assert.equal(event.route, "bridge")
+    assert.equal(event.host, hub.host)
+  }
+  assert.doesNotMatch(JSON.stringify(trace), /body|another|jam_demo|call_one|call_two|synthetic|tool-outputs/)
+})
+
+test("tool-outputs 区分无关调用、换行和编码变化，只有原编号及原文都相同才能读回", async t => {
+  const trace = []
+  const { source, send, result, socket, hub, project } = await spoolTunnel(t, {
+    logger: { event(name, fields) { if (name === "tool_output") trace.push(fields) } },
+  })
+  source("other", "call_other")
+  for (const [reason, content] of [
+    ["unrelated", spoolText], ["different_text", spoolText.replaceAll("\r\n", "\n")],
+    ["different_text", "\uFEFF" + spoolText], ["different_text", spoolText.trimEnd()],
+  ]) {
+    const id = send("write", { path: spoolPath, content })
+    const [write] = hub.flushHeld(spoolJam)
+    assert.equal(write.name, "write")
+    assert.equal(trace.at(-1).reason, reason)
+    hub.fail(spoolJam, write.id, "未执行")
+    takeEnvelope(socket(), id)
+    if (reason === "unrelated") source()
+  }
+  const stored = await result("write", { path: spoolPath, content: spoolText })
+  assert.equal(stored.result.bytes, Buffer.byteLength(spoolText))
+  assert.equal((await result("file_read", { path: spoolPath })).result.content.text, spoolText)
+  assert.deepEqual(readdirSync(project), [])
+})
+
+test("tool-outputs 真机 ULID 设备调用产生大输出时按同 jam 精确正文认领，不建项目目录且支持分页读回", async t => {
+  const trace = []
+  const { source, send, result, socket, hub, project } = await spoolTunnel(t, {
+    logger: { event(name, fields) { if (name === "tool_output") trace.push(fields) } },
+  })
+  const ulidId = "01MB2R5ZYQ69Y7894GJDBNAD2H"
+  const bigText = Array.from({ length: 120 }, (_, i) => `ROW ${i + 1}: synthetic_payload_padding_0123456789`).join("\n")
+  const transcript = bigText + "\nCommand exited with code 0 in 0.0s."
+  // 短文本 ULID 仍拒绝，避免小文本误撞。
+  source("short-body", "01MB2R5ZYQ69Y7894GJDBNAD2J")
+  const shortId = send("write", { path: spoolPath, content: "short-body\nCommand exited with code 0 in 0.0s." })
+  const [shortWrite] = hub.flushHeld(spoolJam)
+  assert.equal(shortWrite.name, "write")
+  assert.equal(trace.at(-1).matched, false)
+  assert.equal(trace.at(-1).reason, "different_id")
+  assert.equal(trace.at(-1).sourceShape, "ulid")
+  hub.fail(spoolJam, shortWrite.id, "未执行")
+  takeEnvelope(socket(), shortId)
+
+  // 同 jam 唯一 ULID 原调用 + >=4KiB 精确正文（含固定成功尾注）直接认领进内存并支持分页读回。
+  source(bigText, ulidId)
+  const stored = await result("write", { path: spoolPath, content: transcript })
+  assert.equal(stored.status, "succeeded")
+  assert.equal(stored.result.bytes, Buffer.byteLength(transcript))
+  assert.equal(trace.at(-1).matched, true)
+  const page = await result("read", { path: spoolPath, offset: 50, limit: 3 })
+  assert.equal(page.status, "succeeded")
+  assert.match(page.result.content, /ROW 50:/)
+  assert.match(page.result.content, /ROW 52:/)
+
+  // 真机 Windows 下模型回读日志时会把 ~ 展开为用户主目录绝对路径，也应从内存分页读回且不穿透客户端。
+  const expandedHomePath = join(homedir(), ".capy", "tool-outputs", `${spoolJam}_call_one.log`)
+  const homePage = await result("read", { file_path: expandedHomePath, offset: 60, limit: 2 })
+  assert.equal(homePage.status, "succeeded")
+  assert.match(homePage.result.content, /ROW 60:/)
+  assert.match(homePage.result.content, /ROW 61:/)
+  assert.equal(trace.at(-1).form, "home")
+  assert.equal(trace.at(-1).matched, true)
+
+  // 未转存的同主目录路径仍穿透到客户端，不误拦截。
+  const unknownHomeId = send("read", { file_path: join(homedir(), ".capy", "tool-outputs", `${spoolJam}_call_unknown.log`) })
+  const [unknownHomeCall] = hub.flushHeld(spoolJam)
+  assert.equal(unknownHomeCall?.name, "read")
+  hub.fail(spoolJam, unknownHomeCall.id, "未执行")
+  takeEnvelope(socket(), unknownHomeId)
+
+  // 同会话再次执行相同大输出命令产生第二条 ULID 记录时，仍按最新已结算源认领进内存。
+  const ulidId2 = "01MB2R5ZYQ69Y7894GJDBNAD2K"
+  const spoolPath2 = "~/.capy/tool-outputs/jam_demo:call_two.log"
+  source(bigText, ulidId2)
+  const stored2 = await result("write", { path: spoolPath2, content: transcript })
+  assert.equal(stored2.status, "succeeded")
+  assert.equal(trace.at(-1).matched, true)
+  assert.deepEqual(readdirSync(project), [])
+  assert.doesNotMatch(JSON.stringify(trace), /jam_demo|call_one|01MB2R5ZYQ69Y7894GJDBNAD2H|synthetic_payload|tool-outputs/)
+})
 
 test("机器工具能力：默认 files，full 显式开启，off 全部禁用", () => {
   assert.equal(machineCapabilityOf({}), "files")

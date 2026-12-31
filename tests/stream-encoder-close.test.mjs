@@ -2,8 +2,25 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { encodeChatStream } from "../src/capy/protocol/openai.mjs";
 import { encodeResponsesStream } from "../src/capy/protocol/responses.mjs";
+import { guardRegionRefusalStream } from "../src/capy/application/response-guards.mjs";
+import { sniffToolStream } from "../src/capy/application/tool-sniff.mjs";
+import { applyResponseOptions } from "../src/capy/application/request-options.mjs";
 
 const meta = { id: "chatcmpl-test", model: "m", created: 1 };
+
+test("提前停止经过文本限制、工具识别和地区检测，只关闭上游迭代器一次", async () => {
+  let returns = 0;
+  const source = {
+    [Symbol.asyncIterator]() { return this; },
+    async next() { return { done: false, value: { type: "delta", text: "result END" } }; },
+    async return() { returns++; return { done: true }; },
+  };
+  const stream = sniffToolStream(guardRegionRefusalStream(source), ["read"]);
+  const wrapped = applyResponseOptions(stream, { stopSequences: ["END"] });
+  const events = await Array.fromAsync(wrapped);
+  assert.deepEqual(events, [{ type: "delta", text: "result " }, { type: "done", finishReason: "stop" }]);
+  assert.equal(returns, 1);
+});
 
 test("encodeChatStream closes upstream iterator on done so ConversationRegistry.release runs", async () => {
   let closed = false;

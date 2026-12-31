@@ -1,0 +1,349 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { CapyError } from "../src/capy/domain/errors.mjs";
+import { hashDigests, hashMessages, messageDigestsOf } from "../src/capy/application/conversation.mjs";
+import { bridgeContextBlockReason, resolveToolTrackStrategy } from "../src/capy/application/legacy-tool-envelope.mjs";
+import { streamThreadTurn, withTurnLease } from "../src/capy/application/turn-stream.mjs";
+import { PromptToolBridge } from "../src/capy/application/tools.mjs";
+
+const tools = [{ type: "function", function: { name: "opaque_probe", parameters: { type: "object" } } }];
+const text = { type: "delta", text: "ok" };
+const done = { type: "done" };
+
+test("主轨只发送本轮约束和工作目录，声明与禁用文案均不含旧信封", () => {
+  const options = { realtime: {}, toolBridge: {}, toolsEnabled: true, tools: { instruction: assert.fail } };
+  const request = { tools, toolChoice: "required", responseDirective: " 回答问题 " };
+  const track = resolveToolTrackStrategy({ options, request, run: { clientWorkDir: " /demo " } });
+  assert.equal(track.nativeBridgePrimary, true);
+  assert.equal(track.toolInstruction, "");
+  assert.equal(track.toolHash, "");
+  assert.equal(track.promptInstruction, track.turnInstruction);
+  assert.match(track.promptInstruction, /tool_choice=required[\s\S]*回答问题[\s\S]*\/demo/u);
+  assert.doesNotMatch(track.promptInstruction, /opaque_probe|JSON|tool_calls/u);
+  for (const reason of [track.nativeToolBlockReason, bridgeContextBlockReason(options, track.clientTools, "")]) {
+    assert.match(reason, /opaque_probe/u);
+    assert.doesNotMatch(reason, /JSON|tool_calls|parameters|[{}]/u);
+  }
+  for (const request of [{}, { tools: [] }]) {
+    const next = resolveToolTrackStrategy({ options, request });
+    assert.deepEqual(next.delivery(false, true), { toolBridgeActive: true, nativeBridgeEvents: true });
+    assert.equal(next.promptInstruction, "");
+  }
+});
+
+for (const [mode, overrides] of [
+  ["关闭原生桥", { nativeBridgePrimary: false }],
+  ["关闭实时通道", { realtime: undefined }],
+]) {
+  test(mode + "才使用旧信封，工具表摘要不受本轮约束影响", () => {
+    const options = { toolBridge: {}, realtime: {}, toolsEnabled: true, tools: new PromptToolBridge(), ...overrides };
+    const request = { tools, toolChoice: "required", parallelToolCalls: false };
+    const track = resolveToolTrackStrategy({ options, request, run: { clientWorkDir: "/demo" } });
+    const expected = options.tools.instruction(tools, "required", false);
+    assert.equal(track.nativeBridgePrimary, false);
+    assert.equal(track.toolInstruction, expected);
+    assert.equal(track.toolHash, hashMessages([{ role: "system", content: expected }]));
+    assert.equal(track.toolHash, resolveToolTrackStrategy({ options, request }).toolHash);
+    assert.match(track.promptInstruction, /opaque_probe[\s\S]*tool_calls/u);
+    assert.match(track.nativeToolBlockReason, /JSON 信封/u);
+    assert.equal(track.delivery(Boolean(options.realtime), false).nativeBridgeEvents, false);
+    if (options.realtime) {
+      assert.match(bridgeContextBlockReason(options, track.clientTools, ""), /opaque_probe.*JSON 信封/u);
+      assert.equal(bridgeContextBlockReason(options, [], "fallback"), "fallback");
+    }
+  });
+}
+
+test("实时通道暂不可用时主轨拒绝降级，显式关闭原生桥则保留兼容路径", () => {
+  const options = {
+    realtime: { isAvailable: () => false }, toolBridge: {}, toolsEnabled: true, tools: { instruction: assert.fail },
+  };
+  const request = { tools };
+  assert.throws(() => resolveToolTrackStrategy({ options, request }), {
+    kind: "upstream_unavailable", retryable: true,
+  });
+  const legacy = resolveToolTrackStrategy({
+    options: { ...options, nativeBridgePrimary: false, tools: new PromptToolBridge() }, request,
+  });
+  assert.match(legacy.toolInstruction, /opaque_probe/u);
+});
+
+test("等待租约期间取消，释放回调即使抛错也会归还压缩票据", async () => {
+  const controller = new AbortController();
+  const log = [];
+  const options = {
+    conversations: {
+      async acquire() {
+        controller.abort();
+        return { release() { log.push("unlock"); throw new Error("release failed"); } };
+      },
+    },
+  };
+  const compaction = { claim: { release() { log.push(compaction.claim === undefined ? "clear" : "stale"); } } };
+  const stream = withTurnLease({ options, run: { signal: controller.signal }, compaction }, async function* (acquire) {
+    await acquire("key");
+    yield done;
+  });
+  await assert.rejects(stream.next(), /release failed/u);
+  assert.deepEqual(log, ["unlock", "clear"]);
+});
+
+test("预检提前关闭只释放当前租约，重建后不重放上一个 release", async () => {
+  const released = [];
+  const options = { conversations: { async acquire(key) { return { release: () => released.push(key) }; } } };
+  const stream = withTurnLease({ options, run: {} }, async function* (acquire, release) {
+    await acquire("old");
+    release();
+    release();
+    await acquire("new");
+    yield "ready";
+  });
+  assert.equal((await stream.next()).value, "ready");
+  assert.deepEqual(released, ["old"]);
+  await stream.return();
+  assert.deepEqual(released, ["old", "new"]);
+});
+
+// 直接给流阶段传入复用结果。真实的订阅生命周期、原生计数、提交和释放均走生产实现。
+function fixture(events, { bridge = false, choice, realtime = true, reused = false, queued = [] } = {}) {
+  const log = [];
+  const entry = { generation: 0, ...(reused ? { jamId: "prior" } : {}) };
+  const run = { realUsage: {} };
+  const session = { orgId: "demo", accessToken: randomUUID() };
+  const request = { model: "demo", messages: [{ role: "user", content: "test" }], tools: bridge ? tools : undefined, toolChoice: choice };
+  const context = { pending: new Map(), clientTools: [tools[0].function] };
+  let active;
+  const hub = {
+    sessionFor() {
+      active = { queue: events, close() {}, async waitSubscribed() { return true; } };
+      return active;
+    },
+    sessionOf: () => active,
+    closeSession() { log.push("close"); active = undefined; },
+    unregister() { log.push("unregister"); },
+    contextOf: () => context,
+    callsForDelivery: (_, calls) => calls,
+    flushHeld: (_, options) => options.includeQueued ? queued : [],
+    failAll() { log.push("failAll"); },
+    pendingFor: () => [],
+  };
+  const options = {
+    ids: { ulid: randomUUID, uuid: randomUUID }, clock: { now: () => 1 },
+    conversations: {
+      async acquire() { return { entry, release: () => log.push("unlock") }; },
+      get: () => entry,
+      bindIfCurrent(key, current, patch) {
+        assert.equal(current, entry);
+        log.push("commit");
+        Object.assign(entry, patch);
+        return true;
+      },
+    },
+    app: {
+      async createJam(_, org, input) {
+        log.push("create");
+        return { id: input.jamId, primaryMachine: { kind: "device" }, ask: null };
+      },
+      async sendMessage() { log.push("send"); },
+      async interruptJam() { log.push("interrupt"); },
+    },
+    publicApi: {
+      async* streamThread() {
+        log.push("public");
+        yield { event: "assistant", data: JSON.stringify({ callId: "piece", text: "public" }) };
+        yield { event: "done" };
+      },
+    },
+    realtime: realtime ? { async* stream() { yield* events; } } : undefined,
+    toolBridge: bridge ? hub : undefined, toolsEnabled: true, tools: new PromptToolBridge(),
+  };
+  const track = resolveToolTrackStrategy({ options, request, run });
+  const jwt = randomUUID();
+  const chat = {
+    async sessionJwt() { return jwt; },
+    offersByEntry: new WeakMap(), attachmentTypesByEntry: new WeakMap(),
+    registerBridgeContext() { log.push("register"); },
+    async jamFailure() { return null; },
+  };
+  const reuse = {
+    reused, entry: reused ? entry : null, reuseAllowed: true, key: "key", startGeneration: 0,
+    checks: {}, inputDigests: () => messageDigestsOf(request.messages), deltaMessages: request.messages,
+    hasPending: () => false, hasReservation: () => false, deviceId: "device", historyKind: "incremental",
+  };
+  const ctx = {
+    options, session, request, run, track, reuse, chat, withJwt: (_, fn) => fn(jwt), modelId: request.model,
+    attachmentTypes: new Map(), files: [], prompt: "test", continuation: false,
+    ...track.delivery(bridge, false),
+  };
+  const stream = withTurnLease({ options, run }, async function* (acquire, release) {
+    reuse.acquired = await acquire(reuse.key);
+    ctx.release = release;
+    yield* streamThreadTurn(ctx);
+  });
+  return { stream, ctx, entry, log, context };
+}
+
+test("流开始后读失败不补发公开流，保留探测标记并仅中断和解锁一次", async () => {
+  async function* broken() {
+    yield { type: "usage", usage: { inputTokens: 4, outputTokens: 2 } };
+    yield text;
+    throw new Error("disconnected");
+  }
+  const { stream, log, entry, ctx } = fixture(broken());
+  const result = await Array.fromAsync(stream);
+  assert.deepEqual(result.map(e => e.type), ["delta", "error"]);
+  assert.equal(result[1].error.kind, "upstream_unavailable");
+  assert.equal(ctx.run.realUsage.promptTokens, 4);
+  assert.equal(ctx.run.realUsage.completionTokens, 2);
+  assert.equal(entry.needsProbe, true);
+  assert.deepEqual(log, ["create", "interrupt", "commit", "unlock"]);
+});
+
+test("消费者在首帧后 return 会关闭上游、标记探测、释放复用锁", async () => {
+  let closed = 0;
+  async function* source() {
+    try { yield text; yield done; } finally { closed++; }
+  }
+  const { stream, entry, log } = fixture(source(), { reused: true });
+  assert.deepEqual((await stream.next()).value, text);
+  await stream.return();
+  assert.equal(closed, 1);
+  assert.equal(entry.needsProbe, true);
+  assert.deepEqual(log, ["send", "interrupt", "commit", "unlock"]);
+});
+
+test("线程创建失败在首帧前抛出，拆桥后释放锁", async () => {
+  const { stream, ctx, log } = fixture([], { bridge: true });
+  ctx.options.app.createJam = async () => { throw new Error("create failed"); };
+  await assert.rejects(stream.next(), /create failed/u);
+  assert.deepEqual(log, ["register", "unregister", "unlock"]);
+});
+
+test("没有详情预检时，预读首帧与安装设备掉线探测之间不插入异步等待", async () => {
+  const { stream, ctx, log } = fixture([]);
+  const started = Promise.withResolvers();
+  ctx.reuse.useHeadless = true;
+  ctx.options.device = { peek() {} };
+  ctx.options.realtime.stream = () => ({
+    [Symbol.asyncIterator]() { return this; },
+    next() {
+      started.resolve();
+      return Promise.resolve({ value: text, done: false });
+    },
+  });
+  ctx.chat.watchDeviceStall = events => {
+    log.push("watch");
+    return events;
+  };
+  const first = stream.next();
+  await started.promise;
+  assert.deepEqual(log, ["create", "watch"]);
+  assert.deepEqual((await first).value, text);
+  await stream.return();
+  assert.deepEqual(log, ["create", "watch", "interrupt", "commit", "unlock"]);
+});
+
+test("额度预检拒绝会唤醒并关闭并行预读，错误在流前抛出", async () => {
+  const { stream, ctx, log } = fixture([]);
+  ctx.options.app.createJam = async () => ({ id: "new", primaryMachine: { kind: "device" } });
+  ctx.options.app.getJam = async () => ({ ask: { kind: "credits" } });
+  ctx.options.realtime.stream = async function* ({ signal }) {
+    try {
+      await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+    } finally {
+      log.push("prefetch-closed");
+    }
+  };
+  await assert.rejects(stream.next(), { kind: "insufficient_quota" });
+  assert.deepEqual(log, ["prefetch-closed", "commit", "unlock"]);
+});
+
+for (const source of ["未配置实时通道", "首帧前异常", "空 done"]) {
+  test(source + "时新线程从公开流完成并在 done 交付前解锁", async () => {
+    async function* empty() {
+      if (source === "首帧前异常") throw new Error("offline");
+      yield done;
+    }
+    const { stream, log } = fixture(empty(), { realtime: source !== "未配置实时通道" });
+    assert.deepEqual((await stream.next()).value, { type: "delta", text: "public" });
+    assert.deepEqual((await stream.next()).value, { type: "final", text: "public" });
+    assert.deepEqual((await stream.next()).value, done);
+    assert.deepEqual(log, ["create", "public", "commit", "unlock"]);
+    await stream.return();
+    assert.equal(log.length, 4);
+  });
+}
+
+test("复用线程无首帧时只报错，不走公开流", async () => {
+  const { stream, log } = fixture([], { reused: true });
+  const result = await Array.fromAsync(stream);
+  assert.equal(result.length, 1);
+  assert.equal(result[0].error.kind, "upstream_unavailable");
+  assert.deepEqual(log, ["send", "interrupt", "commit", "unlock"]);
+});
+
+for (const direct of [true, false]) {
+  test((direct ? "held 事件" : "done 前补交") + "先退订并提交工具检查点，再解锁交付", async () => {
+    const calls = [{ id: "local-call", name: "opaque_probe", arguments: "{}" }];
+    const events = direct ? [{ type: "held_tool", calls }] : [done];
+    const { stream, log, entry, context, ctx } = fixture(events, { bridge: true, choice: "required", queued: calls });
+    ctx.reuse.declaredScope = "key";
+    assert.deepEqual((await stream.next()).value, { type: "tool", calls });
+    assert.deepEqual(log, ["register", "create", "close", "commit", "unlock"]);
+    assert.equal(entry.heldTool, true);
+    assert.equal(entry.toolRecovery.count, 1);
+    assert.ok(context.offeredCallIds.has(calls[0].id));
+    assert.ok(ctx.chat.offersByEntry.get(entry).ids.has(calls[0].id));
+    await stream.return();
+    assert.equal(log.length, 5);
+  });
+}
+
+test("主轨 tool_choice=required 缺失时没有 done，关闭错误流后拆桥并解锁", async () => {
+  const { stream, log } = fixture([text, done], { bridge: true, choice: "required" });
+  assert.deepEqual((await stream.next()).value, text);
+  const error = (await stream.next()).value.error;
+  assert.equal(error.kind, "invalid_request");
+  assert.match(error.message, /tool_choice=required/u);
+  await stream.return();
+  assert.deepEqual(log, ["register", "create", "interrupt", "close", "unregister", "commit", "unlock"]);
+});
+
+test("整批工具回填后流报错，交付错误前已在原锁内保存中断检查点", async () => {
+  const error = new CapyError("upstream_unavailable", "offline");
+  const { stream, ctx, log, entry } = fixture([{ type: "error", error }], { bridge: true, reused: true });
+  const id = "returned-call";
+  const result = { role: "tool", toolCallId: id, content: "ok" };
+  const prefixHash = hashDigests(ctx.reuse.inputDigests());
+  Object.assign(entry, {
+    heldTool: true, sentCount: 1, prefixHash,
+    toolRecovery: { count: 1, sentCount: 1, prefixHash, batchHash: hashDigests([id]), rootHash: hashDigests([""]) },
+  });
+  ctx.request.messages.push({ role: "assistant", toolCalls: [{ id, name: "opaque_probe", arguments: "{}" }] }, result);
+  Object.assign(ctx.reuse, {
+    declaredScope: "key", deltaMessages: [result], deliveredCallIds: new Set([id]), returnBatch: { results: [result] },
+  });
+  ctx.continuation = true;
+  ctx.recheckReturn = () => log.push("recheck");
+  ctx.track.toolBridgeHub.settle = (jam, callId) => {
+    log.push("settle");
+    return jam === entry.jamId && callId === id;
+  };
+  assert.deepEqual((await stream.next()).value, { type: "error", error });
+  assert.equal(entry.heldTool, false);
+  assert.equal(entry.toolRecovery.interrupted.attempted, false);
+  assert.deepEqual(log, ["register", "recheck", "settle", "interrupt", "close", "unregister", "commit", "unlock"]);
+  await stream.return();
+  assert.equal(log.length, 8);
+});
+
+test("主轨桥接通知不计数，其他通知第六次熔断且只中断一次", async () => {
+  const notifications = Array.from({ length: 7 }, () => ({ type: "native_tool", name: "read" }));
+  const waits = Array.from({ length: 6 }, () => ({ type: "native_tool", name: "wait" }));
+  const { stream, log } = fixture([...notifications, ...waits, done], { bridge: true });
+  const [event] = await Array.fromAsync(stream);
+  assert.ok(event.error instanceof CapyError);
+  assert.match(event.error.message, /累计 6 次.*上限 5 次.*wait/u);
+  assert.deepEqual(log, ["register", "create", "interrupt", "close", "unregister", "commit", "unlock"]);
+});

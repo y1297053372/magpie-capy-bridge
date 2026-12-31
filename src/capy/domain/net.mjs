@@ -107,8 +107,14 @@ export function parseIpv6(text) {
   const v4 = isV4Mapped ? [g6 >> 8 & 255, g6 & 255, g7 >> 8 & 255, g7 & 255] : embeddedV4;
   return { groups, isV4Mapped, v4 };
 }
+function validParts(parts, length, max) {
+  if (!Array.isArray(parts) || parts.length !== length) return false;
+  for (const value of parts)
+    if (!Number.isInteger(value) || value < 0 || value > max) return false;
+  return true;
+}
 export function isBlockedIpv4(octets) {
-  if (octets.length !== 4)
+  if (!validParts(octets, 4, 255))
     return true;
   const value = toNumber([octets[0], octets[1], octets[2], octets[3]]);
   for (const range of BLOCKED_V4) {
@@ -119,8 +125,8 @@ export function isBlockedIpv4(octets) {
   return false;
 }
 export function isBlockedIpv6(address) {
-  const groups = address.groups;
-  if (groups.length !== 8)
+  const groups = address?.groups;
+  if (!validParts(groups, 8, 65535))
     return true;
   if (address.isV4Mapped && address.v4)
     return isBlockedIpv4(address.v4);
@@ -159,10 +165,10 @@ export function isIpLiteral(host) {
   return parseIpv4(host) !== null || parseIpv6(host) !== null;
 }
 export function isBlockedHostname(host) {
-  const value = String(host ?? "").trim().toLowerCase().replace(/^\[/u, "").replace(/\]$/u, "").replace(/\.$/u, "");
-  if (!value)
+  const value = typeof host === "string" ? host.trim().toLowerCase().replace(/\.$/u, "") : "";
+  if (!value || value.endsWith(".") || /[\s/\\@?#]/u.test(value))
     return true;
-  if (value === "localhost" || value.endsWith(".localhost") || value.endsWith(".local") || value.endsWith(".internal") || value.endsWith(".home.arpa") || value === "metadata") {
+  if (value === "localhost" || value.endsWith(".localhost") || value.endsWith(".local") || value.endsWith(".internal") || value === "home.arpa" || value.endsWith(".home.arpa") || value === "metadata") {
     return true;
   }
   const v4 = parseIpv4(value);
@@ -171,5 +177,6 @@ export function isBlockedHostname(host) {
   const v6 = parseIpv6(value);
   if (v6)
     return isBlockedIpv6(v6);
-  return false;
+  // URL 调用方已规范化主机。不能把坏掉的地址字面量降级成普通域名。
+  return /[:\[\]]/u.test(value) || /^[\d.]+$/u.test(value) || value.includes("..");
 }

@@ -25,7 +25,7 @@ export function isCapyTempWorktreeRoot(root) {
   return Boolean(clean) && CAPY_TEMP_WORKTREE.test(clean);
 }
 
-export function matchCapyBootstrapProbe(command, worktreeRoot) {
+export function matchCapyBootstrapProbe(command, worktreeRoot, clientRoot = "") {
   const raw = String(command ?? "").trim();
   const cleanRoot = String(worktreeRoot ?? "").trim().replace(/[\\/]+$/u, "");
   if (!raw || !isCapyTempWorktreeRoot(cleanRoot))
@@ -43,6 +43,23 @@ export function matchCapyBootstrapProbe(command, worktreeRoot) {
   ).test(raw);
   if (git)
     return { kind: "git-toplevel", root: cleanRoot };
+  // git rev-parse 短路返回 clientRoot 后，Capy 紧接着会用该路径发起两条只读 git ls-files 探测。
+  const cleanClient = String(clientRoot ?? "").trim().replace(/[\\/]+$/u, "");
+  const lsRootsList = [cleanRoot, cleanRoot.replaceAll("\\", "/")];
+  if (cleanClient) lsRootsList.push(cleanClient, cleanClient.replaceAll("\\", "/"));
+  const lsRoots = [...new Set(lsRootsList)].map(escapeRegExp).join("|");
+  const lsAgents = new RegExp(
+    String.raw`^git\s+-C\s+['"]?(?:${lsRoots})['"]?\s+ls-files\s+-z\s+--cached\s+--others\s+--exclude-standard\s+--\s+['"]?:\(glob\)\*\*/AGENTS\.md['"]?(?:\s+2>\s*/dev/null)?$`,
+    "iu",
+  ).test(raw);
+  if (lsAgents)
+    return { kind: "git-ls-files-agents", root: cleanRoot };
+  const lsRules = new RegExp(
+    String.raw`^git\s+-C\s+['"]?(?:${lsRoots})['"]?\s+ls-files\s+-z\s+--cached\s+--others\s+--exclude-standard\s+--\s+['"]?\.cursor/rules/\*['"]?\s+['"]?\.capy/rules/\*['"]?(?:\s+2>\s*/dev/null)?$`,
+    "iu",
+  ).test(raw);
+  if (lsRules)
+    return { kind: "git-ls-files-rules", root: cleanRoot };
   return null;
 }
 
@@ -92,6 +109,29 @@ function gitToplevelProbe(dir, startedAt) {
   });
 }
 
+function gitLsFilesProbe(dir, patterns, startedAt) {
+  return new Promise((resolve) => {
+    execFile(
+      "git",
+      ["-C", dir, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ...patterns],
+      { timeout: 5000, windowsHide: true, encoding: "utf8", maxBuffer: 1024 * 1024 },
+      (error, stdout, stderr) => {
+        if (!error) {
+          resolve(bashResult({ stdout: String(stdout ?? ""), exitCode: 0, durationMs: Date.now() - startedAt }));
+          return;
+        }
+        const code = typeof error.code === "number" ? error.code : (error.code === "ENOENT" ? 127 : 1);
+        resolve(bashResult({
+          stdout: String(stdout ?? ""),
+          stderr: String(stderr ?? "") || `git: ${error.message}\n`,
+          exitCode: code,
+          durationMs: Date.now() - startedAt,
+        }));
+      },
+    );
+  });
+}
+
 // effectiveRoot：命令重定向后的实际执行根（通常是 DSH 的 clientRoot；没有 clientRoot 时退回 worktreeRoot）。
 export async function runCapyBootstrapProbe(probe, options = {}) {
   if (!probe)
@@ -106,5 +146,9 @@ export async function runCapyBootstrapProbe(probe, options = {}) {
   }
   if (probe.kind === "git-toplevel")
     return await gitToplevelProbe(root, startedAt);
+  if (probe.kind === "git-ls-files-agents")
+    return await gitLsFilesProbe(root, [":(glob)**/AGENTS.md"], startedAt);
+  if (probe.kind === "git-ls-files-rules")
+    return await gitLsFilesProbe(root, [".cursor/rules/*", ".capy/rules/*"], startedAt);
   return null;
 }

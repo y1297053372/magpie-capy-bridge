@@ -1,12 +1,14 @@
 const FENCE = /^```(?:json)?\s*([\s\S]*?)\s*```$/iu;
 function functionOf(tool) {
+  if (!tool || typeof tool !== "object" || !tool.function || typeof tool.function !== "object" || Array.isArray(tool.function))
+    return null;
   const name = String(tool.function.name ?? "").trim();
   if (!name)
     return null;
   return {
     name,
     description: String(tool.function.description ?? "").trim(),
-    parameters: tool.function.parameters ?? { type: "object", properties: {} }
+    parameters: safeParameters(tool.function.parameters)
   };
 }
 function forcedName(toolChoice) {
@@ -20,7 +22,7 @@ export class PromptToolBridge {
   instruction(tools, toolChoice, parallel = true) {
     if (toolChoice === "none")
       return "";
-    const defs = tools.map(functionOf).filter((item) => Boolean(item)).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+    const defs = (Array.isArray(tools) ? tools : []).map(functionOf).filter((item) => Boolean(item)).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
     if (defs.length === 0)
       return "";
     const forced = forcedName(toolChoice);
@@ -98,7 +100,7 @@ function envelopeCalls(value, allowed) {
   return callsFromArray(record.tool_calls, allowed);
 }
 export function parseToolCalls(text, allowedNames) {
-  const allowed = new Set(allowedNames.map((name) => String(name).trim()).filter(Boolean));
+  const allowed = new Set((Array.isArray(allowedNames) ? allowedNames : []).map((name) => String(name).trim()).filter(Boolean));
   if (allowed.size === 0)
     return null;
   const trimmed = String(text ?? "").trim();
@@ -117,6 +119,18 @@ export function parseToolCalls(text, allowedNames) {
     return null;
   const calls = envelopeCalls(parsed, allowed);
   return calls ? { calls } : null;
+}
+
+function safeParameters(value) {
+  const fallback = { type: "object", properties: {} };
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    return fallback;
+  try {
+    JSON.stringify(value);
+    return value;
+  } catch {
+    return fallback;
+  }
 }
 function stripOneFence(text) {
   return FENCE.exec(text)?.[1]?.trim() ?? text;

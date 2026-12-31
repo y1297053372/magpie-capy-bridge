@@ -1,6 +1,17 @@
-import { CapyError, isAdsNotLoadedMessage, mapUpstream, adsNotLoadedError } from "../../domain/errors.mjs";
+import { CapyError } from "../../domain/errors.mjs";
 import { CAPY_APP_ORIGIN, CAPY_REALTIME } from "./endpoints.mjs";
 import { UA } from "./client-version.mjs";
+import {
+  finalMessageText,
+  generationUsage,
+  jwtExpMs,
+  mapProviderError,
+  messageUserInput,
+  parseRealtimeFrame,
+  partialStringFields,
+  realtimeCompaction,
+  usageFromRecord,
+} from "./realtime-events.mjs";
 
 const JAM_ONLY_TABLES = ["ledger", "machine", "machine_backing", "mobile_session"];
 const CONNECT_TIMEOUT_MS = 12000;
@@ -17,199 +28,6 @@ export class RealtimeUnavailableError extends Error {
     this.name = "RealtimeUnavailableError";
     this.code = options.code ?? "realtime_unavailable";
   }
-}
-
-function jwtExpMs(token) {
-  const parts = String(token ?? "").split(".");
-  if (parts.length < 2)
-    return 0;
-  try {
-    const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
-    const exp = Number(payload?.exp);
-    return Number.isFinite(exp) && exp > 0 ? exp * 1000 : 0;
-  } catch {
-    return 0;
-  }
-}
-
-function mapProviderError(event) {
-  const code = typeof event.code === "string" ? event.code : "";
-  const message = typeof event.message === "string" && event.message.trim()
-    ? event.message.trim()
-    : "Capy 实时流返回错误";
-  if (isAdsNotLoadedMessage(message))
-    return adsNotLoadedError();
-  const status = Number(event.status);
-  const body = { _tag: code, code, message };
-  let mapped;
-  if (Number.isFinite(status) && status >= 400 && status <= 599)
-    mapped = mapUpstream(status, body, message);
-  else if (/rate/iu.test(code))
-    mapped = mapUpstream(429, body, message);
-  else if (/auth|unauthor/iu.test(code))
-    mapped = mapUpstream(401, body, message);
-  else if (/forbidden/iu.test(code))
-    mapped = mapUpstream(403, body, message);
-  else if (/quota|credit/iu.test(code))
-    mapped = mapUpstream(402, body, message);
-  else if (/model/iu.test(code))
-    mapped = mapUpstream(404, body, message);
-  else
-    mapped = new CapyError("upstream_error", message, { status: 502, detail: code });
-  if (event.retryable === true && !mapped.retryable)
-    return new CapyError(mapped.kind, mapped.message, { status: mapped.status, retryable: true, detail: mapped.detail });
-  return mapped;
-}
-
-function decodeMessage(data) {
-  if (typeof data === "string")
-    return data;
-  if (data instanceof ArrayBuffer)
-    return new TextDecoder().decode(new Uint8Array(data));
-  if (ArrayBuffer.isView(data))
-    return new TextDecoder().decode(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
-  return "";
-}
-
-function messageUserInput(value) {
-  if (value && typeof value === "object" && !Array.isArray(value))
-    return value;
-  if (typeof value !== "string" || !value.trim())
-    return null;
-  try {
-    const parsed = JSON.parse(value);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-function partialStringField(raw, key) {
-  return partialStringFields(raw)[key];
-}
-
-function partialStringFields(raw) {
-  const text = String(raw ?? "").trimStart();
-  const fields = {};
-  if (!text.startsWith("{"))
-    return fields;
-  let pos = 1;
-  const skipWs = () => {
-    while (pos < text.length && /\s/u.test(text[pos]))
-      pos += 1;
-  };
-  const readString = () => {
-    if (text[pos] !== '"')
-      return undefined;
-    pos += 1;
-    let out = "";
-    const escapes = { '"': '"', "\\": "\\", "/": "/", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" };
-    while (pos < text.length) {
-      const ch = text[pos];
-      if (ch === '"') {
-        pos += 1;
-        return out;
-      }
-      if (ch === "\\") {
-        if (pos + 1 >= text.length)
-          return undefined;
-        const esc = text[pos + 1];
-        if (esc in escapes) {
-          out += escapes[esc];
-          pos += 2;
-          continue;
-        }
-        if (esc === "u") {
-          if (pos + 6 > text.length)
-            return undefined;
-          const hex = text.slice(pos + 2, pos + 6);
-          if (!/^[0-9a-fA-F]{4}$/u.test(hex))
-            return undefined;
-          out += String.fromCharCode(Number.parseInt(hex, 16));
-          pos += 6;
-          continue;
-        }
-        return undefined;
-      }
-      out += ch;
-      pos += 1;
-    }
-    return undefined;
-  };
-  for (;; ) {
-    skipWs();
-    if (pos >= text.length || text[pos] === "}")
-      break;
-    if (text[pos] !== '"')
-      break;
-    const key = readString();
-    if (key === undefined)
-      break;
-    skipWs();
-    if (text[pos] !== ":")
-      break;
-    pos += 1;
-    skipWs();
-    if (text[pos] === '"') {
-      const value = readString();
-      if (value === undefined)
-        break;
-      fields[key] = value;
-    } else {
-      let depth = 0;
-      while (pos < text.length) {
-        const ch = text[pos];
-        if (ch === '"') {
-          if (readString() === undefined)
-            return fields;
-          continue;
-        }
-        if (ch === "{" || ch === "[")
-          depth += 1;
-        else if (ch === "}" || ch === "]") {
-          if (depth === 0)
-            break;
-          depth -= 1;
-        } else if (ch === "," && depth === 0)
-          break;
-        pos += 1;
-      }
-    }
-    skipWs();
-    if (text[pos] === ",") {
-      pos += 1;
-      continue;
-    }
-    break;
-  }
-  return fields;
-}
-
-function usageFromRecord(raw) {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw))
-    return null;
-  const num = (...keys) => {
-    for (const k of keys) {
-      const v = Number(raw[k]);
-      if (Number.isFinite(v) && v >= 0)
-        return v;
-    }
-    return undefined;
-  };
-  const inputTokens = num("inputTokens", "input_tokens", "promptTokens", "prompt_tokens");
-  const outputTokens = num("outputTokens", "output_tokens", "completionTokens", "completion_tokens");
-  const cacheReadTokens = num("cacheReadTokens", "cacheReadInputTokens", "cache_read_tokens", "cachedTokens");
-  const cacheWriteTokens = num("cacheWriteTokens", "cacheWriteInputTokens", "cache_creation_input_tokens", "cacheCreationInputTokens", "cache_write_tokens", "cacheWrite");
-  const reasoningTokens = num("reasoningTokens", "reasoning_tokens");
-  if (inputTokens === undefined && outputTokens === undefined)
-    return null;
-  return {
-    ...inputTokens !== undefined ? { inputTokens } : {},
-    ...outputTokens !== undefined ? { outputTokens } : {},
-    ...cacheReadTokens !== undefined ? { cacheReadTokens } : {},
-    ...cacheWriteTokens !== undefined ? { cacheWriteTokens } : {},
-    ...reasoningTokens !== undefined ? { reasoningTokens } : {}
-  };
 }
 
 export class RealtimeClient {
@@ -269,13 +87,13 @@ export class RealtimeClient {
     let closed = false;
     let opened = false;
     let subscribed = false;
-    let emitted = false;
     let emittedText = "";
     let finalMessageSeen = false;
     let nativeToolPending = false;
+    let emptyRunPending = false;
     const messageInputs = new Map();
     let settled = false;
-    let stepUsageReported = false;
+    let generation = generationUsage();
     let lastToken = token;
     let connectTimer = null;
     let pingTimer = null;
@@ -283,8 +101,16 @@ export class RealtimeClient {
     let authTimer = null;
     let settleTimer = null;
     let abortListener = null;
+    const listeners = new Map();
+    const listen = (type, listener) => {
+      listeners.set(type, listener);
+      ws.addEventListener(type, listener);
+    };
 
     const cleanup = () => {
+      for (const [type, listener] of listeners)
+        ws.removeEventListener?.(type, listener);
+      listeners.clear();
       if (connectTimer !== null) {
         clearTimeout(connectTimer);
         connectTimer = null;
@@ -346,6 +172,12 @@ export class RealtimeClient {
         return;
       if (value)
         push(value);
+      // 空边界交付后，正常关停也要唤醒已挂起的 next，供原回合及时续订。
+      if (pendingResolve) {
+        pendingResolve({ done: true, value: undefined });
+        pendingResolve = null;
+        pendingReject = null;
+      }
       closed = true;
       cleanup();
       closeSocket();
@@ -380,6 +212,21 @@ export class RealtimeClient {
         settleTimer = null;
       }
     };
+    const finishRun = () => {
+      // 查事件期间继续收帧。settle 计时器和 run-end 可能先后报告同一次空结束。
+      if (options.holdEmptyRunEnd && !emittedText.trim()) {
+        settled = false;
+        nativeToolPending = false;
+        if (emptyRunPending) return;
+        emptyRunPending = true;
+        emittedText = "";
+        finalMessageSeen = false;
+        messageInputs.clear();
+        push({ type: "empty_run_end" });
+        return;
+      }
+      finish({ type: "done" });
+    };
     const scheduleSettle = (delay = this.settleMs) => {
       if (settleTimer !== null || closed)
         return;
@@ -387,7 +234,7 @@ export class RealtimeClient {
         settleTimer = null;
         if (closed)
           return;
-        finish({ type: "done" });
+        finishRun();
       }, delay);
       settleTimer.unref?.();
     };
@@ -422,7 +269,7 @@ export class RealtimeClient {
       authTimer.unref?.();
     };
     const startHeartbeat = () => {
-      if (pingTimer !== null)
+      if (closed || pingTimer !== null)
         return;
       pingTimer = setInterval(() => {
         if (closed || pongTimer !== null)
@@ -448,7 +295,6 @@ export class RealtimeClient {
       if (!text || finalMessageSeen)
         return;
       emittedText += text;
-      emitted = true;
       markHealthy();
       push({ type: "delta", text });
     };
@@ -462,7 +308,6 @@ export class RealtimeClient {
         if (!suffix)
           return;
         emittedText = text;
-        emitted = true;
         markHealthy();
         push({ type: "delta", text: suffix });
         return;
@@ -470,7 +315,6 @@ export class RealtimeClient {
       if (emittedText)
         return;
       emittedText = text;
-      emitted = true;
       markHealthy();
       push({ type: "delta", text });
     };
@@ -485,23 +329,22 @@ export class RealtimeClient {
         return;
       const type = typeof delta.type === "string" ? delta.type : "";
       if (type === "llm-event") {
-        clearSettle();
         const event = delta.event;
         if (!event || typeof event !== "object" || Array.isArray(event))
           return;
-        if (event.type === "step-start") {
-          stepUsageReported = false;
+        settled = false;
+        clearSettle();
+        if (event.type === "start") {
+          messageInputs.clear();
+          generation = generationUsage();
           return;
         }
         if (event.type === "step-finish" || event.type === "finish") {
-          if (event.type === "finish" && stepUsageReported) {
-            stepUsageReported = false;
-            return;
-          }
-          stepUsageReported = event.type === "step-finish";
-          const usage = usageFromRecord(event.usage);
-          if (usage)
-            push({ type: "usage", usage });
+          const counts = usageFromRecord(event.usage);
+          const step = event.type === "step-finish";
+          const usage = step ? generation.step(counts) : generation.supplement(counts);
+          if (!step) generation = generationUsage();
+          if (usage) push({ type: "usage", usage });
           return;
         }
         if (event.type === "text-delta" && typeof event.text === "string" && event.text) {
@@ -525,19 +368,17 @@ export class RealtimeClient {
           const id = String(event.id ?? "");
           const next = `${messageInputs.get(id) ?? ""}${typeof event.text === "string" ? event.text : ""}`;
           messageInputs.set(id, next);
-          if (partialStringField(next, "state") === "final") {
-            const text = partialStringField(next, "text");
-            if (typeof text === "string" && text)
-              emitFinalText(text);
-          }
+          const text = finalMessageText(partialStringFields(next));
+          if (text)
+            emitFinalText(text);
           return;
         }
         if (event.type === "tool-call") {
           if (event.name === "message_user") {
             messageInputs.delete(String(event.id ?? ""));
-            const input = messageUserInput(event.input);
-            if (input && input.state === "final" && typeof input.text === "string" && input.text) {
-              emitFinalText(input.text);
+            const text = finalMessageText(messageUserInput(event.input));
+            if (text) {
+              emitFinalText(text);
               finalMessageSeen = true;
             }
             return;
@@ -565,7 +406,7 @@ export class RealtimeClient {
           return;
         }
         if (status === "done" || status === "idle") {
-          finish({ type: "done" });
+          finishRun();
           return;
         }
         return;
@@ -588,18 +429,16 @@ export class RealtimeClient {
         return;
       }
       if (type === "turn-start" || type === "run-start") {
+        messageInputs.clear();
+        generation = generationUsage();
+        settled = false;
         nativeToolPending = false;
         clearSettle();
       }
     };
-    const handleMessage = (raw) => {
-      let frame;
-      try {
-        frame = JSON.parse(raw);
-      } catch {
-        return;
-      }
-      if (!frame || typeof frame !== "object" || Array.isArray(frame))
+    const handleMessage = (data) => {
+      const frame = parseRealtimeFrame(data);
+      if (!frame)
         return;
       const type = typeof frame.type === "string" ? frame.type : "";
       if (type === "pong") {
@@ -618,18 +457,22 @@ export class RealtimeClient {
         } catch {}
         return;
       }
-      if (type === "delta") {
-        if (frame.jamId === jamId)
-          handleDelta(frame.delta);
-        return;
-      }
       if (type === "error") {
         push({ type: "error", error: mapProviderError(frame) });
         finish();
+        return;
       }
+      if (frame.jamId != null && frame.jamId !== jamId) return;
+      if (type === "delta" && frame.jamId !== jamId) return;
+      const compact = realtimeCompaction(frame, jamId);
+      if (compact !== undefined) {
+        if (compact) push(compact);
+        return;
+      }
+      if (type === "delta") handleDelta(frame.delta);
     };
 
-    ws.addEventListener("open", () => {
+    listen("open", () => {
       if (closed)
         return;
       opened = true;
@@ -643,20 +486,26 @@ export class RealtimeClient {
         scopes,
         jamOnlyTables: JAM_ONLY_TABLES
       });
+      options.onOpen?.();
       startHeartbeat();
       scheduleAuth(token);
     });
-    ws.addEventListener("message", (event) => {
+    listen("message", (event) => {
       if (closed)
         return;
-      handleMessage(decodeMessage(event.data));
+      handleMessage(event.data);
     });
-    ws.addEventListener("close", (event) => {
+    listen("close", (event) => {
       if (closed)
         return;
       cleanup();
       const code = Number(event?.code ?? 0);
       const reason = String(event?.reason ?? "");
+      if (emptyRunPending && !emittedText.trim() && code === 1000) {
+        // 服务端正常关停单次订阅，交由回合决定是否需要续订，不计入连接失败退避。
+        finish();
+        return;
+      }
       if (settled) {
         finish({ type: "done" });
         return;
@@ -668,18 +517,19 @@ export class RealtimeClient {
         { code: authFailure ? "realtime_auth_failed" : "realtime_closed" }
       ));
     });
-    ws.addEventListener("error", () => {
+    listen("error", () => {
       if (closed)
         return;
       this.noteUnavailable();
       fail(new RealtimeUnavailableError("Capy 实时连接失败"));
+      closeSocket();
     });
     connectTimer = setTimeout(() => {
       connectTimer = null;
       if (closed || opened)
         return;
       this.noteUnavailable();
-      fail(new RealtimeUnavailableError("连接 Capy 实时通道超时"));
+      fail(new RealtimeUnavailableError("连接 Capy 实时通道超时", { code: "realtime_connect_timeout" }));
       closeSocket();
     }, this.connectTimeoutMs);
     connectTimer.unref?.();

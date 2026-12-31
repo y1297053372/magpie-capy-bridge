@@ -10,16 +10,19 @@ function vendorOf(id) {
   const slash = id.indexOf("/");
   return slash > 0 ? id.slice(0, slash) : "capy";
 }
-function normalizeModes(modes) {
-  if (!modes)
-    return [];
-  const seen = new Set;
-  for (const raw of modes) {
-    const mode = String(raw).trim().toLowerCase();
-    if (mode)
-      seen.add(mode);
+function normalizeModes(...lists) {
+  const seen = new Set();
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const raw of list) {
+      const mode = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+      if (mode) seen.add(mode);
+    }
   }
   return [...seen];
+}
+function isFree(raw) {
+  return typeof raw.free === "boolean" ? raw.free : String(raw.billing ?? "").trim().toLowerCase() === "free";
 }
 function positive(value) {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
@@ -30,12 +33,14 @@ export function describeModel(raw, options = {}) {
   const reasoningModes = normalizeModes(raw.reasoningModes ?? raw.efforts);
   const verified = VERIFIED_INPUT_CAPABILITIES[id] ?? {};
   const declared = raw.capabilities && typeof raw.capabilities === "object" ? raw.capabilities : {};
-  const image = typeof declared.image === "boolean" ? declared.image : (declared.input?.image ?? verified.image === true);
-  const pdf = typeof declared.pdf === "boolean" ? declared.pdf : (declared.input?.pdf ?? verified.pdf === true);
+  const input = key => typeof declared[key] === "boolean" ? declared[key]
+    : typeof declared.input?.[key] === "boolean" ? declared.input[key] : verified[key] === true;
+  const image = input("image");
+  const pdf = input("pdf");
   const attachment = typeof declared.attachment === "boolean" ? declared.attachment : image;
   const contextLimit = positive(raw.contextLimit) ?? positive(raw.limits?.context);
   const outputLimit = positive(raw.outputLimit) ?? positive(raw.limits?.output);
-  const free = typeof raw.free === "boolean" ? raw.free : String(raw.billing ?? "").trim().toLowerCase() === "free";
+  const free = isFree(raw);
   return {
     id,
     name,
@@ -62,23 +67,20 @@ export function mergeCatalog(live, extras = []) {
   for (const item of live ?? []) {
     if (!item || typeof item.id !== "string" || !item.id.trim())
       continue;
-    byId.set(item.id, { ...item });
+    const id = item.id.trim();
+    byId.set(id, { ...item, id });
   }
   for (const extra of extras ?? []) {
     if (!extra || typeof extra.id !== "string" || !extra.id.trim())
       continue;
-    const prev = byId.get(extra.id);
+    const id = extra.id.trim();
+    const prev = byId.get(id);
     if (!prev) {
-      byId.set(extra.id, { ...extra });
+      byId.set(id, { ...extra, id });
       continue;
     }
-    const modes = normalizeModes([
-      ...(prev.reasoningModes ?? []),
-      ...(prev.efforts ?? []),
-      ...(extra.reasoningModes ?? []),
-      ...(extra.efforts ?? []),
-    ]);
-    const merged = { ...prev, ...extra };
+    const modes = normalizeModes(prev.reasoningModes, prev.efforts, extra.reasoningModes, extra.efforts);
+    const merged = { ...prev, ...extra, id };
     if (prev.name)
       merged.name = prev.name;
     merged.reasoningModes = modes;
@@ -88,11 +90,11 @@ export function mergeCatalog(live, extras = []) {
       merged.contextLimit = contextLimit;
     if (outputLimit)
       merged.outputLimit = outputLimit;
-    if (typeof prev.free === "boolean" || typeof extra.free === "boolean")
-      merged.free = prev.free === true || extra.free === true;
+    if (isFree(prev) || isFree(extra))
+      merged.free = true;
     if (prev.ads === true || extra.ads === true)
       merged.ads = true;
-    byId.set(extra.id, merged);
+    byId.set(id, merged);
   }
   return [...byId.values()];
 }
@@ -107,20 +109,19 @@ export function resolveModelId(requested, models) {
     throw new CapyError("model_not_found", "Capy 模型目录为空");
   const strip = (value) => value.replace(/^capy\//iu, "");
   const target = strip(wanted);
-  const byId = models.find((model) => model.id === wanted || model.id === target);
+  const byId = models.find(model => model.id === wanted) ?? models.find(model => model.id === target);
   if (byId)
     return byId.id;
-  const short = target.split("/").pop() ?? target;
-  const byShort = models.filter((model) => (model.id.split("/").pop() ?? model.id) === short);
-  if (byShort.length === 1)
-    return byShort[0]?.id ?? "";
-  if (byShort.length > 1)
-    throw ambiguousModel(wanted, byShort);
+  if (!target.includes("/")) {
+    const byShort = models.filter(model => model.id.split("/").pop() === target);
+    if (byShort.length === 1) return byShort[0].id;
+    if (byShort.length > 1) throw ambiguousModel(wanted, byShort);
+  }
   const normalize = (value) => value.toLowerCase().replace(/[\s._-]+/gu, "");
   const norm = normalize(target);
-  const byName = models.find((model) => normalize(model.name) === norm || normalize(model.id) === norm);
-  if (byName)
-    return byName.id;
+  const byName = models.filter(model => normalize(model.name ?? "") === norm || normalize(model.id) === norm);
+  if (byName.length > 1) throw ambiguousModel(wanted, byName);
+  if (byName.length === 1) return byName[0].id;
   throw new CapyError("model_not_found", `Capy 不认识模型 "${wanted}"`, { detail: wanted });
 }
 function ambiguousModel(wanted, candidates) {
@@ -129,7 +130,7 @@ function ambiguousModel(wanted, candidates) {
 }
 export function reasoningModeOf(request, model) {
   const raw = String(request.reasoningEffort ?? "").trim().toLowerCase();
-  if (!raw || !model)
+  if (!raw || !Array.isArray(model?.reasoningModes))
     return "";
   return model.reasoningModes.includes(raw) ? raw : "";
 }

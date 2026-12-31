@@ -1,8 +1,15 @@
 import os from "node:os";
 import { accountKey } from "../domain/account.mjs";
+import { isSessionExpired } from "./session-jwt.mjs";
 import { detectGitRepo, matchProject, matchWorkspaceRoot } from "../domain/workspace.mjs";
 
 const CACHE_TTL_MS = 60_000;
+
+function workspaceFailure(error) {
+  // 让调用方先换票，避免将鉴权拒绝缓存成空工作区。
+  if (isSessionExpired(error)) throw error;
+  return null;
+}
 
 export class WorkspaceResolver {
   app;
@@ -23,17 +30,17 @@ export class WorkspaceResolver {
       return hit;
     const [projects, devices] = await Promise.all([
       typeof this.app.listProjects === "function"
-        ? this.app.listProjects(jwt, session.orgId, signal, session.clientId).catch(() => null)
+        ? this.app.listProjects(jwt, session.orgId, signal, session.clientId).catch(workspaceFailure)
         : Promise.resolve(null),
       typeof this.app.listDeviceWorkspaces === "function"
-        ? this.app.listDeviceWorkspaces(jwt, session.orgId, signal, session.clientId).catch(() => null)
+        ? this.app.listDeviceWorkspaces(jwt, session.orgId, signal, session.clientId).catch(workspaceFailure)
         : Promise.resolve(null),
     ]);
     const failed = projects === null && devices === null;
     const value = {
       expiresAt: now + (failed ? 5000 : CACHE_TTL_MS),
-      projects: projects ?? hit?.projects ?? [],
-      devices: devices ?? hit?.devices ?? [],
+      projects: Array.isArray(projects) ? projects : hit?.projects ?? [],
+      devices: Array.isArray(devices) ? devices : hit?.devices ?? [],
     };
     this.cache.set(key, value);
     return value;
@@ -43,8 +50,8 @@ export class WorkspaceResolver {
       return undefined;
     const { projects, devices } = await this.load(session, jwt, signal);
     const candidates = [];
-    for (const device of devices) {
-      for (const workspace of device.workspaces ?? []) {
+    for (const device of Array.isArray(devices) ? devices : []) {
+      for (const workspace of Array.isArray(device?.workspaces) ? device.workspaces : []) {
         candidates.push({
           deviceId: device.id,
           name: device.name ?? "",

@@ -1,0 +1,447 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import fs from "node:fs"
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import { AttachmentUploads, collectAttachments } from "../src/capy/application/attachments.mjs"
+import { CatalogUseCase } from "../src/capy/application/catalog.mjs"
+import { AppFreeModelCache, extractRoutingFreeIds, mergeFreeModelSources } from "../src/capy/application/app-free-models.mjs"
+import { buildUsage } from "../src/capy/application/usage.mjs"
+import { LoginUseCase } from "../src/capy/application/login.mjs"
+import { PromptToolBridge, parseToolCalls } from "../src/capy/application/tools.mjs"
+import { sniffToolPrefix, sniffToolStream } from "../src/capy/application/tool-sniff.mjs"
+import { WorkspaceResolver } from "../src/capy/application/workspace-target.mjs"
+import { EventQueue, JamSession } from "../src/capy/application/jam-session.mjs"
+import { readTextResult, ToolOutputCache } from "../src/capy/application/tool-outputs.mjs"
+import { DeviceUseCase } from "../src/capy/application/device.mjs"
+import { NativeToolGuard } from "../src/capy/application/native-tool-guard.mjs"
+import { ClerkClient } from "../src/capy/adapters/capy/clerk-client.mjs"
+import { combineCookieInputs, cookieCredentialOf } from "../src/capy/adapters/capy/cookie-login.mjs"
+import { ModelSnapshotStore } from "../src/capy/adapters/capy/model-snapshot-store.mjs"
+import { CAPY_APP_ORIGIN } from "../src/capy/adapters/capy/endpoints.mjs"
+import { UA } from "../src/capy/adapters/capy/client-version.mjs"
+import { isCapyCookieDomain, isCapyPageUrl } from "../src/capy/adapters/capy/browser-login.mjs"
+import { PublicSseNormalizer } from "../src/capy/application/stream.mjs"
+import { CapyError } from "../src/capy/domain/errors.mjs"
+
+async function* eventsOf(items) {
+  yield* items
+}
+
+function fakeJwt(payload) {
+  const header = Buffer.from(JSON.stringify({ alg: "none", typ: "JWT" })).toString("base64url")
+  const body = Buffer.from(JSON.stringify(payload)).toString("base64url")
+  return `${header}.${body}.sig`
+}
+
+function responseJson(body, status = 200, headers = {}) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json", ...headers },
+  })
+}
+
+function outputRegistry(text = "command output") {
+  const item = {
+    scope: "account@org",
+    jamId: "jam_a",
+    invocationId: "call_a",
+    callId: "call_a",
+    generation: 1,
+    envelope: {
+      status: "succeeded",
+      result: { kind: "bash", stdout: text, exitCode: 0, durationMs: 1, timedOut: false, stderr: "", isError: false },
+    },
+    deliveryId: 1,
+  }
+  return {
+    pending: new Map(),
+    results: new Map([["result-a", item]]),
+    ledger: { records: new Map(), ttl: 30 * 60_000 },
+    lookup: (_id, _scope) => ({ entry: item }),
+  }
+}
+
+function outputEntry() {
+  return {
+    scope: "account@org",
+    jamId: "jam_a",
+    invocationId: "call_a",
+    callId: "call_a",
+    ledgerKey: { key: "ledger-a", nonce: "nonce-a" },
+  }
+}
+
+test("attachments keep failed in-flight uploads retryable and reject empty data", async () => {
+  let now = 1
+  const uploads = new AttachmentUploads({ now: () => now })
+  let attempts = 0
+  const attachment = { name: "a.txt", mediaType: "text/plain", bytes: Buffer.from("a"), sha256: "digest-a" }
+  await assert.rejects(
+    uploads.upload("account", [attachment], undefined, async () => {
+      attempts += 1
+      throw new Error("temporary")
+    }),
+  )
+  const result = await uploads.upload("account", [attachment], undefined, async () => {
+    attempts += 1
+    return [{ fileId: "file-a" }]
+  })
+  assert.equal(attempts, 2)
+  assert.equal(result[0].file.fileId, "file-a")
+  await assert.rejects(
+    collectAttachments([{ role: "user", content: [{ type: "file", data: "data:text/plain;base64," }] }], { limits: {} }),
+    (error) => error instanceof CapyError && error.kind === "invalid_request",
+  )
+  now += 1
+})
+
+test("attachments reject malformed message content instead of leaking a TypeError", async () => {
+  await assert.rejects(
+    collectAttachments([{ role: "user", content: null }], { limits: {} }),
+    (error) => error instanceof CapyError && error.kind === "invalid_request",
+  )
+})
+
+test("attachments validate data URL MIME and align generated names with the declared type", async () => {
+  const body = Buffer.from("image bytes").toString("base64")
+  const result = await collectAttachments([{ role: "user", content: [{ type: "file", name: "payload.exe", data: `data:image/jpeg;base64,${body}` }] }], { limits: {} })
+  assert.equal(result.attachments[0].name, "payload.jpg")
+  await assert.rejects(
+    collectAttachments([{ role: "user", content: [{ type: "file", data: `data:bad mime;base64,${body}` }] }], { limits: {} }),
+    (error) => error instanceof CapyError && error.kind === "invalid_request",
+  )
+})
+
+test("catalog skips malformed entries, deduplicates ids, and keeps free models first", () => {
+  const catalog = new CatalogUseCase({ toolsEnabled: true })
+  const models = catalog.describe([
+    null,
+    { id: "paid/model", name: "Paid" },
+    { id: "free/model", name: "Free", free: true },
+    { id: "free/model", name: "Free duplicate", free: true, reasoningModes: ["low"] },
+  ])
+  assert.deepEqual(models.map((model) => model.id), ["free/model", "paid/model"])
+  assert.deepEqual(models[0].reasoningModes, ["low"])
+})
+
+test("free model discovery tolerates malformed routing and cache responses", async () => {
+  assert.deepEqual(extractRoutingFreeIds({ credentials: { ticks: [] } }), [])
+  assert.deepEqual(mergeFreeModelSources(null, { credentials: [] }, null), [])
+  const cache = new AppFreeModelCache({ ttlMs: 0, now: () => 1 })
+  assert.deepEqual(await cache.load("malformed", async () => null), [])
+})
+
+test("usage ignores blank, boolean, and negative token fields", () => {
+  const blank = buildUsage({ tokens: { inputTokens: " ", outputTokens: null } }, {})
+  assert.equal(blank.windows.length, 1)
+  const invalidBalance = buildUsage({}, { remainingDollars: true })
+  assert.equal(invalidBalance.windows[0].display, "未返回余额 · 免费模型可用")
+  const negativeTokens = buildUsage({ tokens: { inputTokens: -5, outputTokens: -2 } }, {})
+  assert.equal(negativeTokens.windows.length, 1)
+})
+
+test("login rejects malformed app response shapes with CapyError", async () => {
+  const jwt = fakeJwt({ id: "client" })
+  const app = {
+    async discoverSessionId() { return "sess" },
+    async sessionJwt() { return "session-jwt" },
+    async me() { return null },
+    async organizations() { return {} },
+  }
+  const login = new LoginUseCase({ app, sources: { local: async () => ({}), browser: async () => ({}) } })
+  await assert.rejects(
+    login.complete({ clientJwt: jwt, sessionId: "sess", userId: "user" }),
+    (error) => error instanceof CapyError,
+  )
+})
+
+test("tool serialization tolerates malformed definitions and missing allowlists", () => {
+  const bridge = new PromptToolBridge()
+  assert.doesNotThrow(() => bridge.instruction([null, { function: null }, { function: { name: "ok", parameters: [] } }]))
+  assert.match(bridge.instruction([{ function: { name: "ok", parameters: [] } }]), /ok/u)
+  assert.equal(parseToolCalls('{"tool_calls":[]}', undefined), null)
+})
+
+test("tool sniffing accepts fenced envelopes and enforces the byte cap before parsing", async () => {
+  const envelope = JSON.stringify({ tool_calls: [{ name: "run", arguments: { text: "x" } }] })
+  const fenced = `\`\`\`json\n${envelope}\n\`\`\``
+  const fencedResult = await sniffToolPrefix(eventsOf([{ type: "delta", text: fenced }]), ["run"])
+  assert.equal(fencedResult.kind, "tool")
+  const oversized = JSON.stringify({ tool_calls: [{ name: "run", arguments: { text: "x".repeat(70 * 1024) } }] })
+  const oversizedResult = await sniffToolPrefix(eventsOf([{ type: "delta", text: oversized }]), ["run"])
+  assert.equal(oversizedResult.kind, "text")
+  const stream = [...(await (async () => {
+    const out = []
+    for await (const event of sniffToolStream(eventsOf([{ type: "delta", text: oversized }]), ["run"])) out.push(event)
+    return out
+  })())]
+  assert.equal(stream[0].type, "delta")
+})
+
+test("tool output reads normalize invalid paging and expire idle files before access", () => {
+  assert.deepEqual(readTextResult("x", "a\nb", { offset: 1.9, limit: 1 }), {
+    kind: "read", path: "x", content: "a", offset: 1, totalLines: 2, isError: false,
+  })
+  assert.equal(readTextResult("x", null, undefined).content, "")
+  let now = 0
+  const cache = new ToolOutputCache({ now: () => now, outputIdleMs: 10 })
+  const registry = outputRegistry()
+  const entry = outputEntry()
+  const pathName = "~/.capy/tool-outputs/jam_a:call_a.log"
+  const written = cache.handle(registry, entry, "write", { path: pathName, content: "command output" }, undefined, false)
+  assert.equal(written.status, "succeeded")
+  now = 11
+  const expired = cache.handle(registry, entry, "read", { path: pathName }, undefined, false)
+  assert.equal(expired.status, "failed")
+})
+
+test("event queues and jam subscription waits remain idempotent under races", async () => {
+  const queue = new EventQueue()
+  const next = queue[Symbol.asyncIterator]().next()
+  queue.close()
+  queue.close()
+  queue.push("late")
+  assert.deepEqual(await next, { value: undefined, done: true })
+
+  let returned = 0
+  const iterator = {
+    async next() { return await new Promise(() => {}) },
+    return() {
+      returned += 1
+      return Promise.reject(new Error("close failed"))
+    },
+  }
+  const realtime = {
+    connectTimeoutMs: 50,
+    stream({ onOpen }) {
+      onOpen()
+      return { [Symbol.asyncIterator]: () => iterator }
+    },
+  }
+  const session = new JamSession({ jamId: "jam_a", realtime, token: "token" })
+  session.start()
+  const first = session.waitSubscribed(5)
+  const second = session.waitSubscribed(5)
+  const keepAlive = new Promise((resolve) => setTimeout(resolve, 80))
+  const values = await Promise.all([first, second])
+  await keepAlive
+  assert.deepEqual(values, [false, false])
+  session.close()
+  session.close()
+  assert.equal(returned, 1)
+})
+
+test("workspace and device services fail closed on malformed lists and deduplicate ensure", async () => {
+  const resolver = new WorkspaceResolver({
+    app: {
+      async listProjects() { return {} },
+      async listDeviceWorkspaces() { return {} },
+    },
+  })
+  assert.equal(await resolver.resolve({ uid: "u", orgId: "o" }, "jwt", "C:/work"), undefined)
+
+  let calls = 0
+  let release
+  const runtime = {
+    ensure() {
+      calls += 1
+      return new Promise((resolve) => { release = resolve })
+    },
+    peek() { return null },
+    close() {},
+  }
+  const device = new DeviceUseCase(runtime)
+  const a = device.ensure({ uid: "u", orgId: "o" })
+  const b = device.ensure({ uid: "u", orgId: "o" })
+  assert.equal(calls, 1)
+  release("device")
+  assert.deepEqual(await Promise.all([a, b]), ["device", "device"])
+})
+
+test("native guard blocks even with an empty diagnostic reason", () => {
+  const guard = new NativeToolGuard()
+  guard.block("jam_a", "")
+  assert.equal(guard.isBlocked("jam_a"), true)
+  guard.unblock("jam_a")
+  assert.equal(guard.isBlocked("jam_a"), false)
+})
+
+test("SSE normalizer is safe on malformed frames and idempotent after early completion", () => {
+  const normalizer = new PublicSseNormalizer()
+  assert.deepEqual(normalizer.push(null), [])
+  assert.deepEqual(normalizer.push({ event: "assistant", data: JSON.stringify({ callId: "call", text: "hi" }) }), [{ type: "delta", text: "hi" }])
+  const early = normalizer.finish()
+  assert.equal(early[0].type, "error")
+  assert.deepEqual(normalizer.finish(), [])
+  assert.deepEqual(normalizer.push({ event: "assistant", data: "{}" }), [])
+})
+
+test("browser login accepts only HTTPS Capy pages and Capy cookie domains", () => {
+  assert.equal(isCapyPageUrl("https://capy.ai/sign-in"), true)
+  assert.equal(isCapyPageUrl("http://capy.ai/sign-in"), false)
+  assert.equal(isCapyPageUrl("https://evil.example/"), false)
+  assert.equal(isCapyCookieDomain(".clerk.capy.ai"), true)
+  assert.equal(isCapyCookieDomain("capy.example"), false)
+})
+
+test("Clerk keeps the credential unchanged and does not retain response secrets on failure", async () => {
+  const leaked = fakeJwt({ sid: "secret" })
+  const client = new ClerkClient(async () => responseJson({ token: leaked }, 401, { authorization: "Bearer rotated" }))
+  const clerk = { clientJwt: "original", sessionId: "sess" }
+  await assert.rejects(client.sessionJwt(clerk), (error) => {
+    assert.equal(error instanceof CapyError, true)
+    assert.equal(error.detail, undefined)
+    return true
+  })
+  assert.equal(clerk.clientJwt, "original")
+})
+
+test("cookie parsing rejects malformed JWTs without echoing their value", () => {
+  const payload = Buffer.from(JSON.stringify({ id: "client" })).toString("base64url")
+  const malformed = `header.${payload}`
+  const input = combineCookieInputs(`__client=${malformed}`, "session-id")
+  assert.throws(() => cookieCredentialOf(input), (error) => {
+    assert.equal(error instanceof CapyError, true)
+    assert.doesNotMatch(error.message, new RegExp(payload, "u"))
+    return true
+  })
+})
+
+test("snapshot loading degrades corrupt JSON and removes failed atomic temp files", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "capy-services-audit-"))
+  try {
+    const store = new ModelSnapshotStore({ dir })
+    writeFileSync(path.join(dir, "model-catalog.json"), "{broken", "utf8")
+    assert.deepEqual(store.load(), [])
+    const originalRename = fs.renameSync
+    fs.renameSync = () => { throw new Error("rename failed") }
+    try {
+      store.save([{ id: "model/a" }])
+    } finally {
+      fs.renameSync = originalRename
+    }
+    assert.deepEqual(readdirSync(dir).filter((name) => name.endsWith(".tmp")), [])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("attachments retry a failed shared upload instead of retaining the rejected in-flight job", async () => {
+  const uploads = new AttachmentUploads({ now: () => 0 })
+  const attachment = { name: "a.txt", mediaType: "text/plain", bytes: Buffer.from("a"), sha256: "digest-retry" }
+  let attempts = 0
+  const failed = await Promise.allSettled([
+    uploads.upload("account", [attachment], undefined, async () => {
+      attempts += 1
+      throw new Error("temporary upload failure")
+    }),
+    uploads.upload("account", [attachment], undefined, async () => {
+      attempts += 1
+      throw new Error("temporary upload failure")
+    }),
+  ])
+  assert.equal(attempts, 1)
+  assert.deepEqual(failed.map((item) => item.status), ["rejected", "rejected"])
+  const retried = await uploads.upload("account", [attachment], undefined, async () => {
+    attempts += 1
+    return [{ fileId: "file-after-retry" }]
+  })
+  assert.equal(attempts, 2)
+  assert.equal(retried[0].file.fileId, "file-after-retry")
+})
+
+test("tool sniff stream falls back after 64 KiB and stops buffering later chunks", async () => {
+  let returned = 0
+  const prefix = '{"tool_calls":[{"name":"run","arguments":{"text":"'
+  const chunks = [prefix, "x".repeat(70 * 1024), '"}}]}', "tail after fallback"]
+  async function* source() {
+    try {
+      for (const text of chunks)
+        yield { type: "delta", text }
+    } finally {
+      returned += 1
+    }
+  }
+  const output = []
+  for await (const event of sniffToolStream(source(), ["run"]))
+    output.push(event)
+  assert.equal(output.some((event) => event.type === "tool"), false)
+  assert.equal(output.filter((event) => event.type === "delta").map((event) => event.text).join(""), chunks.join(""))
+  assert.equal(returned, 1)
+})
+
+test("expired tool output is a miss and a new same-sequence record can be written", () => {
+  let now = 0
+  const cache = new ToolOutputCache({ now: () => now, outputIdleMs: 10 })
+  const oldRegistry = outputRegistry("old output")
+  const oldEntry = outputEntry()
+  const outputPath = "~/.capy/tool-outputs/jam_a:call_a.log"
+  assert.equal(cache.handle(oldRegistry, oldEntry, "write", { path: outputPath, content: "old output" }, undefined, false).status, "succeeded")
+  now = 11
+  const stale = cache.handle(oldRegistry, oldEntry, "read", { path: outputPath }, undefined, false)
+  assert.equal(stale.status, "failed")
+  const freshRegistry = outputRegistry("new output")
+  const freshEntry = outputEntry()
+  freshEntry.ledgerKey.nonce = "nonce-new"
+  assert.equal(cache.handle(freshRegistry, freshEntry, "write", { path: outputPath, content: "new output" }, undefined, false).status, "succeeded")
+  const freshRead = cache.handle(freshRegistry, freshEntry, "read", { path: outputPath }, undefined, false)
+  assert.equal(freshRead.result.content, "new output")
+})
+
+test("all concurrent subscription waits resolve cleanly when a jam closes early", async () => {
+  let returned = 0
+  const iterator = {
+    async next() { return await new Promise(() => {}) },
+    return() {
+      returned += 1
+      return Promise.reject(new Error("iterator already closed"))
+    },
+  }
+  const session = new JamSession({
+    jamId: "jam_a",
+    token: "token",
+    realtime: { stream: () => ({ [Symbol.asyncIterator]: () => iterator }) },
+  })
+  session.start()
+  const waits = [session.waitSubscribed(100), session.waitSubscribed(100), session.waitSubscribed(100)]
+  session.close()
+  assert.deepEqual(await Promise.all(waits), [false, false, false])
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  session.close()
+  assert.equal(returned, 1)
+})
+
+test("Clerk native request headers and query contract remain intact", async () => {
+  const clientJwt = fakeJwt({ id: "client" })
+  const exchangedJwt = fakeJwt({ azp: CAPY_APP_ORIGIN })
+  let request
+  const clerk = new ClerkClient(async (url, init) => {
+    request = { url, init }
+    return responseJson({ jwt: exchangedJwt })
+  })
+  assert.equal(await clerk.sessionJwt({ clientJwt, sessionId: "sess_active" }), exchangedJwt)
+  assert.match(request.url, /\/v1\/client\/sessions\/sess_active\/tokens\?_is_native=1&__clerk_api_version=2026-08-20&_clerk_js_version=6\.43\.1$/u)
+  assert.equal(request.init.headers.origin, CAPY_APP_ORIGIN)
+  assert.equal(request.init.headers["accept-language"], "en-US")
+  assert.equal(request.init.headers.priority, "u=4, i")
+  assert.equal(request.init.headers["sec-fetch-site"], "cross-site")
+  assert.equal(request.init.headers["user-agent"], UA)
+  assert.equal(request.init.headers.authorization.endsWith(clientJwt), true)
+  assert.equal(request.init.headers["content-type"], "application/x-www-form-urlencoded")
+})
+
+test("a corrupt snapshot can be atomically replaced and loaded again", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "capy-services-audit-recover-"))
+  try {
+    const store = new ModelSnapshotStore({ dir })
+    writeFileSync(path.join(dir, "model-catalog.json"), "not json", "utf8")
+    assert.deepEqual(store.load(), [])
+    store.save([{ id: "model/recovered", name: "Recovered" }])
+    assert.deepEqual(store.load(), [{ id: "model/recovered", name: "Recovered" }])
+    assert.deepEqual(readdirSync(dir).filter((name) => name.endsWith(".tmp")), [])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

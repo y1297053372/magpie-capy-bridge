@@ -1,4 +1,5 @@
-import { CapyError, toOpenAiError } from "../domain/errors.mjs";
+import { CapyError, missingFinalReply, toOpenAiError } from "../domain/errors.mjs";
+import { completeText, createDeltaReader, normalizeUsage, outputCalls, streamEvent, stringifyToolValue } from "./openai.mjs";
 
 function isRecord(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -8,29 +9,21 @@ function invalid(message) {
   return new CapyError("invalid_request", message);
 }
 
-function textOfPart(part) {
-  if (typeof part === "string")
-    return part;
-  if (!isRecord(part))
-    return "";
-  if (part.type === "input_text" || part.type === "output_text" || part.type === "text")
-    return typeof part.text === "string" ? part.text : "";
-  if (part.type === "refusal")
-    return typeof part.refusal === "string" ? part.refusal : "";
-  return "";
-}
-
 function convertContent(content) {
   if (typeof content === "string")
     return content;
-  if (!Array.isArray(content))
+  if (content == null)
     return "";
+  if (!Array.isArray(content))
+    throw invalid("content 必须是字符串或数组");
   const parts = [];
   for (const part of content) {
     if (!isRecord(part))
-      continue;
+      throw invalid("content part 必须是对象");
     if (part.type === "input_text" || part.type === "output_text" || part.type === "text") {
-      parts.push({ type: "text", text: typeof part.text === "string" ? part.text : "" });
+      if (typeof part.text !== "string")
+        throw invalid("content part 的 text 必须是字符串");
+      parts.push({ type: "text", text: part.text });
       continue;
     }
     if (part.type === "input_image" || part.type === "image_url" || part.type === "image") {
@@ -42,7 +35,7 @@ function convertContent(content) {
           : typeof part.url === "string"
             ? part.url
             : "";
-      if (!url)
+      if (!url.trim())
         throw invalid("input_image 缺少 url");
       parts.push({
         type: "image_url",
@@ -57,7 +50,7 @@ function convertContent(content) {
       const name = typeof file.filename === "string" ? file.filename : typeof file.name === "string" ? file.name : undefined;
       const data = typeof file.file_data === "string" ? file.file_data : typeof file.data === "string" ? file.data : undefined;
       const url = typeof file.url === "string" ? file.url : typeof file.file_url === "string" ? file.file_url : undefined;
-      if (!data && !url)
+      if (!data?.trim() && !url?.trim())
         throw invalid("input_file 缺少 file_data 或 file_url");
       parts.push({
         type: "file",
@@ -78,12 +71,16 @@ function convertContent(content) {
 function outputText(output) {
   if (typeof output === "string")
     return output;
-  if (Array.isArray(output))
-    return output.map(textOfPart).filter(Boolean).join("\n");
+  if (Array.isArray(output)) {
+    const parts = convertContent(output.map(part => typeof part === "string" ? { type: "text", text: part } : part));
+    if (parts.some(part => part.type !== "text"))
+      return parts;
+    return parts.map(part => part.text).filter(Boolean).join("\n");
+  }
   if (output === undefined || output === null)
     return "";
   if (isRecord(output))
-    return JSON.stringify(output);
+    return stringifyToolValue(output);
   return String(output);
 }
 
@@ -95,14 +92,14 @@ function convertInput(input) {
   const messages = [];
   for (const item of input) {
     if (!isRecord(item))
-      continue;
+      throw invalid("input 里有非对象项");
     const type = typeof item.type === "string" ? item.type : "";
     if (type === "function_call") {
       const name = typeof item.name === "string" ? item.name.trim() : "";
       if (!name)
         continue;
       const callId = typeof item.call_id === "string" ? item.call_id : typeof item.id === "string" ? item.id : "";
-      const args = typeof item.arguments === "string" ? item.arguments : JSON.stringify(item.arguments ?? {});
+      const args = stringifyToolValue(item.arguments ?? {});
       messages.push({
         role: "assistant",
         content: "",
@@ -117,6 +114,7 @@ function convertInput(input) {
         toolCallId: callId,
         name: typeof item.name === "string" && item.name ? item.name : "tool",
         content: outputText(item.output),
+        ...item.isError === true || item.is_error === true ? { isError: true } : {},
       });
       continue;
     }
@@ -125,12 +123,13 @@ function convertInput(input) {
     if (type === "message" || typeof item.role === "string") {
       const role = typeof item.role === "string" ? item.role : "user";
       if (role !== "system" && role !== "developer" && role !== "user" && role !== "assistant" && role !== "tool")
-        continue;
+        throw invalid(`不支持的 role: ${role}`);
       messages.push({
         role,
         content: convertContent(item.content),
         ...typeof item.name === "string" ? { name: item.name } : {},
         ...typeof item.tool_call_id === "string" ? { toolCallId: item.tool_call_id } : {},
+        ...role === "tool" && (item.isError === true || item.is_error === true) ? { isError: true } : {},
       });
     }
   }
@@ -157,7 +156,8 @@ function convertTools(tools) {
       },
     });
   }
-  return out.length > 0 ? out : undefined;
+  // 非空数组也可能只含暂不支持的工具。显式声明不能变成续轮沿用上次工具表。
+  return out;
 }
 
 function convertToolChoice(value) {
@@ -187,12 +187,11 @@ export function parseResponsesRequest(body) {
     throw invalid("缺少 model");
   if (body.input === undefined || body.input === null)
     throw invalid("缺少 input");
-  const messages = [];
-  if (typeof body.instructions === "string" && body.instructions.trim())
-    messages.push({ role: "system", content: body.instructions });
-  messages.push(...convertInput(body.input));
+  const messages = convertInput(body.input);
   if (messages.length === 0)
     throw invalid("input 为空");
+  if (typeof body.instructions === "string" && body.instructions.trim())
+    messages.unshift({ role: "system", content: body.instructions });
   const reasoning = isRecord(body.reasoning) ? body.reasoning : {};
   const reasoningEffort = typeof reasoning.effort === "string"
     ? reasoning.effort
@@ -230,15 +229,9 @@ export function parseResponsesRequest(body) {
   };
 }
 
-function responsesUsage(usage) {
-  const input = Math.max(0, usage?.promptTokensOverride ?? usage?.promptTokens ?? 0);
-  const output = Math.max(0, usage?.completionTokensOverride ?? usage?.completionTokens ?? 0);
-  const reasoning = Math.max(0, usage?.reasoningTokens ?? 0);
-  const inputDetails = {};
-  if (Number.isFinite(usage?.cachedTokens))
-    inputDetails.cached_tokens = Math.max(0, usage.cachedTokens);
-  if (Number.isFinite(usage?.cacheWriteTokens))
-    inputDetails.cache_write_tokens = Math.max(0, usage.cacheWriteTokens);
+function responsesUsage(usage, text, reasoningText) {
+  const { promptTokens: input, completionTokens: output, reasoningTokens: reasoning = 0, promptDetails: inputDetails }
+    = normalizeUsage(usage, text, reasoningText);
   return {
     input_tokens: input,
     output_tokens: output,
@@ -296,10 +289,11 @@ export function encodeResponsesCompletion({ id, model, createdAt, text = "", rea
   const output = [];
   if (reasoning)
     output.push(reasoningItem(`rs_${id}`, reasoning));
-  output.push(messageItem(`msg_${id}`, text));
-  calls.forEach((call, index) => {
-    output.push(functionCallItem(`fc_${id}_${index}`, call));
-  });
+  output.push(messageItem(`msg_${id}`, finishReason === "length" ? completeText(text) : text));
+  if (calls.length)
+    outputCalls(calls, id).forEach((call, index) => {
+      output.push(functionCallItem(`fc_${id}_${index}`, call));
+    });
   const incomplete = finishReason === "length";
   return new Response(JSON.stringify(responseBody({ id, model, created: createdAt }, incomplete ? "incomplete" : "completed", output, responsesUsage(usage), undefined, incomplete ? { incomplete_details: { reason: "max_output_tokens" } } : undefined)), {
     status: 200,
@@ -326,6 +320,8 @@ export function encodeResponsesStream(events, meta, usage, onCancel) {
   let text = "";
   let toolText = "";
   let emittedText = false;
+  const readText = createDeltaReader();
+  const readReasoning = createDeltaReader();
   const items = new Map;
   const closeUpstream = async () => {
     try {
@@ -442,17 +438,12 @@ export function encodeResponsesStream(events, meta, usage, onCancel) {
         }
         for (const [index, item] of [...items.entries()].sort((left, right) => left[0] - right[0]))
           output[index] = item;
-        const textTokens = usage?.estimateCompletionTokens ? usage.estimateCompletionTokens(text + toolText) : 0;
-        const reasoningTokens = usage?.estimateCompletionTokens ? usage.estimateCompletionTokens(reasoningText) : 0;
-        const completionTokens = usage?.completionTokensOverride ?? usage?.completionTokens ?? textTokens + reasoningTokens;
         const incomplete = finishReason === "length";
         push(incomplete ? "response.incomplete" : "response.completed", {
           type: incomplete ? "response.incomplete" : "response.completed",
-          response: responseBody(meta, incomplete ? "incomplete" : "completed", output.filter(Boolean), responsesUsage({
-            ...usage,
-            completionTokens,
-            reasoningTokens: usage?.reasoningTokens ?? reasoningTokens,
-          }), undefined, incomplete ? { incomplete_details: { reason: "max_output_tokens" } } : undefined),
+          response: responseBody(meta, incomplete ? "incomplete" : "completed", output.filter(Boolean),
+            responsesUsage(usage, text + toolText, reasoningText), undefined,
+            incomplete ? { incomplete_details: { reason: "max_output_tokens" } } : undefined),
         });
         closed = true;
         controller.close();
@@ -477,42 +468,41 @@ export function encodeResponsesStream(events, meta, usage, onCancel) {
       for (;;) {
         if (closed)
           return;
-        let step;
+        let event;
         try {
-          step = await iterator.next();
+          const step = await iterator.next();
+          if (closed) return;
+          event = streamEvent(step, meta.id, nextIndex);
         } catch (error) {
-          await fail(error);
-          return;
+          return fail(error);
         }
-        if (closed)
-          return;
-        if (step.done) {
-          await fail(new CapyError("upstream_unavailable", "上游流在完成前中断"));
-          return;
-        }
-        const event = step.value;
         if (event.type === "reasoning") {
+          const part = readReasoning(event.text);
+          if (!part) continue;
           startReasoning();
-          reasoningText += event.text;
+          reasoningText += part;
           push("response.reasoning_summary_text.delta", {
             type: "response.reasoning_summary_text.delta",
             item_id: reasoningId,
             output_index: reasoningIndex,
             summary_index: 0,
-            delta: event.text,
+            delta: part,
           });
           return;
         }
         if (event.type === "delta") {
+          if (event.fallback) return fail(missingFinalReply());
+          const part = readText(event.text);
+          if (!part) continue;
           startMessage();
           emittedText = true;
-          text += event.text;
+          text += part;
           push("response.output_text.delta", {
             type: "response.output_text.delta",
             item_id: messageId,
             output_index: messageIndex,
             content_index: 0,
-            delta: event.text,
+            delta: part,
           });
           return;
         }
@@ -520,13 +510,13 @@ export function encodeResponsesStream(events, meta, usage, onCancel) {
           if (!emittedText && event.text) {
             startMessage();
             emittedText = true;
-            text = event.text;
+            text = completeText(event.text);
             push("response.output_text.delta", {
               type: "response.output_text.delta",
               item_id: messageId,
               output_index: messageIndex,
               content_index: 0,
-              delta: event.text,
+              delta: text,
             });
             return;
           }
@@ -534,19 +524,15 @@ export function encodeResponsesStream(events, meta, usage, onCancel) {
         }
         if (event.type === "tool") {
           sendCreated();
-          const calls = Array.isArray(event.calls) ? event.calls : [];
-          for (let index = 0; index < calls.length; index += 1) {
-            const call = calls[index];
+          for (const call of event.calls) {
             const outputIndex = nextIndex++;
             const itemId = `fc_${meta.id}_${outputIndex}`;
-            const callId = typeof call.id === "string" && call.id ? call.id : `call_${meta.id}_${outputIndex}`;
-            const withId = { id: callId, name: call.name, arguments: call.arguments };
-            const item = functionCallItem(itemId, withId);
+            const item = functionCallItem(itemId, call);
             toolText += `${call.name}${call.arguments}`;
             push("response.output_item.added", {
               type: "response.output_item.added",
               output_index: outputIndex,
-              item: functionCallItem(itemId, withId, "in_progress", ""),
+              item: functionCallItem(itemId, call, "in_progress", ""),
             });
             push("response.function_call_arguments.delta", {
               type: "response.function_call_arguments.delta",
@@ -623,6 +609,8 @@ export function encodeResponsesToolStream(meta, calls, usage) {
     output_index: 0,
     item: messageItem(messageId, "", "in_progress"),
   });
+  const part = { item_id: messageId, output_index: 0, content_index: 0, part: message.content[0] };
+  push("response.content_part.added", { type: "response.content_part.added", ...part });
   push("response.output_text.done", {
     type: "response.output_text.done",
     item_id: messageId,
@@ -630,12 +618,13 @@ export function encodeResponsesToolStream(meta, calls, usage) {
     content_index: 0,
     text: "",
   });
+  push("response.content_part.done", { type: "response.content_part.done", ...part });
   push("response.output_item.done", {
     type: "response.output_item.done",
     output_index: 0,
     item: message,
   });
-  calls.forEach((call, index) => {
+  outputCalls(calls, meta.id).forEach((call, index) => {
     const outputIndex = index + 1;
     const id = `fc_${meta.id}_${index}`;
     const item = functionCallItem(id, call);

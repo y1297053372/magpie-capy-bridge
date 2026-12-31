@@ -31,6 +31,22 @@ test("matchCapyBootstrapProbe：匹配三种探测形状（两种斜杠、末尾
   assert.deepEqual(matchCapyBootstrapProbe(`ls -1Ap '${W}/.claude/skills' 2>/dev/null`, W), { kind: "skills", dir: ".claude/skills", root: W });
   assert.deepEqual(matchCapyBootstrapProbe(`git -C '${W}' rev-parse --show-toplevel`, W), { kind: "git-toplevel", root: W });
   assert.deepEqual(matchCapyBootstrapProbe(`git -C '${W.replaceAll("\\", "/")}' rev-parse --show-toplevel 2>/dev/null`, W), { kind: "git-toplevel", root: W });
+  assert.deepEqual(
+    matchCapyBootstrapProbe(`git -C '${W}' ls-files -z --cached --others --exclude-standard -- ':(glob)**/AGENTS.md'`, W),
+    { kind: "git-ls-files-agents", root: W },
+  );
+  assert.deepEqual(
+    matchCapyBootstrapProbe(`git -C '${W.replaceAll("\\", "/")}' ls-files -z --cached --others --exclude-standard -- '.cursor/rules/*' '.capy/rules/*' 2>/dev/null`, W),
+    { kind: "git-ls-files-rules", root: W },
+  );
+  assert.deepEqual(
+    matchCapyBootstrapProbe(`git -C 'F:/project/demo' ls-files -z --cached --others --exclude-standard -- ':(glob)**/AGENTS.md'`, W, "F:\\project\\demo"),
+    { kind: "git-ls-files-agents", root: W },
+  );
+  assert.deepEqual(
+    matchCapyBootstrapProbe(`git -C 'F:/project/demo' ls-files -z --cached --others --exclude-standard -- '.cursor/rules/*' '.capy/rules/*'`, W, "F:\\project\\demo"),
+    { kind: "git-ls-files-rules", root: W },
+  );
 });
 
 test("matchCapyBootstrapProbe：非 Capy 临时根、其它 worktree、复合命令一律放行", () => {
@@ -41,6 +57,8 @@ test("matchCapyBootstrapProbe：非 Capy 临时根、其它 worktree、复合命
   assert.equal(matchCapyBootstrapProbe(`ls -1Ap '${W}/.agents/skills' && rm -rf /tmp/x`, W), null);
   assert.equal(matchCapyBootstrapProbe(`echo hi && ${`ls -1Ap '${W}/.agents/skills'`}`, W), null);
   assert.equal(matchCapyBootstrapProbe(`ls -la '${W}/.agents/skills'`, W), null);
+  assert.equal(matchCapyBootstrapProbe(`git -C '${W}' ls-files -z --cached --others --exclude-standard -- '*.secret'`, W), null);
+  assert.equal(matchCapyBootstrapProbe(`git -C '${W}' ls-files -z --cached --others --exclude-standard -- ':(glob)**/AGENTS.md' && echo hi`, W), null);
   assert.equal(matchCapyBootstrapProbe("echo hi", W), null);
   assert.equal(matchCapyBootstrapProbe(null, W), null);
 });
@@ -86,6 +104,16 @@ test("runCapyBootstrapProbe：git rev-parse 在非仓库目录返回 128，在�
     assert.equal(repo.exitCode, 0);
     assert.equal(repo.isError, false);
     assert.equal(repo.stdout.trim().toLowerCase().replaceAll("\\", "/"), base.toLowerCase().replaceAll("\\", "/"));
+
+    writeFileSync(path.join(base, "AGENTS.md"), "# rules\n");
+    mkdirSync(path.join(base, ".cursor", "rules"), { recursive: true });
+    writeFileSync(path.join(base, ".cursor", "rules", "demo.mdc"), "# demo\n");
+    const agentsOut = await runCapyBootstrapProbe({ kind: "git-ls-files-agents" }, { effectiveRoot: base });
+    assert.equal(agentsOut.exitCode, 0);
+    assert.equal(agentsOut.stdout, "AGENTS.md\0");
+    const rulesOut = await runCapyBootstrapProbe({ kind: "git-ls-files-rules" }, { effectiveRoot: base });
+    assert.equal(rulesOut.exitCode, 0);
+    assert.equal(rulesOut.stdout, ".cursor/rules/demo.mdc\0");
   } finally {
     rmSync(base, { recursive: true, force: true });
   }

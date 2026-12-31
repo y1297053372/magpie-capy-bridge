@@ -1,5 +1,8 @@
 export class NativeToolGuard {
   blocked = new Map;
+  constructor(isRecoveryJam) {
+    this.isRecoveryJam = isRecoveryJam;
+  }
   block(jamId, reason) {
     if (!jamId)
       return;
@@ -15,6 +18,6 @@ export class NativeToolGuard {
     return this.blocked.get(String(jamId)) ?? "";
   }
   isBlocked(jamId) {
-    return Boolean(this.reasonOf(jamId));
+    return Boolean(jamId) && this.blocked.has(String(jamId));
   }
 }

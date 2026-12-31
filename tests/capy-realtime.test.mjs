@@ -8,6 +8,7 @@ import assert from "node:assert/strict"
 import { RealtimeClient, RealtimeUnavailableError } from "../src/capy/adapters/capy/realtime-client.mjs"
 import { CAPY_APP_ORIGIN, CAPY_REALTIME } from "../src/capy/adapters/capy/endpoints.mjs"
 import { UA } from "../src/capy/adapters/capy/client-version.mjs"
+import { JamSession } from "../src/capy/application/jam-session.mjs"
 
 class FakeWebSocket {
   static instances = []
@@ -45,6 +46,47 @@ class FakeWebSocket {
 
 function delta(jamId, value) {
   return JSON.stringify({ type: "delta", jamId, delta: value })
+}
+
+for (const mode of ["slow-open", "no-ack", "late-open", "no-open", "cancel"]) {
+  test("订阅交接：真实适配器区分握手和订阅确认 " + mode, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    FakeWebSocket.instances = []
+    const realtime = new RealtimeClient({ WebSocketImpl: FakeWebSocket })
+    const session = new JamSession({ realtime, jamId: "slow" })
+    session.start()
+    t.after(() => session.close())
+    const ws = FakeWebSocket.instances[0]
+    let result
+    const waiting = session.waitSubscribed().then(value => { result = value })
+    const advance = async ms => {
+      t.mock.timers.tick(ms)
+      await new Promise(resolve => setImmediate(resolve))
+    }
+    if (mode === "cancel") {
+      session.close()
+      await advance(1)
+    } else if (mode === "no-open") {
+      await advance(11999)
+      assert.equal(result, undefined)
+      await advance(1)
+    } else {
+      const delay = mode === "slow-open" ? 6500 : mode === "late-open" ? 11000 : 0
+      await advance(delay)
+      assert.equal(result, undefined)
+      ws.open()
+      const remaining = Math.min(5000, 12000 - delay)
+      await advance(remaining - 1)
+      assert.equal(result, undefined)
+      if (mode === "slow-open") ws.message(JSON.stringify({ type: "subscribed", scopes: ["jam:slow"] }))
+      await advance(1)
+    }
+    assert.equal(result, mode === "slow-open")
+    await waiting
+    session.close()
+    assert.equal(ws.readyState, 3)
+    assert.equal(FakeWebSocket.instances.length, 1)
+  })
 }
 
 test("RealtimeClient：连接 realtime、auth + subscribe、text-delta 与 run-end done", async () => {
@@ -149,6 +191,21 @@ test("RealtimeClient：message_user final 补齐文本且不与 text-delta 重�
   assert.deepEqual(await dedupFirst, { value: { type: "delta", text: "OK" }, done: false })
   assert.deepEqual(await dedup.next(), { value: { type: "done" }, done: false })
   assert.equal((await dedup.next()).done, true)
+})
+
+test("RealtimeClient：settled 后新一轮已开始，断开不能沿用前一轮的完成状态", async () => {
+  FakeWebSocket.instances = []
+  const client = new RealtimeClient({ WebSocketImpl: FakeWebSocket })
+  const iterator = client.stream({ jamId: "jam_1" })
+  const first = iterator.next()
+  const ws = FakeWebSocket.instances[0]
+  ws.open()
+  ws.message(delta("jam_1", { type: "turn-end", outcome: "settled" }))
+  ws.message(delta("jam_1", { type: "turn-start" }))
+  ws.message(delta("jam_1", { type: "llm-event", event: { type: "text-delta", text: "半句" } }))
+  ws.close(1006, "")
+  assert.equal((await first).value.text, "半句")
+  await assert.rejects(iterator.next(), RealtimeUnavailableError)
 })
 
 test("RealtimeClient：provider-error 映射为 CapyError，run-end failed 产出 failed", async () => {
@@ -257,6 +314,103 @@ test("RealtimeClient：缺少 WebSocket 时标记不可用，isAvailable 变 fal
   )
   assert.equal(client.isAvailable(), false)
 })
+
+test("用量对账：空步骤不能覆盖 finish，已上报步骤不再累加总数", async () => {
+  FakeWebSocket.instances = []
+  const client = new RealtimeClient({ WebSocketImpl: FakeWebSocket, settleMs: 5 })
+  const iterator = client.stream({ jamId: "jam_1" })
+  const first = iterator.next()
+  const ws = FakeWebSocket.instances[0]
+  ws.open()
+  const emit = (type, usage) => ws.message(delta("jam_1", { type: "llm-event", event: { type, usage } }))
+  emit("step-finish", { inputTokens: null, outputTokens: " " })
+  emit("finish", { inputTokens: false, prompt_tokens: "35", outputTokens: 0 })
+  emit("step-start")
+  emit("step-finish", { inputTokens: "40", outputTokens: 12, cacheReadTokens: null })
+  emit("step-start")
+  emit("step-finish", { outputTokens: 2 })
+  emit("step-start")
+  emit("step-finish", {})
+  emit("finish", { inputTokens: 40, outputTokens: 14 })
+  ws.message(delta("jam_1", { type: "llm-event", event: { type: "text-delta", text: "ok" } }))
+  ws.message(delta("jam_1", { type: "run-end", status: "done" }))
+  const events = [(await first).value]
+  for await (const event of iterator) events.push(event)
+  assert.deepEqual(events.filter(e => e.type === "usage").map(e => e.usage), [
+    { inputTokens: 35, outputTokens: 0 }, { inputTokens: 40, outputTokens: 12 }, { outputTokens: 2 },
+  ])
+})
+
+async function replayUsage(events) {
+  const client = new RealtimeClient({ WebSocketImpl: FakeWebSocket })
+  const iterator = client.stream({ jamId: "usage" })
+  const first = iterator.next()
+  const ws = FakeWebSocket.instances.at(-1)
+  ws.open()
+  for (const [type, usage] of events) {
+    ws.message(delta("usage", type === "turn-start" || type === "run-start"
+      ? { type } : { type: "llm-event", event: { type, usage } }))
+  }
+  ws.message(delta("usage", { type: "run-end", status: "done" }))
+  const output = [(await first).value]
+  for await (const event of iterator) output.push(event)
+  return output.filter(e => e.type === "usage").map(e => e.usage)
+}
+
+for (const [scenario, step, missing] of [
+  ["仅输入", { inputTokens: 270 }, { outputTokens: 23, reasoningTokens: 7 }],
+  ["缺推理", { inputTokens: 270, outputTokens: 23 }, { reasoningTokens: 7 }],
+  ["缺输入", { outputTokens: 23 }, { inputTokens: 270, reasoningTokens: 7 }],
+  ["只给推理", { reasoningTokens: 7 }, { inputTokens: 270, outputTokens: 23 }],
+  ["明确零", { inputTokens: 0, outputTokens: 0, reasoningTokens: 0 }, null],
+]) {
+  test("实时用量补缺：" + scenario + "，合计只补漏项", async () => {
+    const usage = await replayUsage([
+      ["step-finish", step],
+      ["finish", { prompt_tokens: "270", completion_tokens: 23, reasoning_tokens: 7 }],
+    ])
+    assert.deepEqual(usage, missing ? [step, missing] : [step])
+  })
+}
+
+test("实时用量补缺：多步仅补缺失步骤的差额，不重复累加，不用合计覆盖输入和缓存读快照", async () => {
+  const a = { inputTokens: 120, outputTokens: 12, reasoningTokens: 3, cacheReadTokens: 55 }
+  const b = { inputTokens: 270, cacheReadTokens: 0, cacheWriteTokens: 4 }
+  assert.deepEqual(await replayUsage([
+    ["step-finish", a], ["step-start"], ["step-finish", b],
+    ["finish", { inputTokens: 390, outputTokens: 23, reasoningTokens: 7, cacheReadTokens: 55, cacheWriteTokens: 10 }],
+  ]), [a, b, { outputTokens: 11, reasoningTokens: 4, cacheWriteTokens: 6 }])
+})
+
+test("实时用量补缺：空步骤、仅明细的合计和合法零，已知累计值不倒扣", async () => {
+  const step = { inputTokens: 25, outputTokens: 8, reasoningTokens: 6 }
+  assert.deepEqual(await replayUsage([
+    ["step-finish", step], ["step-finish", {}],
+    ["finish", { inputTokens: 50, outputTokens: 9, reasoningTokens: 4, cacheReadInputTokens: 0 }],
+    ["step-finish", { inputTokens: 10, outputTokens: 2 }],
+    ["finish", { cache_creation_input_tokens: "0", reasoning_tokens: 0 }],
+  ]), [step, { outputTokens: 1, cacheReadTokens: 0 }, { inputTokens: 10, outputTokens: 2 },
+    { cacheWriteTokens: 0, reasoningTokens: 0 }])
+})
+
+test("实时用量补缺：无缺失的各步骤优先，合计冲突和非法字段不改写已报读数", async () => {
+  const a = { inputTokens: 100, outputTokens: 10, cacheWriteTokens: 1, reasoningTokens: 2 }
+  const b = { inputTokens: 150, outputTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0 }
+  assert.deepEqual(await replayUsage([
+    ["step-finish", a], ["step-finish", b],
+    ["finish", { inputTokens: 250, outputTokens: 30, cacheWriteTokens: 10, reasoningTokens: 6, cachedTokens: false }],
+  ]), [a, b])
+})
+
+for (const reset of ["start", "turn-start", "run-start", "finish"]) {
+  test("实时用量补缺：" + reset + " 后不能把上一生成的字段带入新合计", async () => {
+    const before = { inputTokens: 90, outputTokens: 9, cacheReadTokens: 4, reasoningTokens: 2 }
+    const after = { inputTokens: 140, outputTokens: 12, cacheReadTokens: 10, reasoningTokens: 0 }
+    assert.deepEqual(await replayUsage([
+      ["step-finish", before], [reset], ["step-finish", { outputTokens: 12 }], ["finish", after],
+    ]), [before, { outputTokens: 12 }, { inputTokens: 140, cacheReadTokens: 10, reasoningTokens: 0 }])
+  })
+}
 
 test("RealtimeClient：step-finish usage 保留 cacheWriteTokens 与 reasoningTokens", async () => {
   FakeWebSocket.instances = []

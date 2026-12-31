@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -21,8 +22,8 @@ export function rememberDesktopVersion(version) {
 export const DEFAULT_VERSION_TTL_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_VERSION_TIMEOUT_MS = 6000;
 export const VERSION_FAILURE_TTL_MS = 5 * 60 * 1000;
-const VERSION_RE = /Version\s+(\d+\.\d+\.\d+)/;
-const MANIFEST_VERSION_RE = /^version:\s*(\d+\.\d+\.\d+)\s*$/m;
+const VERSION_RE = /\bVersion\s+(\d+\.\d+\.\d+)(?=$|[\s<"'])/u;
+const MANIFEST_VERSION_RE = /^version:[ \t]*(\d+\.\d+\.\d+)[ \t]*$/mu;
 
 export function parseManifestVersion(text) {
   return MANIFEST_VERSION_RE.exec(String(text ?? ""))?.[1] ?? null;
@@ -43,6 +44,27 @@ export function desktopSecChUa() {
   return `"Not:A-Brand";v="8", "Chromium";v="${major}"`;
 }
 
+// 同一进程内按探测成功的顺序替换文件。写入失败不影响上次完整缓存。
+const pendingWrites = new Map();
+function persistVersion(file, version, at) {
+  const previous = pendingWrites.get(file) ?? Promise.resolve();
+  const pending = previous.then(async () => {
+    await fs.promises.mkdir(path.dirname(file), { recursive: true });
+    const tmp = file + "." + randomUUID() + ".tmp";
+    let written = false;
+    try {
+      await fs.promises.writeFile(tmp, JSON.stringify({ version, at }), { flag: "wx", mode: 0o600 });
+      written = true;
+      await fs.promises.rename(tmp, file);
+    } catch (error) {
+      if (written || error?.code !== "EEXIST") await fs.promises.unlink(tmp).catch(() => {});
+    }
+  }).catch(() => {}).finally(() => {
+    if (pendingWrites.get(file) === pending) pendingWrites.delete(file);
+  });
+  pendingWrites.set(file, pending);
+}
+
 export function createDesktopVersionProbe(options = {}) {
   const fetchImpl = options.fetchImpl ?? fetch;
   const downloadUrl = options.downloadUrl ?? CAPY_DOWNLOAD_URL;
@@ -51,15 +73,15 @@ export function createDesktopVersionProbe(options = {}) {
   const manifestTimeoutMs = Number(options.manifestTimeoutMs) > 0 ? Number(options.manifestTimeoutMs) : Math.min(timeoutMs, 4000);
   const now = options.now ?? Date.now;
   const cacheFile = typeof options.stateDir === "string" && options.stateDir.trim()
-    ? path.join(options.stateDir, "desktop-version.json")
+    ? path.resolve(options.stateDir, "desktop-version.json")
     : "";
   let cached = null;
   if (cacheFile) {
     try {
       const saved = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
       if (typeof saved?.version === "string" && /^\d+\.\d+\.\d+$/u.test(saved.version)) {
-        // atMs=0 表示本地落盘缓存仅供兜底与首屏 UA，不命中新鲜 TTL，后台照常探测最新版本。
-        cached = { version: saved.version, atMs: 0 };
+        // atMs=null 表示本地落盘缓存仅供兜底与首屏 UA，不命中新鲜 TTL，后台照常探测最新版本。
+        cached = { version: saved.version, atMs: null };
         rememberDesktopVersion(saved.version);
       }
     } catch {}
@@ -87,52 +109,44 @@ export function createDesktopVersionProbe(options = {}) {
     negativeUntil = 0;
     warned = false;
     rememberDesktopVersion(version);
-    if (cacheFile) {
-      const dir = path.dirname(cacheFile);
-      void fs.promises.mkdir(dir, { recursive: true })
-        .then(() => fs.promises.writeFile(cacheFile, JSON.stringify({ version, at: now() }), "utf8"))
-        .catch(() => {});
-    }
+    if (cacheFile) persistVersion(cacheFile, version, cached.atMs);
   }
 
-  async function fetchManifestVersion() {
-    // manifest 与下载页使用各自的超时信号：此前共用一个 6s controller，
-    // manifest 超时后 controller 已 abort，随后的下载页请求一发出就失败。
+  // 两个来源各有独立的截止时间，覆盖响应正文读取和忽略取消信号的实现。
+  async function fetchText(url, ms, headers = {}) {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), Math.max(1, manifestTimeoutMs));
-    try {
-      const response = await fetchImpl(CAPY_UPDATE_MANIFEST_URL, {
+    let timer;
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(controller.signal.reason);
+      }, Math.max(1, ms));
+    });
+    async function read() {
+      const response = await fetchImpl(url, {
         signal: controller.signal,
-        headers: { "user-agent": UA, accept: "text/yaml, text/plain;q=0.9, */*;q=0.1" }
+        headers: { "user-agent": UA, ...headers }
       });
-      if (!response?.ok)
-        return null;
-      return parseManifestVersion(await response.text());
-    } catch {
-      return null;
+      if (!response?.ok) throw new Error("HTTP " + response?.status);
+      return response.text();
+    }
+    try {
+      return await Promise.race([read(), deadline]);
     } finally {
-      clearTimeout(timeoutId);
+      clearTimeout(timer);
     }
   }
 
   async function probe() {
-    const manifestVersion = await fetchManifestVersion();
+    const manifestVersion = await fetchText(CAPY_UPDATE_MANIFEST_URL, manifestTimeoutMs, {
+      accept: "text/yaml, text/plain;q=0.9, */*;q=0.1"
+    }).then(parseManifestVersion).catch(() => null);
     if (manifestVersion) {
       noteSuccess(manifestVersion);
       return manifestVersion;
     }
-    const controller = new AbortController;
-    const timeoutId = setTimeout(() => controller.abort(), Math.max(1, timeoutMs));
     try {
-      const response = await fetchImpl(downloadUrl, {
-        signal: controller.signal,
-        headers: { "user-agent": UA }
-      });
-      if (!response.ok) {
-        noteFailure(`HTTP ${response.status}`);
-        return fallbackVersion();
-      }
-      const html = await response.text();
+      const html = await fetchText(downloadUrl, timeoutMs);
       const version = parseDesktopVersion(html);
       if (!version) {
         noteFailure("下载页与 manifest 都没有版本号");
@@ -141,17 +155,17 @@ export function createDesktopVersionProbe(options = {}) {
       noteSuccess(version);
       return version;
     } catch (error) {
-      noteFailure(error instanceof Error ? error.message : String(error));
+      const reason = /^HTTP [1-5]\d{2}$/u.test(error?.message) ? error.message
+        : error?.name === "AbortError" || error?.name === "TimeoutError" ? "请求超时" : "请求失败";
+      noteFailure(reason);
       return fallbackVersion();
-    } finally {
-      clearTimeout(timeoutId);
     }
   }
 
   return {
     cachedVersion: () => cached?.version ?? FALLBACK_DESKTOP_VERSION,
     async currentVersion() {
-      if (cached && now() - cached.atMs < ttlMs)
+      if (cached && cached.atMs !== null && now() - cached.atMs < ttlMs)
         return cached.version;
       if (now() < negativeUntil)
         return fallbackVersion();

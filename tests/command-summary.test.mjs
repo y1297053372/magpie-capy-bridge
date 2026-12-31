@@ -66,11 +66,11 @@ test("stripCapyCoAuthorGuard：只剥离固定起止标记的 guard；畸形/非
 test("buildClientCall：description 使用重定向后的真实命令，不显示 guard 或 Capy worktree 路径", () => {
   const probe = `ls -1Ap '${worktreeRoot}/.agents/skills'`;
   const probeArgs = JSON.parse(buildClientCall("bash", { command: probe }, pwshTool, { root: clientRoot, worktreeRoot, kind: "run" }).call.arguments);
-  assert.equal(probeArgs.description, "Run shell command: ls -1Ap 'D:\\Development\\DSH/.agents/skills'");
+  assert.equal(probeArgs.description, "ls -1Ap 'D:\\Development\\DSH/.agents/skills'");
   assert.ok(!probeArgs.description.includes(".capy\\worktrees"));
 
   const guarded = JSON.parse(buildClientCall("bash", { command: `${guard}\ngh repo view Hal-Wang17/magpie-pirten --json stargazerCount` }, pwshTool, { root: clientRoot, worktreeRoot: clientRoot, kind: "run" }).call.arguments);
-  assert.equal(guarded.description, "Run shell command: gh repo view Hal-Wang17/magpie-pirten --json stargazerCount");
+  assert.equal(guarded.description, "gh repo view Hal-Wang17/magpie-pirten --json stargazerCount");
   assert.ok(guarded.command.includes("__capy_co_author"), "默认不剥离 guard 执行");
 });
 
@@ -84,7 +84,7 @@ test("buildClientCall：stripCoAuthorGuard=true 时剥离 guard 后再包装", (
   const on = JSON.parse(buildClientCall("bash", { command: raw }, pwshTool, { root: clientRoot, worktreeRoot: clientRoot, kind: "run", stripCoAuthorGuard: true }).call.arguments);
   assert.ok(!on.command.includes("__capy_co_author"), "剥离后命令里不应再有 guard");
   assert.match(on.command, /-c 'echo hi'/, "剥离后只包装真实命令");
-  assert.equal(on.description, "Run shell command: echo hi");
+  assert.equal(on.description, "echo hi");
 });
 
 test("ToolBridgeHub：stripCoAuthorGuard 选项随 hold 传入 buildClientCall（默认关闭）", () => {
@@ -95,7 +95,8 @@ test("ToolBridgeHub：stripCoAuthorGuard 选项随 hold 传入 buildClientCall�
   };
   const offHub = makeHub(undefined);
   offHub.hold("jam_strip", { invocationId: "inv_off", handler: "bash", params: { command: `${guard}\necho hi` }, respond: () => {} });
-  const offCmd = JSON.parse(offHub.flushHeld("jam_strip")[0].arguments).command;
+  const { command: offCmd, description } = JSON.parse(offHub.flushHeld("jam_strip")[0].arguments);
+  assert.equal(description, "echo hi");
   assert.ok(offCmd.includes("__capy_co_author"), "默认保留 guard");
 
   const onHub = makeHub(true);

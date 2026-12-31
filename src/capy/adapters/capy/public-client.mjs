@@ -1,9 +1,36 @@
 import { CapyError, mapUpstream } from "../../domain/errors.mjs";
 import { decodeSseStream } from "../../protocol/sse.mjs";
 import { createGuardedFetch } from "../platform/guarded-fetch.mjs";
-import { fetchWith429Retry, MAX_429_RETRIES, requestJson } from "../platform/http.mjs";
+import { fetchWith429Retry, MAX_429_RETRIES, parseRetryAfterMs, requestJson } from "../platform/http.mjs";
 import { UA } from "./client-version.mjs";
 import { CAPY_PUBLIC, publicHeaders } from "./endpoints.mjs";
+
+function publicError(response, body, text) {
+  return mapUpstream(response.status, body, text.slice(0, 300),
+    parseRetryAfterMs(response.headers.get("retry-after")) ?? undefined);
+}
+
+async function publicJson(fetchImpl, url, init, timeoutMs) {
+  init.signal?.throwIfAborted();
+  const { response, body, text } = await requestJson(fetchImpl, url, init, timeoutMs).catch(error => {
+    init.signal?.throwIfAborted();
+    throw error;
+  });
+  if (!response.ok)
+    throw publicError(response, body, text);
+  return body;
+}
+
+async function errorBody(response, signal) {
+  try {
+    return await response.text();
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (error?.name === "AbortError") throw error;
+    return "";
+  }
+}
+
 function rawModels(items) {
   if (!Array.isArray(items))
     return [];
@@ -68,9 +95,7 @@ export class CapyPublicClient {
     this.sseIdleMs = Math.max(1, options.sseIdleMs ?? DEFAULT_SSE_IDLE_MS);
   }
   async listModels(apiKey, signal) {
-    const { response, body, text } = await requestJson(this.fetchImpl, `${CAPY_PUBLIC}/models`, { method: "GET", headers: publicHeaders(apiKey), ...signal ? { signal } : {} }, 20000);
-    if (!response.ok)
-      throw mapUpstream(response.status, body, text.slice(0, 300));
+    const body = await publicJson(this.fetchImpl, `${CAPY_PUBLIC}/models`, { method: "GET", headers: publicHeaders(apiKey), ...signal ? { signal } : {} }, 20000);
     const record = body;
     const fallback = modelDefault(record.default);
     return {
@@ -80,6 +105,7 @@ export class CapyPublicClient {
   }
   async* streamThread(apiKey, threadId, signal) {
     const url = `${CAPY_PUBLIC}/threads/${encodeURIComponent(threadId)}/stream?until=run`;
+    signal?.throwIfAborted();
     let response;
     try {
       response = await fetchWith429Retry(this.fetchImpl, url, {
@@ -93,15 +119,15 @@ export class CapyPublicClient {
     } catch (error) {
       if (signal?.aborted)
         throw error;
-      throw new CapyError("upstream_unavailable", `连接 Capy 流失败：${errorText(error)}`, { cause: error });
+      throw new CapyError("upstream_unavailable", "连接 Capy 流失败");
     }
     if (!response.ok) {
-      const text = await response.text().catch(() => "");
+      const text = await errorBody(response, signal);
       let body = null;
       try {
         body = JSON.parse(text);
       } catch {}
-      throw mapUpstream(response.status, body, text.slice(0, 300));
+      throw publicError(response, body, text);
     }
     if (!response.body)
       throw new CapyError("upstream_unavailable", "Capy 流没有响应体");
@@ -131,10 +157,10 @@ export class CapyPublicClient {
       };
     }
   }
-  async uploadFiles(apiKey, files, signal) {
+  async uploadFiles(apiKey, files, signal, onUploaded) {
     if (files.length === 0)
       return [];
-    const { response, body, text } = await requestJson(this.fetchImpl, `${CAPY_PUBLIC}/files`, {
+    const body = await publicJson(this.fetchImpl, `${CAPY_PUBLIC}/files`, {
       method: "POST",
       headers: publicHeaders(apiKey, { "content-type": "application/json" }),
       body: JSON.stringify({
@@ -146,8 +172,6 @@ export class CapyPublicClient {
       }),
       ...signal ? { signal } : {}
     }, 30000);
-    if (!response.ok)
-      throw mapUpstream(response.status, body, text.slice(0, 300));
     const targets = body?.targets;
     if (!Array.isArray(targets) || targets.length !== files.length) {
       throw new CapyError("upstream_error", "Capy 没有返回足够的文件上传目标");
@@ -161,8 +185,11 @@ export class CapyPublicClient {
     });
     const out = new Array(jobs.length);
     let next = 0;
+    let failure;
     const workers = Array.from({ length: Math.min(3, jobs.length) }, async () => {
       for (;; ) {
+        if (failure) return;
+        signal?.throwIfAborted();
         const index = next++;
         if (index >= jobs.length)
           return;
@@ -180,18 +207,15 @@ export class CapyPublicClient {
             ...signal ? { signal } : {}
           });
         } catch (error) {
-          if (error instanceof DOMException && error.name === "TimeoutError") {
-            throw new CapyError("upstream_timeout", "附件上传超时", { cause: error });
-          }
-          if (signal?.aborted)
-            throw error;
-          throw new CapyError("upstream_unavailable", `附件上传失败：${errorText(error)}`, { cause: error });
+          if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+          const timeout = error?.name === "TimeoutError";
+          throw new CapyError(timeout ? "upstream_timeout" : "upstream_error",
+            timeout ? "附件上传超时，结果未知" : "附件上传连接中断，结果未知", { cause: error, retryable: false });
         }
         if (!put.ok) {
-          const detail = await put.text().catch(() => "");
-          throw new CapyError("upstream_error", `附件上传失败（HTTP ${put.status}）`, {
-            detail: detail.slice(0, 200)
-          });
+          // 读完错误响应以保留取消语义，存储服务的正文不作为诊断信息。
+          await errorBody(put, signal);
+          throw new CapyError("upstream_error", `附件上传失败（HTTP ${put.status}）`);
         }
         out[index] = {
           fileId: job.target.fileId,
@@ -199,26 +223,22 @@ export class CapyPublicClient {
           mediaType: job.file.mediaType,
           sizeBytes: job.file.bytes.length
         };
+        onUploaded?.(index, out[index]);
       }
-    });
+    }).map(worker => worker.catch(error => { failure ??= error; }));
+    // 有错误时停止领取新任务，但已发出的 PUT 仍可能成功，等它们各自确认。
     await Promise.all(workers);
+    if (failure) throw failure;
     return out;
   }
   async usage(apiKey, signal) {
-    const { response, body, text } = await requestJson(this.fetchImpl, `${CAPY_PUBLIC}/usage`, { method: "GET", headers: publicHeaders(apiKey), ...signal ? { signal } : {} }, 20000);
-    if (!response.ok)
-      throw mapUpstream(response.status, body, text.slice(0, 300));
+    const body = await publicJson(this.fetchImpl, `${CAPY_PUBLIC}/usage`, { method: "GET", headers: publicHeaders(apiKey), ...signal ? { signal } : {} }, 20000);
     return body ?? {};
   }
   async balance(apiKey, signal) {
-    const { response, body, text } = await requestJson(this.fetchImpl, `${CAPY_PUBLIC}/usage/balance`, { method: "GET", headers: publicHeaders(apiKey), ...signal ? { signal } : {} }, 20000);
-    if (!response.ok)
-      throw mapUpstream(response.status, body, text.slice(0, 300));
+    const body = await publicJson(this.fetchImpl, `${CAPY_PUBLIC}/usage/balance`, { method: "GET", headers: publicHeaders(apiKey), ...signal ? { signal } : {} }, 20000);
     return body ?? {};
   }
-}
-function errorText(error) {
-  return error instanceof Error ? error.message : String(error);
 }
 async function readWithIdleDeadline(promise, idleMs) {
   let timer;

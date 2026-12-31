@@ -14,6 +14,11 @@ function nonEmptyString(value, field) {
   return value.trim();
 }
 
+function absoluteDirectory(value) {
+  return typeof value === "string" && !value.includes("\0")
+    && (path.posix.isAbsolute(value) || /^[A-Za-z]:[\\/]/u.test(value) || /^\\\\[^\\/]+[\\/][^\\/]+/u.test(value));
+}
+
 function stringMap(value, field) {
   if (value === undefined)
     return undefined;
@@ -72,6 +77,8 @@ export function normalizeWorkspace(value) {
   if (kind === "linked") {
     const root = nonEmptyString(raw.root, "workspace.root");
     const roots = stringMap(raw.roots, "workspace.roots");
+    if (!absoluteDirectory(root) || !Object.values(roots ?? {}).every(absoluteDirectory))
+      invalid("workspace.root 和 workspace.roots 必须是绝对目录");
     return {
       kind: "linked",
       root,
@@ -129,8 +136,9 @@ function pathImpl(platform, ...values) {
 }
 
 export function normalizePathForMatch(value, platform) {
+  if (!absoluteDirectory(value)) return "";
   const p = pathImpl(platform, value);
-  const resolved = p.resolve(String(value ?? ""));
+  const resolved = p.resolve(value);
   return p === path.win32 ? resolved.toLowerCase() : resolved;
 }
 
@@ -138,6 +146,7 @@ export function isPathInside(root, target, platform) {
   const p = pathImpl(platform, root, target);
   const base = normalizePathForMatch(root, p === path.win32 ? "win32" : "linux");
   const abs = normalizePathForMatch(target, p === path.win32 ? "win32" : "linux");
+  if (!base || !abs) return false;
   const rel = p.relative(base, abs);
   return rel === "" || rel !== ".." && !rel.startsWith(`..${p.sep}`) && !p.isAbsolute(rel);
 }

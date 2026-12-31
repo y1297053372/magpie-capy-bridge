@@ -57,6 +57,9 @@ export class JamSession {
   pump = null;
   closed = false;
   subscribed = false;
+  opened = false;
+  startAckTimers = new Set;
+  subscriptionError = null;
   resolveSubscribed = null;
   subscribedPromise = new Promise((resolve) => {
     this.resolveSubscribed = resolve;
@@ -75,6 +78,11 @@ export class JamSession {
       refreshToken: this.refreshToken,
       jamId: this.jamId,
       signal: this.controller.signal,
+      onOpen: () => {
+        this.opened = true;
+        for (const startAckTimer of this.startAckTimers)
+          startAckTimer();
+      },
       onSubscribed: () => {
         this.subscribed = true;
         this.resolveSubscribed?.();
@@ -86,14 +94,19 @@ export class JamSession {
           const step = await this.iterator.next();
           if (step.done)
             break;
+          if (!this.subscribed && step.value.type === "error")
+            this.subscriptionError = step.value.error;
           this.queue.push(step.value);
           if (step.value.type === "done" || step.value.type === "error" || step.value.type === "failed")
             break;
         }
       } catch (error) {
+        if (!this.subscribed) this.subscriptionError = error;
         if (!this.closed)
           this.queue.fail(error);
       } finally {
+        // 未确认订阅就退出时唤醒回填方，不能等到超时后继续结算。
+        this.resolveSubscribed?.();
         if (!this.closed)
           this.queue.close();
       }
@@ -106,18 +119,33 @@ export class JamSession {
   async waitSubscribed(timeoutMs = 5000) {
     if (this.subscribed || this.closed)
       return this.subscribed;
-    let timer = null;
+    // 握手使用实时客户端原有预算。发起订阅后最多再等 5 秒，两段共享总上限。
+    const connectMs = this.realtime.connectTimeoutMs;
+    const budget = Number.isFinite(connectMs) ? Math.max(timeoutMs, connectMs) : timeoutMs;
+    let deadline, ackTimer, startAckTimer;
     try {
       await Promise.race([
         this.subscribedPromise,
-        new Promise((resolve) => {
-          timer = setTimeout(resolve, Math.max(1, timeoutMs));
-          timer.unref?.();
+        new Promise(resolve => {
+          deadline = setTimeout(resolve, Math.max(1, budget));
+          deadline.unref?.();
+          if (budget > timeoutMs) {
+            startAckTimer = () => {
+              if (ackTimer !== undefined)
+                return;
+              ackTimer = setTimeout(resolve, Math.max(1, timeoutMs));
+              ackTimer.unref?.();
+            };
+            this.startAckTimers.add(startAckTimer);
+            if (this.opened) startAckTimer();
+          }
         })
       ]);
     } finally {
-      if (timer)
-        clearTimeout(timer);
+      if (startAckTimer)
+        this.startAckTimers.delete(startAckTimer);
+      clearTimeout(deadline);
+      clearTimeout(ackTimer);
     }
     return this.subscribed;
   }
@@ -125,9 +153,10 @@ export class JamSession {
     if (this.closed)
       return;
     this.closed = true;
+    this.resolveSubscribed?.();
     this.controller.abort();
     try {
-      this.iterator?.return?.();
+      void Promise.resolve(this.iterator?.return?.()).catch(() => {});
     } catch {}
     this.queue.close();
   }

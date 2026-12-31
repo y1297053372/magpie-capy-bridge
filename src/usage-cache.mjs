@@ -45,13 +45,38 @@ export function createUsageCache({
   /** SWR 后台失败单独短缓存，不能用失败项覆盖 entries 里的成功 stale。 */
   /** @type {Map<string, { error: unknown, expiresAt: number }>} */
   const failures = new Map()
-  /** @type {Map<string, Promise<unknown>>} */
+  /** @type {Map<string, { task: Promise<unknown>, invalidated: boolean }>} */
   const inflight = new Map()
 
-  function sweep() {
+  function invalidateAll() {
+    entries.clear()
+    failures.clear()
+    for (const flight of inflight.values()) flight.invalidated = true
+  }
+
+  // 不跨越失效的时钟区间回放读数或错误；在途计算仍由原等待者共享。
+  let lastTime
+  function clock() {
     const at = now()
-    let removed = 0
+    if (!Number.isFinite(at) || at < lastTime) invalidateAll()
+    lastTime = Number.isFinite(at) ? at : undefined
+    return at
+  }
+
+  function store(map, key, item, ttl, flight) {
+    const at = clock()
+    if (flight.invalidated) return
+    const expiresAt = at + ttl
+    if (ttl > 0 && Number.isFinite(expiresAt)) map.set(key, { ...item, expiresAt })
+    else map.delete(key)
+  }
+
+  function sweepExpired(keepRefreshing) {
+    const size = entries.size + failures.size
+    const at = clock()
+    let removed = size - entries.size - failures.size
     for (const [key, entry] of entries) {
+      if (keepRefreshing && entry.ok && inflight.has(key)) continue
       if (entry.expiresAt <= at) {
         entries.delete(key)
         removed += 1
@@ -68,32 +93,34 @@ export function createUsageCache({
 
   function start(key, compute, { preserveStale = false } = {}) {
     const pending = inflight.get(key)
-    if (pending) return pending
+    if (pending) return pending.task
 
-    let task = Promise.resolve()
+    // 清理只撤销回写，不中断已共享的计算，也不另开第二次读取。
+    const flight = { invalidated: false }
+    flight.task = Promise.resolve()
       .then(compute)
       .then(
         (value) => {
           failures.delete(key)
-          entries.set(key, { ok: true, value, expiresAt: now() + ttlMs })
+          store(entries, key, { ok: true, value }, ttlMs, flight)
           return value
         },
         (error) => {
           // SWR 失败单独记 failTtl，旧成功值继续作为 stale 返回；普通 read 语义不变。
           if (preserveStale) {
-            failures.set(key, { error, expiresAt: now() + failTtlMs })
+            store(failures, key, { error }, failTtlMs, flight)
           } else {
             failures.delete(key)
-            entries.set(key, { ok: false, error, expiresAt: now() + failTtlMs })
+            store(entries, key, { ok: false, error }, failTtlMs, flight)
           }
           throw error
         },
       )
       .finally(() => {
-        if (inflight.get(key) === task) inflight.delete(key)
+        if (inflight.get(key) === flight) inflight.delete(key)
       })
-    inflight.set(key, task)
-    return task
+    inflight.set(key, flight)
+    return flight.task
   }
 
   return {
@@ -105,9 +132,10 @@ export function createUsageCache({
       assertKey(key)
       if (typeof compute !== "function") throw new TypeError("usage cache 的 compute 必须是函数")
 
-      sweep()
+      // 自动清理保留 SWR 刷新中的旧值。普通读取仍只接受未过期值。
+      sweepExpired(true)
       const hit = entries.get(key)
-      if (hit && hit.expiresAt > now()) {
+      if (hit && hit.expiresAt > lastTime) {
         if (hit.ok) return Promise.resolve(hit.value)
         return Promise.reject(hit.error)
       }
@@ -130,8 +158,9 @@ export function createUsageCache({
       }
 
       // 不能像 read 一样先 sweep：过期成功项正是 SWR 要返回的 stale。
+      const at = clock()
       const hit = entries.get(key)
-      if (hit && hit.expiresAt > now()) {
+      if (hit && hit.expiresAt > at) {
         if (hit.ok) return Promise.resolve(hit.value)
         return Promise.reject(hit.error)
       }
@@ -143,7 +172,7 @@ export function createUsageCache({
 
       if (stale) {
         const failure = failures.get(key)
-        if (failure?.expiresAt > now()) return Promise.resolve(stale.value)
+        if (failure?.expiresAt > at) return Promise.resolve(stale.value)
         if (failure) failures.delete(key)
       }
 
@@ -191,17 +220,18 @@ export function createUsageCache({
     /** 清一个 key（或全部）的缓存；不动 in-flight，避免把同一次刷新复制成两次。 */
     clear(key) {
       if (key === undefined) {
-        entries.clear()
-        failures.clear()
+        invalidateAll()
         return
       }
       assertKey(key)
       entries.delete(key)
       failures.delete(key)
+      const flight = inflight.get(key)
+      if (flight) flight.invalidated = true
     },
 
     /** 清理过期项，返回条数（诊断用） */
-    sweep,
+    sweep() { return sweepExpired(false) },
 
     /** 缓存条数（测试/诊断用） */
     get size() {
@@ -231,8 +261,12 @@ export function publicUsage(value) {
 function balanceNumber(value) {
   const candidates = [value?.balance, value?.remaining, value?.left, value?.available]
   for (const raw of candidates) {
-    if (raw === undefined || raw === null || raw === "") continue
-    const n = Number(String(raw).replace(/[^\d.-]/g, ""))
+    if (Number.isFinite(raw)) return raw
+    if (typeof raw !== "string") continue
+    // 只解析完整读数（含常用货币符号、分组和单位），不能把未知文本洗成空串再转成 0。
+    const match = /^(?:\p{Sc}\s*|[A-Z]{3}\s+)?([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:e[+-]?\d+)?)(?:\s*\p{L}+)?$/iu.exec(raw.trim())
+    if (!match) continue
+    const n = Number(match[1].replaceAll(",", ""))
     if (Number.isFinite(n)) return n
   }
   return undefined

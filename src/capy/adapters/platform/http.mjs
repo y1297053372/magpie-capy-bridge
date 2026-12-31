@@ -1,4 +1,10 @@
+import { finished } from "node:stream";
 import { CapyError } from "../../domain/errors.mjs";
+import { isSecretKey, redact, truncate } from "../../observability/redact.mjs";
+const MAX_JSON_BYTES = 16 * 1024 * 1024;
+const MAX_ERROR_BYTES = 64 * 1024;
+// 超限时不能保留无法完整脱敏的前缀，也不能让空白前缀触发 400 重试。
+const OMITTED_ERROR = "Capy 错误正文超过 64 KiB，已省略";
 export const MAX_429_RETRIES = 2;
 export const MAX_RETRY_AFTER_MS = 30000;
 export function parseRetryAfterMs(value, nowMs = Date.now()) {
@@ -11,7 +17,7 @@ export function parseRetryAfterMs(value, nowMs = Date.now()) {
     const seconds = Number(trimmed);
     if (!Number.isFinite(seconds))
       return null;
-    return seconds * 1000;
+    return Number.isFinite(seconds * 1000) ? seconds * 1000 : null;
   }
   if (!/^[A-Za-z]{3},\s\d{1,2}\s[A-Za-z]{3}\s\d{4}\s\d{2}:\d{2}:\d{2}\sGMT$/.test(trimmed))
     return null;
@@ -45,7 +51,47 @@ export async function defaultSleep(ms, signal) {
     signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
+// lookup 和部分 fetch 实现没有原生取消能力。停止等待，清理迟到的响应。
+export async function withSignal(signal, start, onLate, finishPendingPut = false) {
+  signal.throwIfAborted();
+  let abort;
+  let timer;
+  let stopped = false;
+  const cancelled = new Promise((_, reject) => {
+    const stop = () => {
+      stopped = true;
+      reject(signal.reason);
+    };
+    // PUT 已在同一轮确认时保留回执，避免把上传成功当成未提交而再次上传。
+    // 传输层仍立即收到 signal，只有不响应取消的实现才会等到下一轮。
+    abort = () => {
+      if (finishPendingPut)
+        timer = setTimeout(stop, 0);
+      else
+        stop();
+    };
+    signal.addEventListener("abort", abort, { once: true });
+  });
+  try {
+    const result = Promise.resolve().then(() => {
+      signal.throwIfAborted();
+      return start();
+    }).then((value) => {
+      if (stopped) {
+        onLate?.(value);
+        throw signal.reason;
+      }
+      return value;
+    });
+    return await Promise.race([result, cancelled]);
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", abort);
+  }
+}
 function attemptSignal(outerSignal, timeoutMs) {
+  if (timeoutMs === undefined && outerSignal)
+    return { signal: outerSignal, cleanup() {} };
   const controller = new AbortController;
   let timer;
   if (timeoutMs !== undefined) {
@@ -60,6 +106,7 @@ function attemptSignal(outerSignal, timeoutMs) {
   }
   return {
     signal: controller.signal,
+    timer,
     cleanup: () => {
       if (timer !== undefined)
         clearTimeout(timer);
@@ -67,100 +114,154 @@ function attemptSignal(outerSignal, timeoutMs) {
     }
   };
 }
-export async function fetchWith429Retry(fetchImpl, url, init, options = {}) {
+async function discard(response) {
+  try { await response.body?.cancel(); } catch {}
+}
+
+// finished 对 Web 流的通知可能晚于 read() 返回。自行读流时在 finally 同步清理，
+// 直接交给调用方的流仍由 finished 观察，不锁定或替换原流。
+const bodyCleanups = new WeakMap();
+export function onBodyFinished(body, cleanup) {
+  if (!(body instanceof ReadableStream))
+    return cleanup();
+  const callbacks = bodyCleanups.get(body);
+  if (callbacks) {
+    callbacks.push(cleanup);
+    return;
+  }
+  bodyCleanups.set(body, [cleanup]);
+  finished(body, { cleanup: true }, () => finishBody(body));
+}
+function finishBody(body) {
+  const callbacks = bodyCleanups.get(body);
+  if (!callbacks)
+    return;
+  bodyCleanups.delete(body);
+  for (const cleanup of callbacks)
+    cleanup();
+}
+async function readBody(response, signal) {
+  try {
+    return await readLimitedBody(response, signal);
+  } finally {
+    finishBody(response.body);
+  }
+}
+// 按实际解码后的字节计数。成功数据需要完整解析，错误正文仅供诊断。
+async function readLimitedBody(response, signal) {
+  const limit = response.ok ? MAX_JSON_BYTES : MAX_ERROR_BYTES;
+  signal.throwIfAborted();
+  if (!response.body?.getReader || Object.hasOwn(response, "text")) {
+    const text = await withSignal(signal, () => response.text());
+    if (Buffer.byteLength(text) <= limit)
+      return text;
+    if (response.ok)
+      throw new CapyError("upstream_error", "Capy 响应体超过 16 MiB");
+    return OMITTED_ERROR;
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let remaining = limit;
+  let text = "";
+  try {
+    return await withSignal(signal, async () => {
+      for (;;) {
+        const { value, done } = await reader.read();
+        signal.throwIfAborted();
+        if (done)
+          return text + decoder.decode();
+        if (value.byteLength > remaining) {
+          if (response.ok)
+            throw new CapyError("upstream_error", "Capy 响应体超过 16 MiB");
+          void reader.cancel().catch(() => {});
+          return OMITTED_ERROR;
+        }
+        text += decoder.decode(value, { stream: true });
+        remaining -= value.byteLength;
+      }
+    });
+  } catch (error) {
+    void reader.cancel().catch(() => {});
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+}
+export function fetchWith429Retry(fetchImpl, url, init, options = {}) {
+  return runAttempts(fetchImpl, url, init, options, false);
+}
+async function runAttempts(fetchImpl, url, init, options, readFinal) {
   const maxRetries = options.maxRetries ?? MAX_429_RETRIES;
   const sleep = options.sleep ?? defaultSleep;
   const outerSignal = init.signal ?? undefined;
-  let attempt = 0;
-  for (;; ) {
-    const { signal, cleanup } = attemptSignal(outerSignal, options.attemptTimeoutMs);
+  for (let attempt = 0; ; attempt++) {
+    const { signal, timer, cleanup } = attemptSignal(outerSignal, options.attemptTimeoutMs);
     let response;
     try {
-      response = await fetchImpl(url, { ...init, signal });
+      response = await withSignal(signal, () => fetchImpl(url, { ...init, signal }), discard);
+      const probe400 = options.retryEmpty400 && response.status === 400;
+      const canRetry = attempt < maxRetries && (response.status === 429 || probe400);
+      const after = canRetry ? parseRetryAfterMs(response.headers.get("retry-after")) : null;
+      let retry = canRetry && (after === null || after <= MAX_RETRY_AFTER_MS);
+      if (retry && probe400) {
+        const text = await readBody(response, signal);
+        if (text.trim() !== "" || Buffer.byteLength(text) >= MAX_ERROR_BYTES) {
+          response = new Response(text, { status: 400, statusText: response.statusText, headers: response.headers });
+          retry = false;
+        }
+      }
+      if (!retry) {
+        if (!readFinal)
+          return response;
+        // 正文单独计时，仍用传输层收到的信号，让取消能到达已返回响应头的连接。
+        timer?.refresh?.();
+        return { response, text: await readBody(response, signal) };
+      }
+      if (!probe400)
+        void discard(response);
     } finally {
       cleanup();
     }
-    let rateLimited = response.status === 429;
-    if (!rateLimited && options.retryEmpty400 && response.status === 400) {
-      const text = await response.text().catch(() => "");
-      if (text.trim() === "" && attempt < maxRetries) {
-        rateLimited = true;
-      } else {
-        return new Response(text, { status: response.status, statusText: response.statusText, headers: response.headers });
-      }
-    }
-    if (!rateLimited || attempt >= maxRetries)
-      return response;
-    // 服务端要求冷却超过客户端愿意等待的上限时，直接返回 429 交给上层处理，
-    // 绝不能截断 Retry-After 后提前重发（限流期重试会放大请求、提高风控风险）。
-    const serverAfter = parseRetryAfterMs(response.headers.get("retry-after"));
-    if (serverAfter !== null && serverAfter > MAX_RETRY_AFTER_MS)
-      return response;
-    const delay = retryDelayMs(response.headers, attempt + 1);
-    attempt += 1;
-    await response.body?.cancel().catch(() => {});
-    await sleep(delay, outerSignal);
+    await sleep(retryDelayMs(response.headers, attempt + 1), outerSignal);
   }
 }
 function isAbortError(error) {
   return error instanceof DOMException && (error.name === "AbortError" || error.name === "TimeoutError");
 }
-async function readTextWithTimeout(response, timeoutMs, outerSignal) {
-  let timer;
-  let rejectAbort;
-  const abortPromise = new Promise((_resolve, reject) => {
-    rejectAbort = reject;
-    timer = setTimeout(() => reject(new DOMException("Aborted", "AbortError")), Math.max(1, timeoutMs));
-  });
-  const onOuterAbort = () => rejectAbort?.(new DOMException("Aborted", "AbortError"));
-  if (outerSignal) {
-    if (outerSignal.aborted)
-      rejectAbort?.(new DOMException("Aborted", "AbortError"));
-    else
-      outerSignal.addEventListener("abort", onOuterAbort, { once: true });
-  }
-  try {
-    return await Promise.race([response.text(), abortPromise]);
-  } finally {
-    if (timer !== undefined)
-      clearTimeout(timer);
-    outerSignal?.removeEventListener("abort", onOuterAbort);
-  }
+function errorField(key, value) {
+  if (isSecretKey(key))
+    return "[redacted]";
+  return typeof value === "string" ? redact(value) : value;
 }
 export async function requestJson(fetchImpl, url, init = {}, timeoutMs = 30000, retry) {
   const outerSignal = init.signal ?? undefined;
   try {
-    let response;
-    if (retry) {
-      response = await fetchWith429Retry(fetchImpl, url, init, {
-        ...retry,
-        attemptTimeoutMs: timeoutMs
-      });
-    } else {
-      const { signal, cleanup } = attemptSignal(outerSignal, timeoutMs);
-      try {
-        response = await fetchImpl(url, { ...init, signal });
-      } finally {
-        cleanup();
-      }
-    }
-    const text = await readTextWithTimeout(response, timeoutMs, outerSignal);
+    let { response, text } = await runAttempts(fetchImpl, url, init, {
+      ...retry ?? { maxRetries: 0 },
+      attemptTimeoutMs: timeoutMs
+    }, true);
     let body = null;
     if (text) {
       try {
-        body = JSON.parse(text);
+        body = JSON.parse(text, response.ok ? undefined : errorField);
+        if (!response.ok)
+          text = JSON.stringify(body);
       } catch {
-        body = null;
+        // 成功响应还可能是 NDJSON，由调用方继续解析原文。
+        if (!response.ok)
+          text = redact(text);
       }
     }
+    // 脱敏替换或重新序列化也可能使诊断文本增大。
+    if (!response.ok && Buffer.byteLength(text) > MAX_ERROR_BYTES)
+      text = OMITTED_ERROR;
     return { response, body, text };
   } catch (error) {
-    if (isAbortError(error)) {
-      if (outerSignal?.aborted) {
-        throw new CapyError("upstream_unavailable", `连接 Capy 失败：${error instanceof Error ? error.message : String(error)}`, { cause: error });
-      }
-      throw new CapyError("upstream_timeout", "连接 Capy 超时，请检查网络/代理后重试", { cause: error });
-    }
-    throw new CapyError("upstream_unavailable", `连接 Capy 失败：${error instanceof Error ? error.message : String(error)}`, { cause: error });
+    if (error instanceof CapyError)
+      throw error;
+    if (isAbortError(error) && !outerSignal?.aborted)
+      throw new CapyError("upstream_timeout", "连接 Capy 超时，请检查网络/代理后重试");
+    const message = outerSignal?.aborted ? "请求已取消" : truncate(redact(error instanceof Error ? error.message : error));
+    throw new CapyError("upstream_unavailable", "连接 Capy 失败：" + message);
   }
 }

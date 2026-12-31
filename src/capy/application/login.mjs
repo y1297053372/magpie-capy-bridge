@@ -13,7 +13,7 @@ export class LoginUseCase {
   }
 
   async complete(credential, signal) {
-    if (!credential.clientJwt) {
+    if (!credential || typeof credential !== "object" || typeof credential.clientJwt !== "string" || !credential.clientJwt.trim()) {
       throw new CapyError("sign_in_required", "Capy 登录凭据不完整，请重新登录");
     }
     const sessionId = String(credential.sessionId ?? "").trim()
@@ -21,13 +21,21 @@ export class LoginUseCase {
     const clerk = { clientJwt: credential.clientJwt, sessionId };
     const clientId = normalizeClientId(credential.clientId) || newClientId();
     const jwt = await this.options.app.sessionJwt(clerk, signal);
-    const me = await this.options.app.me(jwt, signal, clientId);
-    const orgs = await this.options.app.organizations(jwt, signal, clientId);
+    const me = objectOf(await this.options.app.me(jwt, signal, clientId), "账号");
+    const orgResponse = await this.options.app.organizations(jwt, signal, clientId);
+    const orgs = Array.isArray(orgResponse)
+      ? orgResponse
+      : Array.isArray(orgResponse?.organizations) ? orgResponse.organizations : null;
+    if (!orgs)
+      throw new CapyError("upstream_error", "Capy 组织列表响应格式无效");
     const orgId = pickOrg(orgs, credential.orgId, me.preferredOrgId);
     if (!orgId) {
       throw new CapyError("invalid_request", orgs.length > 1 ? "这个 Capy 账号有多个组织，请先选一个组织再登录（暂不支持在登录时选择组织）" : "这个 Capy 账号没有组织（org），请先在 Capy 里完成初始化");
     }
     const key = await this.options.app.mintApiKey(jwt, orgId, this.options.apiKeyName ?? "CapyBridge", signal, clientId);
+    if (!key || typeof key !== "object" || typeof key.plaintext !== "string" || !key.plaintext) {
+      throw new CapyError("upstream_error", "Capy API key 响应格式无效");
+    }
     const uid = String(me.id || credential.userId).trim();
     const accountId = accountNameOf(me) || credential.accountId || uid;
     return {
@@ -45,7 +53,7 @@ export class LoginUseCase {
 }
 
 function pickOrg(orgs, fromCredential, preferred) {
-  const ids = orgs.map((org) => org.id);
+  const ids = orgs.map((org) => typeof org?.id === "string" ? org.id.trim() : "").filter(Boolean);
   const wanted = String(fromCredential ?? "").trim();
   if (wanted && ids.includes(wanted))
     return wanted;
@@ -64,4 +72,10 @@ function accountNameOf(me) {
   const first = String(me.firstName ?? "").trim();
   const last = String(me.lastName ?? "").trim();
   return `${first}${last ? ` ${last}` : ""}`.trim();
+}
+
+function objectOf(value, label) {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw new CapyError("upstream_error", `Capy ${label}响应格式无效`);
+  return value;
 }

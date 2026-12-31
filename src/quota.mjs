@@ -38,6 +38,13 @@ export class QuotaShapeError extends Error {
   }
 }
 
+// textOnly 是构造参数，不能发给宿主。usage() 二次校验时仅信任已经校验过的实例。
+const textWindows = new WeakSet()
+
+function numeric(value) {
+  return typeof value === "number" || (typeof value === "string" && value.trim()) ? Number(value) : NaN
+}
+
 const TIME_KEYS = ["resetsAt", "runsOutAt", "until"]
 const OFFSET_PATTERN = /^[+-](?:[01]\d|2[0-3]):[0-5]\d$/
 const ZONELESS_DATE_PATTERN = /^(\d{4})[-/](\d{2})[-/](\d{2})[ T](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/
@@ -61,40 +68,28 @@ export function toIso(value, field = "time", { offset } = {}) {
     return d.toISOString()
   }
   const s = String(value).trim()
-  if (offset !== undefined) {
-    const m = s.match(ZONELESS_DATE_PATTERN)
-    if (m) {
-      // 不能先 Date.parse：无 zone 的字符串会被宿主本地时区吃掉。先校验真实日历，再拼上指定偏移。
-      const year = Number(m[1])
-      const month = Number(m[2])
-      const day = Number(m[3])
-      const hour = Number(m[4])
-      const minute = Number(m[5])
-      const second = Number(m[6] ?? 0)
-      const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0)
-      const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-      const valid = month >= 1 && month <= 12 && day >= 1 && day <= (days[month - 1] ?? 0) &&
-        hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 && second >= 0 && second <= 59
-      if (!valid) throw new QuotaShapeError(`${field}: "${s}" 不是有效日期`)
-      const fraction = m[7] ? `.${m[7]}` : ""
-      const d = new Date(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6] ?? "00"}${fraction}${offset}`)
-      if (Number.isNaN(d.getTime())) throw new QuotaShapeError(`${field}: "${s}" 不是有效日期`)
-      return d.toISOString()
-    }
-    const hasDateTimePrefix = /^\d{4}[-/]\d{2}[-/]\d{2}[ T]\d{2}:\d{2}/.test(s)
-    const hasOwnZone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)
-    // V8 会宽松吞掉某些尾部垃圾；看似无 zone 日期时间但匹配不完整时不能交给它猜。
-    if (hasDateTimePrefix && !hasOwnZone) throw new QuotaShapeError(`${field}: "${s}" 不是有效日期`)
+  // Date.parse 会把 2 月 30 日顺延到 3 月。带时区和本地日期都要先校验日历，
+  // 不能截掉无法识别的时区或后缀后再按本地时间兜底。
+  const zone = /(?:Z|[+-]\d{2}:?\d{2})$/i.exec(s)?.[0] ?? ""
+  const local = s.slice(0, s.length - zone.length)
+  const m = local.match(ZONELESS_DATE_PATTERN)
+  if (m) {
+    const year = Number(m[1])
+    const month = Number(m[2])
+    const day = Number(m[3])
+    const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0)
+    const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    if (day < 1 || day > (days[month - 1] ?? 0) || Number(m[4]) > 23 || Number(m[5]) > 59 || Number(m[6] ?? 0) > 59)
+      throw new QuotaShapeError(`${field}: "${s}" 不是有效日期`)
+    const fraction = m[7] ? `.${m[7]}` : ""
+    const d = new Date(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6] ?? "00"}${fraction}${zone || offset || ""}`)
+    if (Number.isNaN(d.getTime())) throw new QuotaShapeError(`${field}: "${s}" 不是有效日期`)
+    return d.toISOString()
   }
-  // 先原样试（ISO），再试「2026-10-28 23:59:59」这种厂商原样格式
+  if (offset !== undefined && /^\d{4}[-/]\d{2}[-/]\d{2}[ T]\d{2}:\d{2}/.test(s) && !zone)
+    throw new QuotaShapeError(`${field}: "${s}" 不是有效日期`)
   const direct = Date.parse(s)
   if (!Number.isNaN(direct)) return new Date(direct).toISOString()
-  const m = s.match(/^(\d{4})[-/](\d{2})[-/](\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/)
-  // 显式 offset 时不走这个宽松补解析，避免畸形尾部又落回宿主本地时区。
-  if (offset === undefined && m) {
-    const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6] ?? 0))
-    if (!Number.isNaN(d.getTime())) return d.toISOString()
-  }
   throw new QuotaShapeError(
     `${field}: 无法解析 "${s}"。magpie 只认 ISO / 时间戳 —— ` +
     `塞厂商原样格式会让整条窗口被丢掉（AGENTS 坑 22）`,
@@ -118,7 +113,7 @@ export function usageWindow(w = {}) {
   for (const k of TIME_KEYS) if (out[k] !== undefined) out[k] = toIso(out[k], k)
 
   const isWallet = out.balance !== undefined
-  const isTextOnly = w.textOnly === true
+  const isTextOnly = w.textOnly === true || textWindows.has(w)
   const hasShare = out.used !== undefined
 
   if (out.name === undefined || String(out.name).trim() === "") {
@@ -140,6 +135,7 @@ export function usageWindow(w = {}) {
       )
     }
     // 官方 #468 结论：没有 used 的窗口路由不计入。这不是错，但调用方要知道。
+    textWindows.add(out)
     return out
   }
 
@@ -155,7 +151,7 @@ export function usageWindow(w = {}) {
 
   // ── ③ 钱包型：只有余额，没有上限 ────────────────────────────────────
   if (isWallet) {
-    if (!Number.isFinite(Number(out.balance))) {
+    if (!Number.isFinite(numeric(out.balance))) {
       throw new QuotaShapeError(`${who}: balance 必须是有限数字，收到 ${out.balance}`)
     }
     out.balance = Number(out.balance)
@@ -177,10 +173,10 @@ export function usageWindow(w = {}) {
         `只给一个的话 magpie 算不出占比`,
       )
     }
-    const amount = Number(out.amount)
-    const limit = Number(out.limit)
-    if (!Number.isFinite(amount) || !Number.isFinite(limit) || limit <= 0) {
-      throw new QuotaShapeError(`${who}: amount/limit 必须是有限数字且 limit > 0（收到 amount=${amount}, limit=${limit}）`)
+    const amount = numeric(out.amount)
+    const limit = numeric(out.limit)
+    if (!Number.isFinite(amount) || amount < 0 || !Number.isFinite(limit) || limit <= 0) {
+      throw new QuotaShapeError(`${who}: amount/limit 必须是有限数字且 limit > 0、amount >= 0（收到 amount=${amount}, limit=${limit}）`)
     }
     out.amount = amount
     out.limit = limit
@@ -192,7 +188,7 @@ export function usageWindow(w = {}) {
   }
 
   // ── ① 占比型（或数量型补完之后）：used 必须落在有限数字上 ──────────
-  if (!Number.isFinite(Number(out.used))) {
+  if (!Number.isFinite(numeric(out.used)) || Number(out.used) < 0) {
     throw new QuotaShapeError(
       `${who}: used 必填（收到 ${out.used}）。` +
       `没有 used 的窗口是 text-only，**magpie 的路由不会计入它** —— ` +

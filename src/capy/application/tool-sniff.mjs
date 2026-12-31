@@ -1,8 +1,13 @@
 import { parseToolCalls } from "./tools.mjs";
+import { missingFinalReply } from "../domain/errors.mjs";
 export const SNIFF_LIMIT_BYTES = 64 * 1024;
 const utf8 = new TextEncoder;
 function byteLength(text) {
   return utf8.encode(text).length;
+}
+function sniffLimit(value) {
+  const number = Number(value);
+  return Number.isFinite(number) ? Math.max(0, number) : SNIFF_LIMIT_BYTES;
 }
 
 class ObjectScanner {
@@ -42,20 +47,23 @@ class ObjectScanner {
 }
 
 function couldBeToolEnvelope(text) {
-  if (!text.startsWith("{"))
+  const candidate = stripOpeningFence(text);
+  if (candidate === null)
+    return true;
+  if (!candidate.startsWith("{"))
     return false;
   let pos = 1;
-  while (pos < text.length && /\s/u.test(text[pos]))
+  while (pos < candidate.length && /\s/u.test(candidate[pos]))
     pos += 1;
-  if (pos >= text.length)
+  if (pos >= candidate.length)
     return true;
-  if (text[pos] !== '"')
+  if (candidate[pos] !== '"')
     return false;
   pos += 1;
   const key = "tool_calls";
   let index = 0;
-  while (pos < text.length) {
-    const ch = text[pos];
+  while (pos < candidate.length) {
+    const ch = candidate[pos];
     if (ch === '"')
       return index === key.length;
     if (ch === "\\" || index >= key.length || ch !== key[index])
@@ -67,6 +75,7 @@ function couldBeToolEnvelope(text) {
 }
 
 export async function sniffToolPrefix(events, allowedNames, limitBytes = SNIFF_LIMIT_BYTES, onTool) {
+  const maxBytes = sniffLimit(limitBytes);
   const iterator = events[Symbol.asyncIterator]();
   const buffered = [];
   const scanner = new ObjectScanner;
@@ -94,9 +103,11 @@ export async function sniffToolPrefix(events, allowedNames, limitBytes = SNIFF_L
       const leading = buffer.trimStart();
       if (leading === "")
         continue;
-      if (leading[0] !== "{" || !couldBeToolEnvelope(leading))
+      if (!couldBeToolEnvelope(leading))
         return asText();
       scanner.feed(event.text);
+      if (bufferBytes > maxBytes)
+        return asText();
       if (scanner.isClosed) {
         const candidate = buffer.trim();
         const parsed = parseToolCalls(candidate, allowedNames);
@@ -108,8 +119,6 @@ export async function sniffToolPrefix(events, allowedNames, limitBytes = SNIFF_L
         await closeQuietly(iterator);
         return { kind: "tool", text: candidate, calls: parsed.calls };
       }
-      if (bufferBytes > limitBytes)
-        return asText();
       continue;
     }
     if (event.type === "tool") {
@@ -127,12 +136,19 @@ export async function sniffToolPrefix(events, allowedNames, limitBytes = SNIFF_L
 }
 
 export async function* sniffToolStream(events, allowedNames, limitBytes = SNIFF_LIMIT_BYTES, onTool) {
+  const maxBytes = sniffLimit(limitBytes);
   const iterator = events[Symbol.asyncIterator]();
   const buffered = [];
   const scanner = new ObjectScanner;
   let buffer = "";
   let bufferBytes = 0;
   let decided = false;
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    await closeQuietly(iterator);
+  };
   const flush = function* () {
     for (const event of buffered)
       yield event;
@@ -176,12 +192,17 @@ export async function* sniffToolStream(events, allowedNames, limitBytes = SNIFF_
         const leading = buffer.trimStart();
         if (leading === "")
           continue;
-        if (leading[0] !== "{" || !couldBeToolEnvelope(leading)) {
+        if (!couldBeToolEnvelope(leading)) {
           decided = true;
           yield* flush();
           continue;
         }
         scanner.feed(event.text);
+        if (bufferBytes > maxBytes) {
+          decided = true;
+          yield* flush();
+          continue;
+        }
         if (scanner.isClosed) {
           const candidate = buffer.trim();
           const parsed = parseToolCalls(candidate, allowedNames);
@@ -189,15 +210,10 @@ export async function* sniffToolStream(events, allowedNames, limitBytes = SNIFF_
             try {
               onTool?.({ text: candidate, calls: parsed.calls });
             } catch {}
-            await closeQuietly(iterator);
+            await close();
             yield { type: "tool", text: candidate, calls: parsed.calls };
             return;
           }
-          decided = true;
-          yield* flush();
-          continue;
-        }
-        if (bufferBytes > limitBytes) {
           decided = true;
           yield* flush();
           continue;
@@ -210,7 +226,7 @@ export async function* sniffToolStream(events, allowedNames, limitBytes = SNIFF_
           try {
             onTool?.({ text: "", calls });
           } catch {}
-          await closeQuietly(iterator);
+          await close();
           yield { ...event, calls };
           return;
         }
@@ -220,8 +236,17 @@ export async function* sniffToolStream(events, allowedNames, limitBytes = SNIFF_
       yield event;
     }
   } finally {
-    await closeQuietly(iterator);
+    await close();
   }
+}
+
+function stripOpeningFence(text) {
+  const match = /^```(?:json)?(?:\s|\r?\n)+/iu.exec(text);
+  if (match)
+    return text.slice(match[0].length);
+  if (/^```(?:json)?$/iu.test(text))
+    return null;
+  return text;
 }
 
 const ENVELOPE_START = /\{\s*"tool_calls"\s*:/u;
@@ -416,8 +441,9 @@ export async function* sanitizeMessageUserStream(events) {
       }
       if (event.type === "delta" && event.fallback === true) {
         yield* processPending(true);
-        yield event;
-        continue;
+        // 旧版推理副本不得进入正文、工具嗅探或停止序列匹配。
+        yield { type: "error", error: missingFinalReply() };
+        return;
       }
       if (event.type === "delta") {
         pending += event.text;
@@ -434,6 +460,10 @@ export async function* sanitizeMessageUserStream(events) {
       }
       if (event.type === "done" || event.type === "error" || event.type === "failed" || event.type === "tool") {
         yield* processPending(true);
+        if (event.type === "done" && !emittedText.trim()) {
+          yield { type: "error", error: missingFinalReply() };
+          return;
+        }
         yield event;
         continue;
       }
