@@ -5,7 +5,7 @@
     "capy"
   ],
   "summary": {
-    "en": "CapyBridge — community Capy provider for Magpie: 1214-ads & dynamic free-model discovery, native tool bridge + capy_bridge_call proxy, realtime thread reuse, self-healing device tunnel, readable quota cards (DSH-first).",
-    "zh": "CapyBridge（Capy 社区增强插件）：1214-ads 与动态免费模型发现、原生工具桥 + capy_bridge_call 动态代理、线程复用与 compaction 接续、设备隧道自愈、可读额度卡片，DSH 优先。"
+    "en": "CapyBridge — community Capy AI provider for Magpie supporting OpenAI-compatible clients & coding agents (tested with DSH, Claude Code, Codex, etc.). After login, add a single placeholder stdio MCP (Key: bridge, Command: node -e 0) and raise Compact at in Capy Desktop.",
+    "zh": "CapyBridge（Capy 社区增强插件）：通用适配接入 Magpie 的各类 OpenAI 兼容客户端与编程助手（深度实测 DSH / Claude Code / Codex 等），支持实时免费模型、原生工具桥 + 动态代理、跨客户端压缩切换与 SQLite 持久化。安装登录后请在 Capy 桌面端配置唯一占位 stdio MCP（Key: bridge，Command: node -e 0）并调高 Compact at 上限。"
   }
 }

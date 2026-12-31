@@ -478,7 +478,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
         {
           key: "compaction-switch",
           label: "压缩后自动切换短线程",
-          description: "默认开启（auto）：识别 Claude Code / Codex / DSH / OpenCode 标准压缩摘要后自动切新短线程；关闭则停用自动切换（环境变量 MAGPIE_CAPY_COMPACTION_SWITCH 可设为 auto / always / off）。",
+          description: "默认开启（auto）：识别主流客户端（DSH / Claude Code / Codex / OpenCode 等）标准压缩摘要后自动切新短线程；建议在 Capy 桌面端同步把模型 Compact at 调至上限（如 1,048,576），并在 Settings → MCP & plugins 添加唯一占位 stdio MCP（Key: bridge，Command: node -e 0）以启用扩展工具桥接。",
           default: true,
           placement: "top",
         },
@@ -494,7 +494,9 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
               url: CAPY_ORIGIN,
               opened: true,
               method: "auto",
-              instructions: "正在读取本机 Capy 登录态（只读登录凭据，不需要启动 Capy 桌面端）…",
+              instructions:
+                "正在读取本机 Capy 登录态（只读登录凭据，不需要启动 Capy 桌面端）…\n"
+                + "【Capy 端必配提醒】登录后请在 Capy 桌面端 Settings → MCP & plugins 添加唯一占位 stdio MCP（Name: CapyBridge，Key: bridge，Command: node -e 0，Project: All projects）以启用扩展工具桥接，并将 Settings → Models 中所用模型的 Compact at 调高至上限（如 1,048,576）。",
               async callback() {
                 try {
                   return await probe
@@ -518,7 +520,8 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
               method: "auto",
               instructions:
                 "已打开 Capy 官方登录页。用 Google、GitHub、Passkey 或邮箱登录；"
-                + "登录成功后会自动读取登录态，不需要复制任何东西。",
+                + "登录成功后会自动读取登录态，不需要复制任何东西。\n"
+                + "【Capy 端必配提醒】登录后请在 Capy 桌面端 Settings → MCP & plugins 添加唯一占位 stdio MCP（Name: CapyBridge，Key: bridge，Command: node -e 0，Project: All projects）以启用扩展工具桥接，并将 Settings → Models 中所用模型的 Compact at 调高至上限（如 1,048,576）。",
               close: () => controller.abort(),
               async callback(_value, callbackOptions = {}) {
                 const onAbort = () => controller.abort()
@@ -563,7 +566,9 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
             return {
               url: "",
               method: "auto",
-              instructions: "正在用两段 Cookie 登录…",
+              instructions:
+                "正在用两段 Cookie 登录…\n"
+                + "【Capy 端必配提醒】登录后请在 Capy 桌面端 Settings → MCP & plugins 添加唯一占位 stdio MCP（Name: CapyBridge，Key: bridge，Command: node -e 0，Project: All projects）以启用扩展工具桥接，并将 Settings → Models 中所用模型的 Compact at 调高至上限（如 1,048,576）。",
               async callback() {
                 try {
                   return await probe

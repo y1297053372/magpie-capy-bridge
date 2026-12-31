@@ -1,6 +1,6 @@
 # CapyBridge for Magpie
 
-**CapyBridge** 将 [Capy AI](https://capy.ai) 接入 [Magpie](https://usemagpie.ai) 本地网关，让 DeepSeek Harness（DSH）、Claude Code 和 Codex 使用 Capy 模型与客户端本机工具。
+**CapyBridge** 将 [Capy AI](https://capy.ai) 接入 [Magpie](https://usemagpie.ai) 本地网关，通用适配各类 OpenAI 兼容客户端与 AI 编程助手（深度实测 DSH、Claude Code、Codex，也支持 OpenCode、Cline 等其他接入 Magpie 的 Agent），让客户端透明调用 Capy 模型与本机工具。
 
 当前版本 **1.0.1** · 供应商显示名 **Capy** · provider id `capy` · [常用配置](#常用配置) · [常见问题](#常见问题faq) · [更新记录](./CHANGELOG.md)
 
@@ -30,6 +30,8 @@ magpie plugin list
 
 更新插件或等待 Magpie 热重载时，请先让在途的工具调用结束。宿主重载可能断开原工具桥，新宿主不会接管旧调用。
 
+> **安装后必看**：在 Magpie 中登录 Capy 后，请务必完成下方[第 3 步「Capy 端必配与推荐设置」](#3-capy-端必配与推荐设置)（添加唯一占位 MCP `bridge` 并将 `Compact at` 调高至上限），否则扩展工具桥接不会生效，且 1M 模型会在 400K 提前触发云端压缩。
+
 ### 2. 登录 Capy
 
 在 Magpie 的「供应商」里打开 **Capy** 卡片，或运行 `magpie plugin login capy`，任选一种方式登录。
@@ -44,7 +46,7 @@ magpie plugin list
 
 ### 3. Capy 端必配与推荐设置
 
-**要用扩展工具，请在 Capy 桌面端的 Settings → MCP & plugins 添加一个 stdio MCP Server。** 命令、读写、编辑和补丁可直接桥接。DSH 的 `web_search`、`subagent`，Claude Code 的 `WebFetch`、`TodoWrite`，以及 Codex 自定义工具和动态代理都依赖 MCP 同步。
+**要用扩展工具，请在 Capy 桌面端的 Settings → MCP & plugins 添加一个 stdio MCP Server。** 命令、读写、编辑和补丁可直接桥接；所有客户端声明的扩展工具与动态代理（例如 DSH 的 `web_search`/`subagent`、Claude Code 的 `WebFetch`/`TodoWrite`，以及 Codex 和其他 Agent 的自定义工具/MCP）都依赖这里触发 MCP 同步。
 
 | 字段 | 填写内容 |
 | --- | --- |
@@ -69,7 +71,7 @@ magpie plugin list
 | Settings → Models | 关闭不用的付费模型，并在 Magpie 侧限制可选列表，减少误扣费。 |
 | Settings → Agent → Git & pull requests | 核对 Git 共同署名设置。需要去掉桥接命令附加的 Capy 署名时，见下方 `MAGPIE_CAPY_STRIP_COAUTHOR_GUARD`。 |
 
-### 4. 接入 DSH、Claude Code 或 Codex
+### 4. 接入客户端（DSH / Claude Code / Codex 及其他 Agent）
 
 以下以 DeepSeek V4.1 Flash 1214 为例。先在 Magpie 中只开放这个模型。若目录里没有它，请将下文的模型 ID 换成可用的免费模型。
 
@@ -85,6 +87,7 @@ magpie provider models capy deepseek/deepseek-v4.1-flash-1214-ads
 | Claude Code | `magpie claude capy/deepseek/deepseek-v4.1-flash-1214-ads` | `magpie models claude` |
 | Codex | `magpie codex capy/deepseek/deepseek-v4.1-flash-1214-ads` | `magpie models codex` |
 
+- **其他 OpenAI 兼容客户端 / Agent**（如 OpenCode、Cline、Roo Code、Aider、自研工具等）：按 Magpie 常规方式指向本地网关（`/v1/chat/completions` 或 `/v1/responses`），模型 ID 填 `capy/<模型 ID>` 即可自动享受工具桥接、会话复用与压缩切换。
 - DSH 已打开的会话可用 `/model` 切换。模型支持时，日常编码可用 `magpie dsh effort high`。复杂任务可试 `max`，耗时更长。选 `none` 关闭思考可能降低工具参数的稳定性。
 - 模型显示名不再附「（免费）」。如需自定义名称，可运行 `magpie model name "capy/deepseek/deepseek-v4.1-flash-1214-ads" "DeepSeek V4.1 Flash 1214"`。恢复时把最后的名称替换成 `--reset`。
 

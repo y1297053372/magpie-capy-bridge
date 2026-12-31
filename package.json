@@ -1,7 +1,7 @@
 {
   "name": "magpie-capy-plus",
   "version": "1.0.1",
-  "description": "CapyBridge — community Magpie provider plugin for Capy AI: free models, native tool bridging, dynamic tool proxy, thread reuse and resilient transport (DSH-first).",
+  "description": "CapyBridge — Magpie 的 Capy AI 社区增强插件，通用适配各类 OpenAI 兼容客户端与 AI 编程助手（深度实测 DSH / Claude Code / Codex 等）。安装登录后请在 Capy 端添加唯一占位 stdio MCP（Key: bridge，Command: node -e 0）并调高 Compact at 上限。",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",
