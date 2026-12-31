@@ -159,6 +159,7 @@ export async function dispatchInvocation(deps, invocation, claim, target, emit) 
 }
 
 export function routeMcpSync(deps, jamId, params = {}) {
+  deps.toolBridge?.markMcpSyncObserved?.();
   const requested = Array.isArray(params.servers) ? params.servers : [];
   const toolInfo = jamId
     ? deps.toolBridge?.clientToolsForJam?.(jamId) ?? { tools: [], source: "none", ageMs: -1 }

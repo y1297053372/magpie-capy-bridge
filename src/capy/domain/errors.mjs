@@ -162,7 +162,9 @@ export function isAuthError(value) {
 }
 
 export const ADS_NOT_LOADED_DETAIL = "ads_not_loaded";
-export const ADS_NOT_LOADED_MESSAGE = "Capy 广告模型被上游拦截（广告未加载）：请用官方 Capy 网页或桌面端打开这条线程并看到广告卡片后再试，或改用非广告模型（如 particle/particle-1）。";
+const ADS_NOT_LOADED_PREFIX = "Capy 广告模型被上游拦截（广告未加载）：";
+const ADS_NOT_LOADED_ALTERNATIVE = "或改用非广告模型（如 particle/particle-1）。";
+export const ADS_NOT_LOADED_MESSAGE = `${ADS_NOT_LOADED_PREFIX}请用官方 Capy 网页或桌面端打开这条线程并看到广告卡片后再试，${ADS_NOT_LOADED_ALTERNATIVE}`;
 const ADS_NOT_LOADED_PATTERN = /ads pay for this free model|has not loaded them for your recent messages/iu;
 
 function safeThreadUrl(value) {
@@ -197,14 +199,12 @@ export function isAdsNotLoadedError(value) {
 export function createAdsNotLoadedError(options = {}) {
   const threadUrl = safeThreadUrl(options?.threadUrl);
   const waitedSec = safeWaitedSeconds(options?.waitedSec);
-  const details = [];
-  if (waitedSec !== undefined)
-    details.push(`已等待 ${waitedSec} 秒仍未看到广告卡片`);
-  if (threadUrl)
-    details.push(`请打开线程 ${threadUrl}，等待广告卡片出现后再试`);
-  const message = details.length > 0
-    ? `${ADS_NOT_LOADED_MESSAGE} ${details.join("。")}。`
-    : ADS_NOT_LOADED_MESSAGE;
+  const message = waitedSec === undefined && !threadUrl
+    ? ADS_NOT_LOADED_MESSAGE
+    : `${ADS_NOT_LOADED_PREFIX}`
+      + (waitedSec === undefined ? "" : `已等待 ${waitedSec} 秒仍未看到广告卡片，`)
+      + `请用官方 Capy 网页或桌面端打开${threadUrl ? `线程 ${threadUrl}` : "这条线程"}，看到广告卡片后再试，`
+      + ADS_NOT_LOADED_ALTERNATIVE;
   return new CapyError("ads_not_loaded", message, { detail: ADS_NOT_LOADED_DETAIL });
 }
 
@@ -406,6 +406,7 @@ function errorGuidance(error, kind, status, message) {
     case "region_unsupported":
       return "当前地区无法使用此服务或模型。请查看 Capy 的可用地区及模型说明。";
     case "ads_not_loaded":
+      if (message.includes("打开") && message.includes("广告卡片")) return "";
       return "此模型要求先加载广告。请在官方 Capy 网页或桌面端打开原会话，等待广告卡片出现。";
     case "audit_blocked":
       return "请求未通过上游内容审核。请检查输入和附件是否符合服务规则，如有疑问请联系 Capy 支持。";

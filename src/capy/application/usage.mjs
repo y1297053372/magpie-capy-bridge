@@ -107,11 +107,19 @@ export function withDeviceWindow(snapshot, device) {
   // 读取失败时保留空窗口，避免只剩不参与路由的设备提示。
   if (!snapshot.windows?.some(w => !w.aside && (w.used !== undefined || w.balance !== undefined)))
     return snapshot;
+  const status = device.mcpSyncStatus;
+  const display = !device.connected
+    ? "未连接 · 对话时自动连接"
+    : status === "synced"
+      ? `已连接${device.name ? ` · ${device.name}` : ""} · MCP 已同步`
+      : status === "missing"
+        ? `已连接${device.name ? ` · ${device.name}` : ""} · 未检测到 MCP 同步（请在 Capy 配 bridge 占位 MCP）`
+        : `已连接${device.name ? ` · ${device.name}` : ""}`;
   const deviceWindow = usageWindow({
     name: "无头设备",
     used: 0,
     aside: true,
-    display: device.connected ? `已连接${device.name ? ` · ${device.name}` : ""}` : "未连接 · 对话时自动连接"
+    display
   });
   return buildUsageShape({
     ...snapshot,

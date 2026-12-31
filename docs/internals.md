@@ -1,6 +1,6 @@
 # 实现细节与协议参考
 
-> 对应代码 **v1.1.0**。本文记录实际实现，§13 列出与旧版文档的差异。
+> 对应代码 **v1.1.1**。本文记录实际实现，§13 列出与旧版文档的差异。
 
 ## 1. 范围、基线与代码地图
 
@@ -177,7 +177,7 @@
 
 - `legacy-tool-envelope.mjs` 的 `resolveToolTrackStrategy` 在复用判断前解析本轮工具。`nativeEnabled` 要求 `options.nativeBridgePrimary !== false` 且已装配 `toolBridge`。仅当实时客户端存在，且没有提供 `isAvailable()` 或该方法返回真时，`realtimeAvailable` 才为真。
 - `nativeBridgePrimary` 还要求存在解析成功的客户端工具且实时通道可用。已启用原生桥、有工具且实时客户端暂时不可用时，抛出可重试的 `upstream_unavailable`。整体关闭实时通道时见 §5.12。
-- 主轨的 `mcp_sync` 将额外客户端工具投影成 MCP 工具并常驻 `capy_bridge_call`，提示词不包含工具表。`delivery()` 单独计算 `toolBridgeActive` 和 `nativeBridgeEvents`，保证已交付的回填即使未重新声明工具也能走原桥核对。新调用仍按 §5.5 核对当前声明。
+- 主轨的 `mcp_sync` 将额外客户端工具投影成 MCP 工具并常驻 `capy_bridge_call`，提示词不包含工具表。`delivery()` 单独计算 `toolBridgeActive` 和 `nativeBridgeEvents`，保证已交付的回填即使未重新声明工具也能走原桥核对。新调用仍按 §5.5 核对当前声明。`ToolBridgeHub.mcpSyncOverview()` 进程内记录是否处理过同步，以及真实会话是否已出现扩展工具。状态依次可为 `unknown`、`missing` 或 `synced`，只在额度卡片显示，不增加网络请求。
 
 ### 5.2 匹配
 
@@ -232,7 +232,7 @@
 - 新上下文绝不从缓存取得执行权限。普通复用省略 `tools` 时清除该 jam 的发现缓存。匹配工具结果的续轮省略 `tools` 时沿用该 jam 活跃上下文。显式 `[]` 或 Responses 过滤后无可用函数时，保留旧结果结算并拒绝新调用。`nativeBridgeEvents` 使原生桥续轮仍忽略可桥接通知。
 - `register` 原位刷新现有对象，让正在等待合批的计时器使用当前上下文。`callsForDelivery` 在队列事件和流结束刷新两处复核挂起调用、工具名、参数结构、客户端根目录与 `tool_choice`。条件改变的调用返回失败，不重映射或重放。其余晚到调用照常交付。
 - `register`/`unregister` 收到非空工具表时更新内存并防抖 250ms 异步写 `client-tools.json`（串行链不重叠，不在请求关键路径同步写文件）。
-- `isExtraClientTool` 过滤原生映射名和保留代理名。`mcp_sync` 带 jam 且请求了至少一个 server 时，`markToolsReported(jamId, names)` 记录本次响应列出的名字。`jamReportedNames` 最多保留 64 个 jam，跨 `unregister` 保留。这只说明已构造同步结果，不代表上游确认收到。
+- `isExtraClientTool` 过滤原生映射名和保留代理名。`mcp_sync` 带 jam 且请求了至少一个 server 时，`markToolsReported(jamId, names)` 记录本次响应列出的名字，并把进程同步观测标为 `synced`。无 jam 的同步路由也会标记该观测。`jamReportedNames` 最多保留 64 个 jam，跨 `unregister` 保留。这只说明已构造同步结果，不代表上游确认收到。注册含扩展工具的真实会话，或主轨因存在扩展工具而拒收未映射原生工具时，会把观测需求标为 `missing` 候选。落盘或最近工具清单不会单独触发该需求。
 
 ### 5.6 动态工具代理 `capy_bridge_call`
 
@@ -746,8 +746,8 @@ Responses 按账号和组织查找 `previous_response_id`。引用失效时，�
   - 无限额度优先，显示 `plan: "Unlimited"` 与单个可路由余额窗口。正余额也只需一个 `used: 0` 的余额窗口。
   - 余额 ≤ 0 时，余额窗口为 `used: 100`。若有免费模型，该窗口加 `notModels: freeModelIds`，另建 `used: 0`、`models: freeModelIds` 的「免费模型」窗口，不继承余额的 `resetsAt`。
   - 无有效余额且有免费模型时显示 `plan: "Free (Ads)"` 和「免费/广告模型可用」。混合目录用 `models` 限定到免费模型。缺少免费依据时保留旧版「未返回余额 · 免费模型可用」余额窗口，`used: 0`。
-  - `Token` 与「无头设备」均为 `used: 0`、`aside: true`，不参与路由。提供目录信息时仅通过 `unit: "tokens"` 标明单位，旧调用保留显示文本后缀。未连接设备提示「未连接 · 对话时自动连接」。读取失败时不向空窗口列表追加设备提示。
-- 签到：Capy 无每日签到，`checkin` 返回 `outcome: "inactive"`。
+- `Token` 与「无头设备」均为 `used: 0`、`aside: true`，不参与路由。提供目录信息时仅通过 `unit: "tokens"` 标明单位，旧调用保留显示文本后缀。未连接设备提示「未连接 · 对话时自动连接」。已连接设备在同步观测为 `synced` 时追加「MCP 已同步」，为 `missing` 时追加「未检测到 MCP 同步（请在 Capy 配 bridge 占位 MCP）」，`unknown` 或未传状态时保持旧文案。读取失败时不向空窗口列表追加设备提示。
+- 签到：Capy 无每日签到，插件不暴露 `auth.checkin` 钩子，避免 Magpie 供应商页面显示无效签到开关。
 - usage 解析：realtime `step-finish`/`finish` 的 usage 解析 `inputTokens`/`outputTokens`/`cacheReadTokens`/`cacheWriteTokens`（兼容 `cacheWriteInputTokens`、`cache_creation_input_tokens`、`cache_write_tokens`、`cacheWrite` 等命名）/`reasoningTokens` 及常见别名，并以 `GET /app/orgs/{org}/jams/{jam}/events/context-usage` 的真实 `usedTokens` 覆盖 prompt tokens；Chat Completions 输出 `prompt_tokens_details.cached_tokens` / `cache_write_tokens` 与 `completion_tokens_details.reasoning_tokens`；Responses 输出 `input_tokens_details.cached_tokens` / `cache_write_tokens` 与 `output_tokens_details.reasoning_tokens`。
 - `tokenCount` 接受非负安全整数和十进制整数字符串，区分真实 0 与缺字段、null、空白、布尔值等无效值。`usageFromRecord` 也接受仅含推理或缓存明细的记录。`RealtimeClient` 用 `generationUsage` 记录本次生成的步骤数、各字段出现次数和累计值，遇到 `start`、`turn-start`、`run-start` 或处理完 `finish` 后重置。`step-start` 不重置。每个有效 `step-finish` 立即上报，空步骤只计步骤数。
 - `finish` 只补本次生成从未出现的字段。对部分步骤漏报的输出、缓存写入、推理，额外补合计超过已报总和的差额，不倒扣。已逐步完整上报的字段即使为零也不覆盖。非空补差作为独立 usage 事件计入 `realtimeSamples`。`recordUsage` 对输入和缓存读取保留最后一次有效值，对输出、缓存写入、推理累加。Chat 与 Responses 的流式和非流式共用 `http-gateway.mjs` 中 `createUsageEnricher` 返回的 `enrichUsage`，按终态线程占用、实时输入、本地估算依次选取，不叠加缓存读写。
@@ -848,7 +848,7 @@ Responses 按账号和组织查找 `previous_response_id`。引用失效时，�
 - 默认沿用普通会话规则。只有启用 §8.3 并匹配显式登记的摘要票据才隔离摘要。正文关键词和用途头不能代替票据。
 - `MAGPIE_CAPY_REALTIME=0` 同时关闭线程复用与原生工具桥主轨（回退旧 JSON 信封）。
 - `ToolBridgeHub` 类默认 `waitMs = 300000`，但 `index.mjs` 传入默认 `600000`。
-- CHANGELOG 0.4.1 的「621 pass / 45/45」是历史数字。当前门禁 10/10，语义测试 2717/2717。v1.1.0 新增 64 项回归，覆盖额度与自检、广告续跑与保活、工具回退和上游兼容处理。Capy Desktop `0.14.1` 定向适配新增 38 项回归，P0 云端压缩续流新增 32 项，P1 跨客户端压缩适配新增 55 项。短效 JWT 与原生工具阻断引导新增 35 项回归。R1–R4 在 2379 项基础上新增 114 项（线程状态与消息投影 52、设备帧与调用路由 9、流处理与工具映射 34、SQLite 存储 19）。阶段 21 后真机联调修复曾新增 2 项回归（`capy-device` ULID + 主目录回读、`capy-compaction-bridge` 运行期热开/热关），阶段 21 新增审查与直测 247 项（`capy-turn-reuse` 43 项、`capy-tool-session` +19 项、`capy-platform-audit` 101 项、`capy-domain-audit` 60 项、`capy-services-audit` 24 项），阶段 20 新增审查与直测 186 项（`capy-turn-prompt-rotation` 48 项、`capy-protocol-audit` 62 项、`capy-adapters-audit` 68 项、`capy-stage15-19-audit` 8 项），阶段 15C–19 新增测试 351 项。从 v0.4.1 至今删除了 29 个模板遗留测试文件。
+- CHANGELOG 0.4.1 的「621 pass / 45/45」是历史数字。当前门禁 10/10，语义测试 2720/2720。v1.1.1 新增 64 项回归，覆盖额度与自检、广告续跑与保活、工具回退和上游兼容处理。Capy Desktop `0.14.1` 定向适配新增 38 项回归，P0 云端压缩续流新增 32 项，P1 跨客户端压缩适配新增 55 项。短效 JWT 与原生工具阻断引导新增 35 项回归。R1–R4 在 2379 项基础上新增 114 项（线程状态与消息投影 52、设备帧与调用路由 9、流处理与工具映射 34、SQLite 存储 19）。阶段 21 后真机联调修复曾新增 2 项回归（`capy-device` ULID + 主目录回读、`capy-compaction-bridge` 运行期热开/热关），阶段 21 新增审查与直测 247 项（`capy-turn-reuse` 43 项、`capy-tool-session` +19 项、`capy-platform-audit` 101 项、`capy-domain-audit` 60 项、`capy-services-audit` 24 项），阶段 20 新增审查与直测 186 项（`capy-turn-prompt-rotation` 48 项、`capy-protocol-audit` 62 项、`capy-adapters-audit` 68 项、`capy-stage15-19-audit` 8 项），阶段 15C–19 新增测试 351 项。从 v0.4.1 至今删除了 29 个模板遗留测试文件。
 
 ### 13.3 参考源
 

@@ -358,6 +358,8 @@ test("错误提示包含排障动作，广告线程 URL 去掉查询材料", () 
   const plain = createAdsNotLoadedError();
   assert.equal(plain.message, ADS_NOT_LOADED_MESSAGE);
   assert.equal(adsNotLoadedErrorEquivalent(plain), true);
+  assert.equal((publicErrorMessage(plain).match(/请用官方/gu) ?? []).length, 1);
+  assert.equal((publicErrorMessage(plain).match(/广告卡片后再试/gu) ?? []).length, 1);
 
   const detailed = createAdsNotLoadedError({
     threadUrl: "https://app.capy.ai/threads/jam-1?token=[REDACTED_TOKEN]#private",
@@ -367,6 +369,15 @@ test("错误提示包含排障动作，广告线程 URL 去掉查询材料", () 
   assert.match(detailed.message, /https:\/\/app\.capy\.ai\/threads\/jam-1/u);
   assert.equal(detailed.message.includes("?token=[REDACTED_TOKEN]"), false);
   assert.equal(publicErrorMessage(detailed), detailed.message);
+  assert.equal((detailed.message.match(/打开线程/gu) ?? []).length, 1);
+  assert.equal((detailed.message.match(/广告卡片后再试/gu) ?? []).length, 1);
+  const threadOnly = publicErrorMessage(createAdsNotLoadedError({ threadUrl: "https://capy.ai/threads/jam-2" }));
+  assert.equal((threadOnly.match(/请用官方/gu) ?? []).length, 1);
+  assert.equal((threadOnly.match(/打开线程/gu) ?? []).length, 1);
+  assert.equal((threadOnly.match(/广告卡片后再试/gu) ?? []).length, 1);
+  const raw = publicErrorMessage(new CapyError("ads_not_loaded", "ads_not_loaded"));
+  assert.match(raw, /官方 Capy 网页或桌面端打开原会话.*广告卡片/u);
+  assert.equal((raw.match(/广告卡片/gu) ?? []).length, 1);
   const omitted = createAdsNotLoadedError({ threadUrl: "https://example.invalid/thread", waitedSec: -1 }).message;
   assert.doesNotMatch(omitted, /example\.invalid/u);
   assert.doesNotMatch(omitted, /已等待/u);
@@ -376,6 +387,19 @@ test("错误提示包含排障动作，广告线程 URL 去掉查询材料", () 
   assert.match(accountSuspendedError().message, /账号已被暂停.*请到 capy\.ai/u);
   const update = new CapyError("upstream_unavailable", "Capy 设备隧道要求升级客户端", { code: "device_update_required" });
   assert.match(publicErrorMessage(update), /更新.*客户端/u);
+});
+
+test("ToolBridgeHub 同步观测从 unknown 到 missing 再到 synced", () => {
+  const hub = new ToolBridgeHub();
+  try {
+    assert.equal(hub.mcpSyncOverview(), "unknown");
+    hub.register("jam-sync-status", { clientTools: parseClientTools([{ name: "lookup", parameters: { type: "object", properties: {} } }]) });
+    assert.equal(hub.mcpSyncOverview(), "missing");
+    hub.markToolsReported("jam-sync-status", ["lookup"]);
+    assert.equal(hub.mcpSyncOverview(), "synced");
+  } finally {
+    hub.unregister("jam-sync-status");
+  }
 });
 
 function adsNotLoadedErrorEquivalent(error) {

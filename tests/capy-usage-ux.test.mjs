@@ -10,9 +10,11 @@ import { collectDiagnostics, formatDoctorReport, proxySummary, runtimeInfo } fro
 import { CapyAppClient } from "../src/capy/adapters/capy/app-client.mjs";
 import { CAPY_UPDATE_MANIFEST_URL, FALLBACK_DESKTOP_VERSION } from "../src/capy/adapters/capy/client-version.mjs";
 import { CapyPublicClient } from "../src/capy/adapters/capy/public-client.mjs";
+import { HeadlessDeviceRuntime } from "../src/capy/adapters/capy/device-tunnel.mjs";
 import { MemoryCache } from "../src/capy/adapters/platform/memory-cache.mjs";
 import { detectSqliteRuntime } from "../src/capy/adapters/platform/sqlite-adapter.mjs";
 import { ChatUseCase } from "../src/capy/application/chat.mjs";
+import { ToolBridgeHub } from "../src/capy/application/tool-bridge.mjs";
 import { buildUsage, money, UsageUseCase, withDeviceWindow } from "../src/capy/application/usage.mjs";
 import { CapyError, createAdsNotLoadedError } from "../src/capy/domain/errors.mjs";
 import { usage } from "../src/quota.mjs";
@@ -123,6 +125,34 @@ test("Token 旧版文案兼容，传入目录后单位只显示一次，设备�
   }
   const error = { error: "offline", windows: [] };
   assert.deepEqual(withDeviceWindow(error, { connected: false }), error);
+});
+
+test("市场卡片前 60 字同时说明 Agent、免费模型工具桥接和 bridge 配置", () => {
+  const packageJson = JSON.parse(fs.readFileSync(fileURLToPath(new URL("../package.json", import.meta.url)), "utf8"));
+  const registry = JSON.parse(fs.readFileSync(fileURLToPath(new URL("../registry-entry.json", import.meta.url)), "utf8"));
+  for (const text of [packageJson.description, registry.summary.zh]) {
+    const head = text.slice(0, 58);
+    for (const phrase of ["CapyBridge", "Magpie", "Agent", "免费模型", "工具", "MCP", "bridge", "压缩阈值"])
+      assert.ok(head.includes(phrase), `${phrase}: ${head}`);
+    assert.match(head, /登录需配bridge MCP.*压缩阈值/u);
+  }
+});
+
+test("无头设备同步状态会显示在额度卡片，auth.usage 也沿用该状态", t => {
+  const status = { value: "missing" };
+  t.mock.method(ToolBridgeHub.prototype, "mcpSyncOverview", () => status.value);
+  t.mock.method(HeadlessDeviceRuntime.prototype, "peek", () => ({ connected: true, name: "demo-device" }));
+  return withPlugin(t, async plugin => {
+    for (const [next, uid, expected] of [
+      ["missing", "usage-missing", "已连接 · demo-device · 未检测到 MCP 同步（请在 Capy 配 bridge 占位 MCP）"],
+      ["synced", "usage-synced", "已连接 · demo-device · MCP 已同步"],
+      ["unknown", "usage-unknown", "已连接 · demo-device"],
+    ]) {
+      status.value = next;
+      const card = await plugin.auth.usage(offlineAccount(uid));
+      assert.equal(card.windows.at(-1).display, expected);
+    }
+  });
 });
 
 test("同账号按当前目录重建视图，原始读数按账号和 TTL 隔离，保留取消信号", async () => {

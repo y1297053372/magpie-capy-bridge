@@ -121,7 +121,7 @@ test("_internal 是对象，helper 不暴露成顶层函数导出", () => {
   assert.equal(_internal.MODELS, undefined, "不再暴露硬编码模型表")
 })
 
-test("九项钩子齐全", async () => {
+test("核心钩子齐全，且不暴露无意义的签到钩子", async () => {
   const plugin = await CapyAuthPlugin({ client: {}, directory: undefined })
   assert.equal(typeof plugin.config, "function")
   assert.ok(plugin.auth && typeof plugin.auth === "object")
@@ -129,7 +129,7 @@ test("九项钩子齐全", async () => {
   assert.equal(typeof plugin.auth.refresh, "function")
   assert.equal(typeof plugin.auth.loader, "function")
   assert.equal(typeof plugin.auth.usage, "function")
-  assert.equal(typeof plugin.auth.checkin, "function")
+  assert.equal(plugin.auth.checkin, undefined, "Capy 无每日签到，不应暴露 auth.checkin 钩子")
   assert.ok(Array.isArray(plugin.auth.methods) && plugin.auth.methods.length === 3)
   for (const method of plugin.auth.methods) {
     assert.equal(typeof method.authorize, "function")
@@ -291,11 +291,9 @@ test("usage() 未登录 / 登录态不完整时给出 error 而不是伪造 0", 
   assert.deepEqual(withAuth.windows, [])
 })
 
-test("checkin：Capy 无每日签到，返回 inactive", async () => {
+test("Capy 无每日签到，未暴露 auth.checkin 钩子", async () => {
   const plugin = await CapyAuthPlugin({ client: {} })
-  const result = await plugin.auth.checkin(async () => ({ type: "oauth", refresh: "refresh-only-credential" }), { id: "capy" })
-  assert.equal(result.outcome, "inactive")
-  assert.match(result.message, /无每日签到/)
+  assert.equal("checkin" in plugin.auth, false)
 })
 
 test("refresh：登录态不完整时抛 signIn expired", async () => {
@@ -353,10 +351,9 @@ test("auth.options 的开关真的接到 chat.headers 上：off 不加头，读�
   assert.equal(fallback.headers[header], "sess-1")
 })
 
-test("usage/checkin 的账号 key 用 uid 或凭据指纹，不用可重名的 accountId", () => {
+test("usage 的账号 key 用 uid 或凭据指纹，不用可重名的 accountId", () => {
   const source = readFileSync(new URL("../index.mjs", import.meta.url), "utf8")
   assert.match(source, /const usageKey = uidOf\(auth\)/)
-  assert.match(source, /const account = uidOf\(auth\)/)
   assert.doesNotMatch(source, /auth\.uid \?\? auth\.accountId/)
   assert.doesNotMatch(source, /auth\.uid \|\| auth\.accountId/)
 })
@@ -366,11 +363,10 @@ test("auth.usage 接入 SWR，并给无旧值读取设置上限", () => {
   assert.match(source, /usageCache\.readSWR\(String\(usageKey\), \(\) => fetchUsage\(auth\), \{ timeoutMs: 10_000 \}\)/)
 })
 
-test("auth.checkin 按账号走 single-flight，且不回放成功结果", () => {
+test("index.mjs 不再保留空壳 auth.checkin 钩子或 checkinLock", () => {
   const source = readFileSync(new URL("../index.mjs", import.meta.url), "utf8")
-  assert.match(source, /const checkinLock = createRefreshLock\(\{ replayMs: 0 \}\)/)
-  assert.match(source, /return checkinLock\.run\(key, async \(\) =>/)
-  assert.match(source, /const key = `\$\{provider\?\.id \|\| PROVIDER\}\\n\$\{account\}`/)
+  assert.doesNotMatch(source, /\bcheckinLock\b/)
+  assert.doesNotMatch(source, /async\s+checkin\s*\(/)
 })
 
 test("auth.refresh 走 refresh lock，而不是裸调 exchangeRefresh", () => {

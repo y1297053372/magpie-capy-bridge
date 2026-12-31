@@ -80,6 +80,8 @@ export class ToolBridgeHub {
   persistTimer = null;
   persistChain = Promise.resolve();
   pendingByCall = new Map();
+  mcpSyncObserved = false;
+  neededWithoutSync = false;
   host = randomUUID().slice(0, 8);
   requestSerial = 0;
   callSerial = 0;
@@ -162,6 +164,8 @@ export class ToolBridgeHub {
       closed: false
     });
     this.contexts.set(jamId, merged);
+    if (!this.mcpSyncObserved && merged.clientTools.some(isExtraClientTool))
+      this.neededWithoutSync = true;
     const session = this.sessions.get(jamId);
     if (merged.clientTools.length === 0) {
       this.clearJamTools(jamId);
@@ -195,9 +199,18 @@ export class ToolBridgeHub {
   latestClientTools() {
     return this.latestClientToolsInfo().tools;
   }
+  markMcpSyncObserved() {
+    this.mcpSyncObserved = true;
+    this.neededWithoutSync = false;
+  }
+  mcpSyncOverview() {
+    if (this.mcpSyncObserved) return "synced";
+    return this.neededWithoutSync ? "missing" : "unknown";
+  }
   markToolsReported(jamId, names, serverKey = "") {
     if (!Array.isArray(names))
       return;
+    this.markMcpSyncObserved();
     const set = new Set(names.map((name) => String(name ?? "")));
     this.jamReportedNames.delete(jamId);
     this.jamReportedNames.set(jamId, set);
@@ -443,11 +456,13 @@ export class ToolBridgeHub {
     const extensions = context?.clientTools?.filter(isExtraClientTool) ?? [];
     if (extensions.length === 0)
       return;
+    if (!this.mcpSyncObserved)
+      this.neededWithoutSync = true;
     try {
       this.logger?.event?.("tool_bridge_unmapped", {
         handler,
         clientExtensionTools: extensions.length,
-        mcpSyncObserved: context?.reportedToolNames instanceof Set,
+        mcpSyncObserved: this.mcpSyncObserved,
       });
     } catch {} // 排障日志失败不能改变工具拒绝结果。
   }
