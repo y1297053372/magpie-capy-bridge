@@ -21,7 +21,14 @@ import { combineCookieInputs, cookieCredentialOf } from "../src/capy/adapters/ca
 import { ModelSnapshotStore } from "../src/capy/adapters/capy/model-snapshot-store.mjs"
 import { CAPY_APP_ORIGIN } from "../src/capy/adapters/capy/endpoints.mjs"
 import { UA } from "../src/capy/adapters/capy/client-version.mjs"
-import { isCapyCookieDomain, isCapyPageUrl } from "../src/capy/adapters/capy/browser-login.mjs"
+import {
+  findBrowser,
+  isCapyCookieDomain,
+  isCapyPageUrl,
+  isChromiumBrowserExecutable,
+  parseWinCommandExe,
+  resolveDefaultChromiumBrowser,
+} from "../src/capy/adapters/capy/browser-login.mjs"
 import { PublicSseNormalizer } from "../src/capy/application/stream.mjs"
 import { CapyError } from "../src/capy/domain/errors.mjs"
 
@@ -477,4 +484,63 @@ test("a corrupt snapshot can be atomically replaced and loaded again", () => {
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test("browser-login：优先选用系统默认 Chromium 浏览器（如 Edge），非 Chromium 默认浏览器安全回退", () => {
+  const edgeExe = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"
+  const chromeExe = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+  const customExe = "C:\\Browsers\\Brave\\brave.exe"
+  const firefoxExe = "C:\\Program Files\\Mozilla Firefox\\firefox.exe"
+  const existing = new Set([edgeExe, chromeExe, customExe, firefoxExe])
+  const existsFn = (file) => existing.has(file)
+
+  assert.equal(parseWinCommandExe(`"${edgeExe}" --single-argument %1`), edgeExe)
+  assert.equal(
+    parseWinCommandExe("%LOCALAPPDATA%\\Vivaldi\\Application\\vivaldi.exe %1", { LOCALAPPDATA: "F:\\Portable\\LocalAppData" }),
+    "F:\\Portable\\LocalAppData\\Vivaldi\\Application\\vivaldi.exe",
+  )
+  assert.equal(isChromiumBrowserExecutable(edgeExe), true)
+  assert.equal(isChromiumBrowserExecutable(firefoxExe), false)
+
+  // 默认浏览器为 Edge 时，即使同时装了 Chrome 也优先打开 Edge
+  const pickedEdge = findBrowser({
+    platform: "win32",
+    env: { PROGRAMFILES: "C:\\Program Files", "PROGRAMFILES(X86)": "C:\\Program Files (x86)" },
+    existsFn,
+    execFile: (_file, args) => {
+      if (args.includes("ProgId")) return "    ProgId    REG_SZ    MSEdgeHTM\r\n"
+      return `    (Default)    REG_SZ    "${edgeExe}" --single-argument %1\r\n`
+    },
+  })
+  assert.equal(pickedEdge, edgeExe)
+
+  // 显式 MAGPIE_CAPY_BROWSER 始终优先级最高
+  const pickedExplicit = findBrowser({
+    platform: "win32",
+    env: { MAGPIE_CAPY_BROWSER: `"${customExe}"`, PROGRAMFILES: "C:\\Program Files" },
+    existsFn,
+    execFile: () => { throw new Error("should not query registry when explicit env is set") },
+  })
+  assert.equal(pickedExplicit, customExe)
+
+  // 默认浏览器为 Firefox（非 Chromium）时跳过并安全回退到已安装的 Chrome
+  const pickedFallback = findBrowser({
+    platform: "win32",
+    env: { PROGRAMFILES: "C:\\Program Files", "PROGRAMFILES(X86)": "C:\\Program Files (x86)" },
+    existsFn,
+    execFile: (_file, args) => {
+      if (args.includes("ProgId")) return "    ProgId    REG_SZ    FirefoxURL-308046B0AF4A39CB\r\n"
+      return `    (Default)    REG_SZ    "${firefoxExe}" -osint -url "%1"\r\n`
+    },
+  })
+  assert.equal(pickedFallback, chromeExe)
+
+  // 非法 ProgId 或查询异常时安全返回空并回退，不抛错
+  const badProg = resolveDefaultChromiumBrowser({
+    platform: "win32",
+    env: {},
+    existsFn,
+    execFile: () => "    ProgId    REG_SZ    bad key;whoami\r\n",
+  })
+  assert.equal(badProg, "")
 })

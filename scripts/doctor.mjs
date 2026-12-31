@@ -18,7 +18,7 @@ const CHECKLIST = Object.freeze([
   "Key: bridge",
   "Command: node -e 0",
   "Project: All projects",
-  "Compact at: 1,048,576",
+  "Compact at: 1,048,576（Settings → Models → Catalog → ...）",
   "Instructions: 留空"
 ]);
 

@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:net";
 import fs from "node:fs";
 import os from "node:os";
@@ -13,7 +13,56 @@ const WIN_BROWSERS = [
   ["Google", "Chrome", "Application", "chrome.exe"],
   ["Microsoft", "Edge", "Application", "msedge.exe"],
   ["Chromium", "Application", "chrome.exe"],
-  ["BraveSoftware", "Brave-Browser", "Application", "brave.exe"]
+  ["BraveSoftware", "Brave-Browser", "Application", "brave.exe"],
+  ["Vivaldi", "Application", "vivaldi.exe"]
+];
+const CHROMIUM_EXECUTABLES = new Set([
+  "chrome.exe",
+  "msedge.exe",
+  "chromium.exe",
+  "brave.exe",
+  "vivaldi.exe",
+  "opera.exe",
+  "arc.exe",
+  "thorium.exe",
+  "centbrowser.exe",
+  "ungoogled-chromium.exe",
+  "google chrome",
+  "google chrome canary",
+  "google chrome beta",
+  "microsoft edge",
+  "microsoft edge beta",
+  "microsoft edge dev",
+  "microsoft edge canary",
+  "chromium",
+  "brave browser",
+  "vivaldi",
+  "opera",
+  "arc",
+  "google-chrome",
+  "google-chrome-stable",
+  "chromium-browser",
+  "microsoft-edge",
+  "microsoft-edge-stable",
+  "brave-browser",
+  "vivaldi-stable"
+]);
+const MAC_DEFAULT_BUNDLE_MAP = {
+  "com.google.chrome": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  "com.microsoft.edgemac": "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+  "org.chromium.chromium": "/Applications/Chromium.app/Contents/MacOS/Chromium",
+  "com.brave.browser": "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+  "com.vivaldi.vivaldi": "/Applications/Vivaldi.app/Contents/MacOS/Vivaldi",
+  "company.thebrowser.browser": "/Applications/Arc.app/Contents/MacOS/Arc",
+  "com.operasoftware.opera": "/Applications/Opera.app/Contents/MacOS/Opera"
+};
+const LINUX_DEFAULT_DESKTOP_MAP = [
+  ["microsoft-edge", ["microsoft-edge", "microsoft-edge-stable"]],
+  ["google-chrome", ["google-chrome", "google-chrome-stable"]],
+  ["chromium", ["chromium", "chromium-browser"]],
+  ["brave", ["brave-browser"]],
+  ["vivaldi", ["vivaldi", "vivaldi-stable"]],
+  ["opera", ["opera"]]
 ];
 function exists(file) {
   try {
@@ -22,34 +71,146 @@ function exists(file) {
     return false;
   }
 }
-function findBrowser() {
-  const explicit = String(process.env.MAGPIE_CAPY_BROWSER ?? "").trim().replace(/^"|"$/gu, "");
-  if (explicit && exists(explicit))
+function defaultExecFile(file, args) {
+  return execFileSync(file, args, {
+    encoding: "utf8",
+    timeout: 1500,
+    windowsHide: true,
+    stdio: ["ignore", "pipe", "ignore"]
+  });
+}
+export function parseWinCommandExe(commandText, env = process.env) {
+  const raw = String(commandText ?? "").trim();
+  if (!raw)
+    return "";
+  let exe = "";
+  const quoted = raw.match(/^"([^"]+)"/u);
+  if (quoted) {
+    exe = quoted[1].trim();
+  } else {
+    const exeMatch = raw.match(/^(.+?\.exe)(?=\s|$)/iu);
+    exe = exeMatch ? exeMatch[1].trim() : raw.split(/\s+/u)[0].trim();
+  }
+  if (!exe)
+    return "";
+  return exe.replace(/%([A-Za-z0-9_()]+)%/gu, (match, key) => {
+    const found = Object.entries(env ?? {}).find(([k]) => k.toLowerCase() === key.toLowerCase());
+    return found && typeof found[1] === "string" ? found[1] : match;
+  });
+}
+export function isChromiumBrowserExecutable(exePath) {
+  const text = String(exePath ?? "").trim();
+  if (!text)
+    return false;
+  const base = text.split(/[\\/]/u).pop()?.trim().toLowerCase() ?? "";
+  return CHROMIUM_EXECUTABLES.has(base);
+}
+export function resolveDefaultChromiumBrowser(deps = {}) {
+  const platform = deps.platform ?? process.platform;
+  const env = deps.env ?? process.env;
+  const existsFn = deps.existsFn ?? exists;
+  const execFile = deps.execFile ?? defaultExecFile;
+  try {
+    if (platform === "win32") {
+      for (const scheme of ["https", "http"]) {
+        let userChoice = "";
+        try {
+          userChoice = String(execFile("reg", [
+            "query",
+            `HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\${scheme}\\UserChoice`,
+            "/v",
+            "ProgId"
+          ]) ?? "");
+        } catch {
+          continue;
+        }
+        const progId = userChoice.match(/ProgId\s+REG_SZ\s+(\S+)/iu)?.[1]?.trim() ?? "";
+        if (!progId || !/^[A-Za-z0-9._-]{1,128}$/u.test(progId))
+          continue;
+        let cmdOut = "";
+        try {
+          cmdOut = String(execFile("reg", ["query", `HKCR\\${progId}\\shell\\open\\command`, "/ve"]) ?? "");
+        } catch {
+          continue;
+        }
+        const cmdLine = cmdOut.match(/REG_(?:EXPAND_)?SZ\s+(.+)/iu)?.[1]?.trim() ?? "";
+        const exe = parseWinCommandExe(cmdLine, env);
+        if (exe && isChromiumBrowserExecutable(exe) && existsFn(exe))
+          return exe;
+      }
+      return "";
+    }
+    if (platform === "darwin") {
+      const out = String(execFile("defaults", [
+        "read",
+        "com.apple.LaunchServices/com.apple.launchservices.secure",
+        "LSHandlers"
+      ]) ?? "");
+      const blocks = out.split(/\},\s*\{/u);
+      for (const block of blocks) {
+        if (!/LSHandlerURLScheme\s*=\s*"?https"?\s*;/iu.test(block))
+          continue;
+        const bundleId = block.match(/LSHandlerRoleAll\s*=\s*"?([A-Za-z0-9._-]+)"?\s*;/iu)?.[1]?.toLowerCase() ?? "";
+        const mapped = MAC_DEFAULT_BUNDLE_MAP[bundleId];
+        if (mapped && existsFn(mapped))
+          return mapped;
+      }
+      return "";
+    }
+    const desktop = String(execFile("xdg-settings", ["get", "default-web-browser"]) ?? "").trim().toLowerCase();
+    if (!desktop)
+      return "";
+    const pathDirs = String(env.PATH ?? "").split(":").filter(Boolean);
+    for (const [token, binaries] of LINUX_DEFAULT_DESKTOP_MAP) {
+      if (!desktop.includes(token))
+        continue;
+      for (const name of binaries) {
+        for (const dir of pathDirs) {
+          const file = path.join(dir, name);
+          if (existsFn(file))
+            return file;
+        }
+      }
+    }
+    return "";
+  } catch {
+    return "";
+  }
+}
+export function findBrowser(deps = {}) {
+  const platform = deps.platform ?? process.platform;
+  const env = deps.env ?? process.env;
+  const existsFn = deps.existsFn ?? exists;
+  const explicit = String(env.MAGPIE_CAPY_BROWSER ?? "").trim().replace(/^"|"$/gu, "");
+  if (explicit && existsFn(explicit))
     return explicit;
+  const defaultBrowser = resolveDefaultChromiumBrowser({ ...deps, platform, env, existsFn });
+  if (defaultBrowser)
+    return defaultBrowser;
   const candidates = [];
-  if (process.platform === "win32") {
+  if (platform === "win32") {
     const roots = [
-      process.env.PROGRAMFILES,
-      process.env["PROGRAMFILES(X86)"],
-      process.env.LOCALAPPDATA
+      env.PROGRAMFILES,
+      env["PROGRAMFILES(X86)"],
+      env.LOCALAPPDATA
     ].filter((value) => Boolean(value));
     for (const root of roots) {
       for (const parts of WIN_BROWSERS)
         candidates.push(path.join(root, ...parts));
     }
-  } else if (process.platform === "darwin") {
-    candidates.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge", "/Applications/Chromium.app/Contents/MacOS/Chromium", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser");
+  } else if (platform === "darwin") {
+    candidates.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge", "/Applications/Chromium.app/Contents/MacOS/Chromium", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser", "/Applications/Vivaldi.app/Contents/MacOS/Vivaldi");
   } else {
-    const pathDirs = String(process.env.PATH ?? "").split(":");
-    for (const name of ["google-chrome", "chromium", "chromium-browser", "microsoft-edge", "brave-browser"]) {
+    const pathDirs = String(env.PATH ?? "").split(":");
+    for (const name of ["google-chrome", "chromium", "chromium-browser", "microsoft-edge", "brave-browser", "vivaldi"]) {
       for (const dir of pathDirs) {
         const file = path.join(dir, name);
-        if (exists(file))
+        if (existsFn(file))
           candidates.push(file);
       }
     }
   }
-  return candidates.find(exists) ?? "";
+  return candidates.find(existsFn) ?? "";
 }
 
 class CdpConnection {

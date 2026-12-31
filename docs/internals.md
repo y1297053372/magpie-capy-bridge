@@ -1,6 +1,6 @@
 # 实现细节与协议参考
 
-> 对应代码 **v1.1.1**。本文记录实际实现，§13 列出与旧版文档的差异。
+> 对应代码 **v1.1.2**。本文记录实际实现，§13 列出与旧版文档的差异。
 
 ## 1. 范围、基线与代码地图
 
@@ -764,7 +764,7 @@ Responses 按账号和组织查找 `previous_response_id`。引用失效时，�
 
 ### 10.2 浏览器登录
 
-查找 Chrome / Edge / Chromium / Brave（可用 `MAGPIE_CAPY_BROWSER` 指定），以临时 profile 启动 `--remote-debugging-port=0`（失败时回退随机空闲端口），通过 CDP 读取 `window.Clerk.session.id`、`window.Clerk.user.id`、`__client` Cookie 与已选组织；配置了代理时浏览器带 `--proxy-server`；结束后关闭浏览器并删除临时 profile。
+优先读取 `MAGPIE_CAPY_BROWSER`；未配置时优先探测系统默认浏览器（若为 Chromium 内核如 Edge / Chrome / Brave / Vivaldi / Arc / Opera 则直接使用），否则回退查找 Chrome / Edge / Chromium / Brave / Vivaldi，以临时 profile 启动 `--remote-debugging-port=0`（失败时回退随机空闲端口），通过 CDP 读取 `window.Clerk.session.id`、`window.Clerk.user.id`、`__client` Cookie 与已选组织；配置了代理时浏览器带 `--proxy-server`；结束后关闭浏览器并删除临时 profile。
 
 ### 10.3 两框 Cookie 登录
 
@@ -848,7 +848,7 @@ Responses 按账号和组织查找 `previous_response_id`。引用失效时，�
 - 默认沿用普通会话规则。只有启用 §8.3 并匹配显式登记的摘要票据才隔离摘要。正文关键词和用途头不能代替票据。
 - `MAGPIE_CAPY_REALTIME=0` 同时关闭线程复用与原生工具桥主轨（回退旧 JSON 信封）。
 - `ToolBridgeHub` 类默认 `waitMs = 300000`，但 `index.mjs` 传入默认 `600000`。
-- CHANGELOG 0.4.1 的「621 pass / 45/45」是历史数字。当前门禁 10/10，语义测试 2720/2720。v1.1.1 新增 64 项回归，覆盖额度与自检、广告续跑与保活、工具回退和上游兼容处理。Capy Desktop `0.14.1` 定向适配新增 38 项回归，P0 云端压缩续流新增 32 项，P1 跨客户端压缩适配新增 55 项。短效 JWT 与原生工具阻断引导新增 35 项回归。R1–R4 在 2379 项基础上新增 114 项（线程状态与消息投影 52、设备帧与调用路由 9、流处理与工具映射 34、SQLite 存储 19）。阶段 21 后真机联调修复曾新增 2 项回归（`capy-device` ULID + 主目录回读、`capy-compaction-bridge` 运行期热开/热关），阶段 21 新增审查与直测 247 项（`capy-turn-reuse` 43 项、`capy-tool-session` +19 项、`capy-platform-audit` 101 项、`capy-domain-audit` 60 项、`capy-services-audit` 24 项），阶段 20 新增审查与直测 186 项（`capy-turn-prompt-rotation` 48 项、`capy-protocol-audit` 62 项、`capy-adapters-audit` 68 项、`capy-stage15-19-audit` 8 项），阶段 15C–19 新增测试 351 项。从 v0.4.1 至今删除了 29 个模板遗留测试文件。
+- CHANGELOG 0.4.1 的「621 pass / 45/45」是历史数字。当前门禁 10/10，语义测试 2721/2721。v1.1.0 新增 64 项回归，覆盖额度与自检、广告续跑与保活、工具回退和上游兼容处理。Capy Desktop `0.14.1` 定向适配新增 38 项回归，P0 云端压缩续流新增 32 项，P1 跨客户端压缩适配新增 55 项。短效 JWT 与原生工具阻断引导新增 35 项回归。R1–R4 在 2379 项基础上新增 114 项（线程状态与消息投影 52、设备帧与调用路由 9、流处理与工具映射 34、SQLite 存储 19）。阶段 21 后真机联调修复曾新增 2 项回归（`capy-device` ULID + 主目录回读、`capy-compaction-bridge` 运行期热开/热关），阶段 21 新增审查与直测 247 项（`capy-turn-reuse` 43 项、`capy-tool-session` +19 项、`capy-platform-audit` 101 项、`capy-domain-audit` 60 项、`capy-services-audit` 24 项），阶段 20 新增审查与直测 186 项（`capy-turn-prompt-rotation` 48 项、`capy-protocol-audit` 62 项、`capy-adapters-audit` 68 项、`capy-stage15-19-audit` 8 项），阶段 15C–19 新增测试 351 项。从 v0.4.1 至今删除了 29 个模板遗留测试文件。
 
 ### 13.3 参考源
 

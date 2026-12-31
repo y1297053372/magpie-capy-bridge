@@ -5,6 +5,13 @@
 
 ## 未发布
 
+## 1.1.2 — 2026-12-31
+
+- 浏览器登录在未设置 `MAGPIE_CAPY_BROWSER` 时优先探测并使用系统默认 Chromium 系浏览器（如 Windows 默认 Edge / Chrome / Brave / Vivaldi 等），非 Chromium 默认浏览器时安全回退到候选列表。
+- 优化 Magpie 四个插件选项的标题与说明，改用更直白的中文并明确标出「默认开启 / 默认关闭」与适用人群，区分通用压缩切换与 DSH 专用压缩桥接。
+- 在 `README.md` 的 Capy 端设置章节补充 4 张配置图文截图（添加 `bridge` 占位 MCP、连接成功状态，以及调高模型 `Compact at` 前后对比），并在 README、登录提醒与 `doctor` 自检清单中明确标注 `Settings → Models → 右上角 Catalog` 入口路径。
+- 补齐 GitHub Release `v1.0.1` 页面中 `v1.0.0` 里程碑大版本完整更新日志；file 与 SQLite 双后端全量语义测试均为 2,721 项通过。
+
 ## 1.1.1 — 2026-12-31
 
 - 精简 Magpie 市场简介，在卡片前段说明通用 Agent 适配、Capy 免费模型与工具桥接、`bridge` MCP 配置和压缩阈值设置。
