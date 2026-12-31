@@ -213,14 +213,15 @@ export class SqliteConversationStore {
     }
   }
 
-  matches(accountKey, baseline, key, family) {
+  matches(accountKey, baseline, key, family, scope = key) {
     if (!this.dir) return true;
     try {
       const current = this.readAccount(accountKey).entries;
       const pick = rows => rows.find(row => row.key === key);
       if (!same(pick(baseline), pick(current))) return false;
       if (!family) return true;
-      const forks = rows => rows.filter(row => row.forkOf === family).map(row => row.key).sort();
+      const forks = rows => rows.filter(row => row.key === scope || row.forkOf === family)
+        .sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
       return same(forks(baseline), forks(current));
     } catch {
       return false;

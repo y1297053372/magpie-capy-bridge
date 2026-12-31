@@ -1,6 +1,7 @@
 import {
-  ambiguousHistoryChange, hashDigests, memoryPrefix, replyDigest, rewindPointOf,
+  ambiguousHistoryChange, findPrefixMismatch, hashDigests, memoryPrefix, replyDigest, rewindPointOf,
 } from "./conversation.mjs";
+import { verifiedPoints } from "./history-digest.mjs";
 import { inspectMessage, isRuntimeMemory } from "./turn-projection.mjs";
 import { hasValidCompactionTail, isCompactionSummaryMessage } from "./compaction-detect.mjs";
 export { isSnapshotOnly, isTurnUpdate } from "./turn-projection.mjs";
@@ -8,7 +9,7 @@ export { isSnapshotOnly, isTurnUpdate } from "./turn-projection.mjs";
 const MAX_TAIL = 16;
 
 // 仅缓存请求自身的不可变证据。每次选支都重新读取条目，不能缓存可用性或锁的状态。
-export function declaredHistory(messages, digests, canReconcile) {
+export function declaredHistory(messages, digests, canReconcile, hasToolReturn = false) {
   const positions = [];
   for (let i = 0; i < digests.length; i++) if (digests[i] !== "system") positions.push(i);
   const prefixes = new Map();
@@ -38,7 +39,57 @@ export function declaredHistory(messages, digests, canReconcile) {
     return { echo, next: count + 1 };
   }
 
-  function select(candidates) {
+  // 只识别一次明确提问。两条普通 user 仍走历史整理，压缩摘要也不能当作新首问。
+  function questionAtTail(from) {
+    let question;
+    for (let i = from; i < messages.length; i++) {
+      const m = messages[i];
+      if (m.toolCallId || m.toolCalls?.length) return;
+      if (digests[i] === "system") continue;
+      if (m.role !== "user" || isCompactionSummaryMessage(m)) return;
+      const view = inspectMessage(m);
+      if (view.kind === "tool_image_echo") return;
+      if (view.kind !== "core" || view.snapshotOnly) continue;
+      if (question !== undefined) return;
+      question = i;
+    }
+    return question;
+  }
+
+  const onlyUsers = positions.every(i => messages[i].role === "user");
+  const firstTurn = !hasToolReturn && onlyUsers && questionAtTail(0) !== undefined;
+  const onlySnapshots = onlyUsers && positions.every(i => {
+    const view = inspectMessage(messages[i]);
+    return view.kind !== "core" || view.snapshotOnly;
+  });
+  function previousPrefix(entry, mismatch) {
+    return (messages.length < entry.sentCount && mismatch?.role === "length")
+      || ((firstTurn || messages.length < entry.sentCount) && entry.previousPrefixHash === hashDigests(digests));
+  }
+
+  function independentBranch(entry, restarted, mismatch) {
+    if (hasToolReturn || entry.recoveryAttempt || entry.recoveryRootHash
+      || ((entry.heldTool || entry.toolRecovery) && !restarted)) return;
+    if (firstTurn) {
+      // 旧快照未保存逐条摘要，单独的原首问仍是可识别的精确截断。
+      if (!restarted && (previousPrefix(entry, mismatch)
+        || (messages.length === 1 && digests[0] === entry.sentHistory?.first))) return;
+      return { kind: "fresh_branch" };
+    }
+    if (!restarted || messages.length >= entry.sentCount || previousPrefix(entry, mismatch)) return;
+    // 死桥只能从完整的历史答复后另起一支。不能以空答复、悬空调用或末批回填充当边界。
+    const last = positions.findLast(i => messages[i].role !== "user");
+    if (last === undefined || messages[last].toolCalls?.length || !replyDigest(messages[last])
+      || !hasValidCompactionTail(messages)) return;
+    const question = questionAtTail(last + 1);
+    if (question === undefined) return;
+    const point = rewindPointOf(entry, digests, last + 1, true);
+    const count = positions.indexOf(last) + 1;
+    if (verifiedPoints(entry)?.some(p => p.count === count && p.question === digests[question])) return;
+    return point ? { kind: "rewind", point, question: digests[question] } : { kind: "fresh_branch" };
+  }
+
+  function select(candidates, isRestarted = () => false) {
     let best;
     let tied = false;
     for (const entry of candidates) {
@@ -55,7 +106,18 @@ export function declaredHistory(messages, digests, canReconcile) {
       if (matches.length === 1) return { key: matches[0].key };
     }
     const parent = candidates.find(entry => rewindPointOf(entry, digests, start));
-    return parent ? { key: parent.key } : { reason: "branch_unverified" };
+    if (parent) return { key: parent.key };
+    const eligible = [];
+    for (const entry of candidates) {
+      const mismatch = findPrefixMismatch(messages, entry.msgDigests, entry.sentCount, digests);
+      const restarted = isRestarted(entry);
+      if (previousPrefix(entry, mismatch) && !(firstTurn && restarted)) return { reason: "branch_unverified" };
+      if (independentBranch(entry, restarted, mismatch)) eligible.push(entry);
+    }
+    // 新首问只借用同族锁。任何一支能证明这是旧输入，都不能改借另一支绕过。
+    if (eligible.length && (firstTurn ? eligible.length === candidates.length : eligible.length === 1))
+      return { key: eligible[0].key };
+    return { reason: "branch_unverified" };
   }
 
   function memoryTurn(entry, boundary) {
@@ -118,7 +180,7 @@ export function declaredHistory(messages, digests, canReconcile) {
       return { kind: "rewind", point, question: digests[start] };
     }
     if (boundary && tail.some(item => item.memory)) return { reason: boundary.reason };
-    return { reason: entry.rewindPoints?.length ? "rewind_mismatch" : "no_rewind_points" };
+    return { reason: verifiedPoints(entry)?.length ? "rewind_mismatch" : "no_rewind_points" };
   }
   // 问题可能排在更新之后。重复请求不能触发普通模式下的“只重发最后一条”。
   function repeatsMemoryTurn(entry) {
@@ -130,5 +192,5 @@ export function declaredHistory(messages, digests, canReconcile) {
     }
     return false;
   }
-  return { canReconcile, offset, select, changed, repeatsMemoryTurn };
+  return { canReconcile, offset, select, changed, repeatsMemoryTurn, independentBranch, previousPrefix, firstTurn, onlySnapshots };
 }

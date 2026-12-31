@@ -54,15 +54,20 @@ async function prepareTransition({ options, session, request, run, withJwt, rele
     historyComplete, hasPending, inputDigests, probedState, recoveredWaiting, probeState,
   } = reuse;
   const compacting = switchClaim || reuse.autoCompactionSwitch;
-  const { assertCurrent, checkSwitchSource, checkRecoverySource } = reuse.checks;
+  const { assertCurrent, checkSwitchSource, checkRecoverySource, checkDisk, canFork } = reuse.checks;
+  const checkForkSource = source => {
+    assertCurrent(source);
+    checkDisk();
+  };
   const startTransition = (kind, prompt) => beginThreadTransition({
     kind, prompt, source: entry, responseId: run.responseId, rewind, recoveryState: historyRecovery?.state,
-    session, options, release, checkSource: compacting ? checkSwitchSource : historyRecovery ? checkRecoverySource : assertCurrent,
-    hasPending, messages: request.messages, digests: inputDigests(), clientRoot: bridgeClientRoot,
+    session, options, release, checkSource: compacting ? checkSwitchSource : historyRecovery ? checkRecoverySource
+      : rewind ? checkForkSource : assertCurrent,
+    hasPending, canFork, messages: request.messages, digests: inputDigests(), clientRoot: bridgeClientRoot,
     derived: derived?.snapshot, historyComplete,
   });
   let transition = compacting ? startTransition("rotated", shortPrompt)
-    : rewind ? startTransition("rewind", rewind.prompt)
+    : rewind ? startTransition(rewind.kind, rewind.prompt)
     : historyRecovery ? startTransition("recovered", historyRecovery.prompt) : undefined;
   const rotation = rotationConfigOf(options);
   if (reuse.reused && (rotation.rotateEnabled || rotation.warnEnabled)) {

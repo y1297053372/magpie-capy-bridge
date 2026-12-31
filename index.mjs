@@ -185,7 +185,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   const stripCoAuthorFlag = String(process.env.MAGPIE_CAPY_STRIP_COAUTHOR_GUARD ?? "0").trim().toLowerCase()
   const toolBridge = new ToolBridgeHub({
     logger,
-    waitMs: Number(process.env.MAGPIE_CAPY_TOOL_WAIT_MS) > 0 ? Number(process.env.MAGPIE_CAPY_TOOL_WAIT_MS) : 600000,
+    waitMs: Number(process.env.MAGPIE_CAPY_TOOL_WAIT_MS) > 0 ? Number(process.env.MAGPIE_CAPY_TOOL_WAIT_MS) : DEFAULT_TOOL_WAIT_MS,
     mcpResultMaxChars: Number(process.env.MAGPIE_CAPY_MCP_RESULT_MAX_CHARS) > 0 ? Number(process.env.MAGPIE_CAPY_MCP_RESULT_MAX_CHARS) : undefined,
     stripCoAuthorGuard: stripCoAuthorFlag === "1" || stripCoAuthorFlag === "true" || stripCoAuthorFlag === "on",
     stateDir: stateDir(),
@@ -746,6 +746,8 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
     },
   }
 }
+
+export const DEFAULT_TOOL_WAIT_MS = 900000
 
 export const _internal = {
   PROVIDER,

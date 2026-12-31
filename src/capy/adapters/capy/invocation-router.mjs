@@ -33,6 +33,8 @@ export function recoveryDecision(deps, jamId, handler) {
   return null;
 }
 
+export const INVOCATION_MAX_WAIT_MS = 30_000;
+
 function invocationWaitMs(path, method) {
   const queryAt = path.indexOf("?");
   if (queryAt < 0) return;
@@ -40,7 +42,7 @@ function invocationWaitMs(path, method) {
   if (!query.has("wait") && !query.has("hold")) return;
   const parseParam = name => {
     const value = Number(query.get(name));
-    return Number.isFinite(value) && value >= 0 ? Math.min(value, 60_000) : 0;
+    return Number.isFinite(value) && value >= 0 ? Math.min(value, INVOCATION_MAX_WAIT_MS) : 0;
   };
   const wait = parseParam("wait");
   if (method === "GET" && query.has("wait")) return wait;

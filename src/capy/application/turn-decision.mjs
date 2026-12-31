@@ -54,18 +54,25 @@ function prefixOf(entry, state, { messages, digests, history, derived, deltaInpu
 }
 
 function changedTurn(entry, state, input, invalid) {
-  const { messages, digests, history, sameScope, toolReturn } = input;
+  const { messages, history, sameScope, toolReturn } = input;
   if (toolReturn) {
     if (!sameScope || invalid.prefixMatch || !entry.sentCount || !entry.prefixHash)
       return reject("unconfirmed_tool");
     // 只有原桥和恢复路径能核实批次、目录与设备，不能在这里授权创建或结算。
     return { action: "recover_tools", probe: "read_only" };
   }
+  if (sameScope && history && !input.deltaInput && !input.derived) {
+    const branch = history.independentBranch(entry, input.restarted, invalid.mismatch);
+    if (branch) return { ...branch, action: "fork", start: 0, probe: "none", missing: "reject" };
+    if (history.previousPrefix(entry, invalid.mismatch)) return reject("previous_prefix");
+    if (history.onlySnapshots) return reject("snapshot_only");
+    if (history.firstTurn && (entry.toolRecovery || entry.recoveryAttempt || entry.recoveryRootHash))
+      return reject("tool_history");
+    if (entry.heldTool && (history.firstTurn || messages.length < entry.sentCount || input.restarted))
+      return reject("tool_history");
+  }
   if (!sameScope || !history?.canReconcile)
     return state.rootBound ? reject("tool_history") : { action: "replace", probe: "none", start: 0 };
-  if (messages.length < entry.sentCount
-    && (invalid.mismatch?.role === "length" || hashDigests(digests) === entry.previousPrefixHash))
-    return reject("previous_prefix");
   const change = history.changed(entry, input.compactionSwitchMode);
   if (change.reason) return reject(change.reason);
   if (change.kind === "rewind")

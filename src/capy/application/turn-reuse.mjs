@@ -7,6 +7,8 @@ import {
   hashDigests, messageDigestsOf, replyDigest, shiftedHistoryOffset,
 } from "./conversation.mjs";
 import { declaredHistory } from "./turn-history.mjs";
+import { verifiedPoints } from "./history-digest.mjs";
+import { isToolImageEcho } from "./turn-projection.mjs";
 import { resolveCompactionSwitchMode } from "./compaction-detect.mjs";
 import {
   canResumeOffer, interruptedInput, latestToolReturn, recoverStaleHeldTool,
@@ -60,24 +62,30 @@ function historyBlockError(candidate, reason) {
 
 // 只缓存输入摘要。锁、分支、磁盘记录和桥的状态在每个等待边界重新核对。
 // 上传补传可以换锁，不能在创建检查函数时解构保存 acquired。
-function createReuseChecks({
-  options, request, run, session, account, bridgeClientRoot, toolBridgeHub,
-  offersByEntry, timeoutInterrupts, reuse, acquire,
-}) {
+function createReuseChecks(ctx) {
+  const { options, request, run, session, account, bridgeClientRoot, toolBridgeHub,
+    offersByEntry, timeoutInterrupts, reuse, acquire } = ctx;
   const { hasPending, hasReservation, inputDigests } = reuse;
+  const restarted = candidate => isHostRestartRecovery(ctx, candidate);
+  const active = candidate => hasPending(candidate.jamId) || hasReservation(candidate.jamId)
+    || timeoutInterrupts?.has(candidate.jamId) || offersByEntry?.has(candidate)
+    || toolBridgeHub?.contextOf?.(candidate.jamId) || toolBridgeHub?.sessionOf?.(candidate.jamId);
   const declaredKey = () => {
-    const selection = options.conversations.keyForDeclared(reuse.declaredScope, reuse.history);
+    const selection = options.conversations.keyForDeclared(reuse.declaredScope, reuse.history, restarted);
     if (selection.reason) options.logger?.event?.("history_resume_blocked", {
       reason: selection.reason, messages: request.messages.length,
     });
     return selection.key;
   };
-  const checkDisk = () => {
-    if (reuse.key && options.conversations?.matchesDisk?.(account, reuse.key, reuse.declaredScope) === false)
+  const checkDisk = (key = reuse.key, allowRefresh = false) => {
+    if (key && options.conversations?.matchesDisk?.(account, key, reuse.declaredScope, allowRefresh ? active : null) === false)
       throw new CapyError("invalid_request", "此实例的会话记录与本机快照不一致，已停止投递。请核对最新答复或另开会话");
   };
-  const canFork = candidate => Boolean(reuse.rewind
-    && options.conversations.canFork(candidate, reuse.rewind.point, reuse.rewind.question, run.responseId));
+  const available = other => !other.recoveryAttempt && !other.toolRecovery?.interrupted && !other.toolRecovery?.timedOut
+    && (other.heldTool ? restarted(other) : !hasPending(other.jamId)
+      && !hasReservation(other.jamId) && !timeoutInterrupts?.has(other.jamId));
+  const canFork = (candidate, plan = reuse.rewind) => Boolean(plan && declaredKey() === reuse.key
+    && options.conversations.canFork(candidate, plan.point, plan.question, run.responseId, available));
   const assertCurrent = (candidate) => {
     if (run.signal?.aborted)
       throw new DOMException("Aborted", "AbortError");
@@ -107,7 +115,7 @@ function createReuseChecks({
   const historyBlocked = (candidate, reason, mismatch = findPrefixMismatch(request.messages, candidate.msgDigests, candidate.sentCount, inputDigests())) => {
     options.logger?.event?.("history_resume_blocked", {
       reason, messages: request.messages.length, sentCount: candidate.sentCount,
-      rewindPoints: candidate.rewindPoints?.length ?? 0, checkpoint: Boolean(candidate.toolRecovery?.interrupted),
+      rewindPoints: verifiedPoints(candidate)?.length ?? 0, checkpoint: Boolean(candidate.toolRecovery?.interrupted),
       ...mismatch ? { mismatchIndex: mismatch.index, mismatchRole:
         ["user", "assistant", "tool", "system", "developer", "length"].includes(mismatch.role) ? mismatch.role : "other" } : {},
     });
@@ -174,7 +182,7 @@ function createReuseChecks({
     return info?.id === deviceId && info.connected === false;
   };
   return {
-    declaredKey, checkDisk, canFork, assertCurrent, acquireReplacement, historyBlocked, rejectRecovery,
+    declaredKey, checkDisk, canFork, active, restarted, assertCurrent, acquireReplacement, historyBlocked, rejectRecovery,
     checkRecoverySource, checkInterruptedSource, checkSwitchSource, checkMemorySource,
     canResume, recheckRecovery, deviceOffline,
   };
@@ -402,7 +410,10 @@ function selectConversation(ctx) {
     if (!key && !resultJam) throw threadUnavailable("pending");
   } else if (key && !run.deltaInput && options.conversations.keyForDeclared) {
     reuse.declaredScope = key;
-    reuse.history = declaredHistory(request.messages, inputDigests(), !nativeReturn && options.reuseOnCompaction !== false);
+    // 原桥回填先按已有批次及中断检查点核对，不能提前改变拒收顺序。
+    if (!nativeReturn && options.conversations.store?.matches) reuse.checks.checkDisk(key, true);
+    reuse.history = declaredHistory(request.messages, inputDigests(), !nativeReturn && options.reuseOnCompaction !== false,
+      Boolean(incoming || latestToolReturn(request.messages)));
     key = declaredKey();
     if (!key) throw new CapyError("invalid_request", "存在多个会话分支，请携带所选分支的完整历史或另开会话");
   }
@@ -453,6 +464,7 @@ function planConversation(ctx, candidate, sameScope) {
   const compactionSwitchMode = resolveCompactionSwitchMode(options.compactionSwitchMode);
   const plan = decideTurn(candidate, {
     messages: request.messages, digests: inputDigests(), history, derived, sameScope, compactionSwitchMode,
+    restarted: Boolean(history && !nativeReturn && reuse.checks.restarted(candidate)),
     deltaInput: run.deltaInput, toolReturn: nativeReturn ? incoming : null, now: options.clock.now(),
   });
   const { invalid } = plan;
@@ -574,10 +586,15 @@ function prepareReuseInput(ctx, candidate, plan, sameScope) {
   const { historyBlocked, checkMemorySource } = reuse.checks;
   if (plan.action === "resume_interrupted") {
     resumeInterrupted(ctx, candidate, sameScope);
-  } else if (plan.kind === "rewind") {
-    if (!options.conversations.canFork(candidate, plan.point, plan.question, run.responseId))
+  } else if (plan.action === "fork") {
+    if (reuse.hasReservation(candidate.jamId) || ctx.timeoutInterrupts?.has(candidate.jamId))
+      throw threadUnavailable("pending");
+    if (!reuse.checks.canFork(candidate, plan))
       historyBlocked(candidate, "branch_unavailable", plan.invalid.mismatch);
-    const prompt = buildPrompt(request.messages, { toolInstruction: promptInstruction, nonce: options.ids.uuid(), allowTruncation: false });
+    // 死桥上的历史调用仅用于核对配对，不把调用参数或旧结果交给新线程。
+    const history = candidate.heldTool ? request.messages.filter(m => m.role !== "tool" && !m.toolCalls?.length && !isToolImageEcho(m))
+      : request.messages;
+    const prompt = buildPrompt(history, { toolInstruction: promptInstruction, nonce: options.ids.uuid(), allowTruncation: false });
     if (prompt === null)
       throw new CapyError("invalid_request", "回退后的完整历史过长，已保留原会话。请另开会话并补充必要背景");
     reuse.rewind = { ...plan, prompt };
@@ -761,6 +778,7 @@ export async function prepareTurnReuse({
   if (timedOutRecovery) reuse.checks.recheckRecovery(entry);
   const switchClaim = compaction?.claim;
   const historyComplete = !switchClaim && !reuse.autoCompactionSwitch && !historyRecovery && !incremental
+    && !(reuse.rewind && entry.heldTool && request.messages.some(m => m.role === "tool"))
     && !run.uploadFiles && !run.fileEntries?.length && !run.files?.length
     && (!reused || (entry.rotationHistoryComplete === true && matchedPrefix
       && Boolean(entry.replyHash) && replyDigest(deltaMessages[0]) === entry.replyHash));

@@ -1,9 +1,10 @@
+import { isDeepStrictEqual as same } from "node:util";
 import { textOfContent } from "../domain/chat.mjs";
 import {
   advanceRewindPoints, ambiguousHistoryChange, clean, digest, findPrefixMismatch, hashDigests,
   hashMessages, isRuntimeMemory, isSystemRole, memoryPrefix, messageDigestsOf, normalizedPoints,
   normalizedSentHistory, normalizedToolRecovery, replyDigest, rewindPointOf, sentHistoryOf,
-  shiftedHistoryOffset, validDigest,
+  shiftedHistoryOffset, validDigest, verifiedPoints,
 } from "./history-digest.mjs";
 export {
   advanceRewindPoints, ambiguousHistoryChange, findPrefixMismatch, hashDigests,
@@ -127,6 +128,11 @@ function processExited(pid) {
   }
 }
 
+function exitedOwner(entry, registry) {
+  return entry.hostClosed === true || Boolean(entry.ownerPid && entry.ownerPid !== registry.pid
+    && registry.isOwnerExited(entry.ownerPid) === true);
+}
+
 function normalizeEntry(raw, accountKey, now, ttlMs) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw))
     return null;
@@ -243,6 +249,16 @@ export class ConversationRegistry {
     this.loadPersisted();
   }
 
+  rememberLoaded(entry, raw) {
+    this.entries.set(entry.key, entry);
+    if (entry.heldTool && entry.toolRecovery && !entry.toolRecovery.invalid
+      && !entry.toolRecovery.timedOut && !entry.toolRecovery.interrupted)
+      this.persistedHeld.add(entry);
+    if (this.store.commit) this.loadedRows.set(entry, { raw, normalized: JSON.stringify(storedEntry(entry)) });
+    if (entry.generation > 0)
+      this.nextGeneration = Math.max(this.nextGeneration, entry.generation + 1);
+  }
+
   loadPersisted() {
     if (!this.store?.loadAll)
       return;
@@ -273,13 +289,7 @@ export class ConversationRegistry {
           dirtyAccounts.add(accountKey);
           continue;
         }
-        this.entries.set(entry.key, entry);
-        if (entry.heldTool && entry.toolRecovery && !entry.toolRecovery.invalid
-          && !entry.toolRecovery.timedOut && !entry.toolRecovery.interrupted)
-          this.persistedHeld.add(entry);
-        if (this.store.commit) this.loadedRows.set(entry, { raw, normalized: JSON.stringify(storedEntry(entry)) });
-        if (entry.generation > 0)
-          this.nextGeneration = Math.max(this.nextGeneration, entry.generation + 1);
+        this.rememberLoaded(entry, raw);
       }
       for (const raw of rawResponses) {
         if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -430,7 +440,7 @@ export class ConversationRegistry {
   }
 
   // 同一个显式会话可保留多条独立线程。只按完整的非系统前缀选支，不按最近使用时间猜测。
-  keyForDeclared(scope, history) {
+  keyForDeclared(scope, history, isRestarted) {
     this.sweep();
     const family = digest(scope);
     const candidates = [];
@@ -440,12 +450,110 @@ export class ConversationRegistry {
     if (!candidates.length) return { key: scope };
     const root = this.entries.get(scope);
     if (root) candidates.unshift(root);
-    return history.select(candidates);
+    return history.select(candidates, isRestarted);
   }
 
-  matchesDisk(owner, key, scope) {
+  matchesDisk(owner, key, scope, active = () => false) {
     if (!this.store?.matches) return true;
-    return this.store.matches(owner, this.savedAccounts.get(owner)?.entries ?? [], key, scope && digest(scope));
+    const base = this.savedAccounts.get(owner) ?? { entries: [], responses: [] };
+    if (this.store.matches(owner, base.entries, key, scope && digest(scope), scope)) return true;
+    // 写入守卫和持锁后的检查不接纳新基线。刷新只用于取锁前的只读选支。
+    if (!active || !this.store.commit || !this.store.readAccount) return false;
+    try {
+      return this.refreshColdFamily(owner, key, scope, base, active);
+    } catch {
+      return false;
+    }
+  }
+
+  refreshColdFamily(owner, key, scope, base, active) {
+    const disk = this.store.readAccount(owner);
+    const now = this.now();
+    const family = scope ? digest(scope) : this.entries.get(key)?.forkOf ?? digest(key);
+    const member = row => row.key === key || row.forkOf === family || digest(row.key) === family;
+    const before = new Map(base.entries.filter(member).map(row => [row.key, row]));
+    const changed = new Map();
+    const seen = new Set();
+    const added = new Set();
+    // 所有同族条目必须仍是启动时读到的原行。占位、正在投递、未落盘修改均不可接管。
+    for (const local of this.entries.values()) {
+      if (!member(local)) continue;
+      const loaded = this.loadedRows.get(local);
+      if (local.busy || local.dropped || this.holders.has(local) || active(local) || !loaded
+        || !same(loaded.raw, before.get(local.key)) || loaded.normalized !== JSON.stringify(storedEntry(local))) return false;
+    }
+    for (const raw of disk.entries) {
+      if (!raw.key || seen.has(raw.key)) return false;
+      seen.add(raw.key);
+      const old = before.get(raw.key);
+      if (!member(raw)) {
+        if (old) return false;
+        continue;
+      }
+      const local = this.entries.get(raw.key);
+      if (Boolean(old) !== Boolean(local) || (local && !member(local))) return false;
+      if (same(old, raw)) continue;
+      const next = normalizeEntry(raw, owner, now, this.ttlMs);
+      if (!next || next.key !== raw.key || !next.heldTool || !next.toolRecovery || next.toolRecovery.invalid
+        || next.toolRecovery.timedOut || next.toolRecovery.interrupted || next.recoveryAttempt
+        || next.toolRecovery.prefixHash !== next.prefixHash || active(next) || !exitedOwner(next, this))
+        return false;
+      if (old) {
+        if (old.jamId !== next.jamId || old.forkOf !== next.forkOf || next.generation < (old.generation ?? 0)
+          || old.recoveryAttempt || old.toolRecovery?.interrupted || old.toolRecovery?.timedOut) return false;
+      } else {
+        if (this.hasJam(next.jamId) || added.has(next.jamId) || base.entries.some(row => row.key === raw.key)) return false;
+        added.add(next.jamId);
+      }
+      changed.set(raw.key, { raw, next });
+    }
+    if (!changed.size || [...before.keys()].some(id => !seen.has(id))
+      || this.entries.size + added.size > this.max) return false;
+
+    // 只接收随该行新增的响应。引用删除、换主或本地有未提交引用时整组拒绝。
+    const refs = new Map(base.responses.filter(r => before.has(r.entryKey)).map(r => [r.responseId, r]));
+    for (const [id, record] of this.responses) {
+      if (!member(record.entry)) continue;
+      const ref = refs.get(id);
+      if (!ref || ref.entryKey !== record.entry.key || ref.lastUsed !== record.lastUsed) return false;
+    }
+    const additions = [];
+    const ids = new Set();
+    for (const ref of disk.responses) {
+      const id = ref.responseId;
+      if (!id || ids.has(id)) return false;
+      ids.add(id);
+      if (refs.has(id)) {
+        if (!same(refs.get(id), ref) || this.responses.get(id)?.entry !== this.entries.get(ref.entryKey)) return false;
+        refs.delete(id);
+      } else if (changed.has(ref.entryKey)) {
+        if (clean(id) !== id || this.responses.has(id) || base.responses.some(r => r.responseId === id)
+          || !Number.isFinite(ref.lastUsed) || now - ref.lastUsed > this.ttlMs) return false;
+        additions.push(ref);
+      }
+    }
+    if (refs.size || this.responses.size + additions.length > this.max) return false;
+
+    const entries = base.entries.map(row => changed.get(row.key)?.raw ?? row);
+    for (const [id, { raw }] of changed) if (!before.has(id)) entries.push(raw);
+    const saved = structuredClone({ entries, responses: [...base.responses, ...additions] });
+    for (const [id, { raw, next }] of changed) {
+      const prior = this.entries.get(id);
+      if (prior) {
+        prior.dropped = true;
+        this.persistedHeld.delete(prior);
+      }
+      if (!next.generation) next.generation = this.nextGeneration++;
+      this.rememberLoaded(next, raw);
+    }
+    for (const record of this.responses.values()) {
+      const replacement = changed.get(record.entry.key);
+      if (replacement) record.entry = replacement.next;
+    }
+    for (const ref of additions)
+      this.responses.set(ref.responseId, { entry: changed.get(ref.entryKey).next, lastUsed: ref.lastUsed });
+    this.savedAccounts.set(owner, saved);
+    return true;
   }
 
   isHostRestartedHeld(entry) {
@@ -454,9 +562,7 @@ export class ConversationRegistry {
     const point = entry.toolRecovery;
     if (!point || point.invalid || point.timedOut || point.interrupted)
       return false;
-    if (entry.hostClosed === true)
-      return true;
-    return Boolean(entry.ownerPid && entry.ownerPid !== this.pid && this.isOwnerExited(entry.ownerPid));
+    return exitedOwner(entry, this);
   }
 
   markHeldToolsDisposed() {
@@ -543,14 +649,15 @@ export class ConversationRegistry {
     return false;
   }
 
-  canFork(entry, point, question, responseId) {
+  canFork(entry, point, question, responseId, available = other => !other.heldTool) {
     if (this.entries.size >= this.max || (responseId && (this.responses.has(responseId) || this.responses.size >= this.max)))
       return false;
     const family = entry.forkOf ?? digest(entry.key);
     for (const other of this.entries.values()) {
       if (other.forkOf !== family && digest(other.key) !== family) continue;
-      if (other.heldTool || (other !== entry && other.busy)
-        || other.rewindPoints?.some(p => p.hash === point.hash && p.question === question)) return false;
+      if ((other !== entry && other.busy) || !available(other)
+        || (other.heldTool && !this.isHostRestartedHeld(other))
+        || (point && verifiedPoints(other)?.some(p => p.hash === point.hash && p.question === question))) return false;
     }
     return true;
   }
@@ -661,7 +768,7 @@ export class ConversationRegistry {
     if (!entry || this.entries.get(key) !== entry)
       return false;
     const previousAccountKey = entry.accountKey;
-    if (!this.matchesDisk(previousAccountKey || patch.accountKey, key)) return false;
+    if (!this.matchesDisk(previousAccountKey || patch.accountKey, key, undefined, null)) return false;
     Object.assign(entry, patch, {
       busy: false, dropped: false, lastUsed: this.now(),
       ...patch?.heldTool === true ? { ownerPid: this.pid, hostClosed: undefined } : { ownerPid: undefined, hostClosed: undefined },
@@ -740,7 +847,7 @@ export class ConversationRegistry {
   }
 
   dropIfCurrent(key, entry) {
-    if (!entry || this.entries.get(key) !== entry || !this.matchesDisk(entry.accountKey, key))
+    if (!entry || this.entries.get(key) !== entry || !this.matchesDisk(entry.accountKey, key, undefined, null))
       return false;
     entry.dropped = true;
     this.entries.delete(key);
@@ -762,7 +869,7 @@ export class ConversationRegistry {
   }
 
   bindResponse(responseId, entry) {
-    if (!responseId || !entry || entry.dropped || !this.matchesDisk(entry.accountKey, entry.key))
+    if (!responseId || !entry || entry.dropped || !this.matchesDisk(entry.accountKey, entry.key, undefined, null))
       return;
     this.responses.delete(responseId);
     this.responses.set(responseId, { entry, lastUsed: this.now() });

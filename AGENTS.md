@@ -18,16 +18,16 @@
 - `src/capy/adapters/capy/device-tunnel.mjs` 管理连接与响应目标，`device-tunnel-frame.mjs` 负责帧编解码，`invocation-router.mjs` 统一路由设备调用。
 - `src/capy/adapters/capy/store-factory.mjs` 按 `MAGPIE_CAPY_STORE` 选择 `sqlite-conversation-store.mjs` 或 `conversation-store.mjs`。`src/capy/adapters/platform/sqlite-adapter.mjs` 按需加载运行时内置驱动。
 - `src/{credential,quota,refresh-lock,usage-cache}.mjs`：仍在生产使用的通用小模块，注释里的其他插件名是 MIT 归属说明，保留。
-- `tests/*.test.mjs`：离线语义与回归测试（当前 2763 项）。
+- `tests/*.test.mjs`：离线语义与回归测试（当前 2822 项）。
 - `docs/internals.md`：协议与实现参考，必须与代码同步。
 - `scripts/`：`check.mjs`（品牌/元数据门禁 + 全量测试）、`doctor.mjs`（只读自检，支持 `--offline`、`--json`）、`privacy-scan.mjs`（提交前脱敏扫描）、`setup-dsh-mcp-on-demand.mjs`（可选的 DSH on-demand MCP 补丁）、`setup-dsh-compaction-bridge.mjs`（可选的 DSH 压缩桥接 Cordis 插件安装/卸载脚本）、`npm-name.mjs`、`publish-npm.mjs`。
 - `assets/capy-icon.png`：图标源文件（512×512 PNG）。
-- `registry-entry.json`、`package.json`：插件元数据（版本 `1.1.3`，`magpie.maxConcurrency = 2`）。
+- `registry-entry.json`、`package.json`：插件元数据（版本 `1.1.4`，`magpie.maxConcurrency = 2`）。
 - `CHANGELOG.md`：保留历史记录（顶部「未发布」节 + 各版本），不要为了改文档而改写历史条目。
 
 ## 常用命令
 
-- `node scripts/check.mjs .`：品牌/元数据检查（9 项）+ 全部语义测试（当前 10/10、2763 项通过）。
+- `node scripts/check.mjs .`：品牌/元数据检查（9 项）+ 全部语义测试（当前 10/10、2822 项通过）。
 - `node scripts/doctor.mjs --offline`：本地自检。去掉 `--offline` 可对比公开版本清单。
 - `node --test tests/*.test.mjs`：只跑测试。
 - `node scripts/privacy-scan.mjs`：提交前脱敏扫描（当前 0 处）。

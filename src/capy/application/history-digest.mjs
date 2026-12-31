@@ -139,13 +139,16 @@ export function sentHistoryOf(messages, digests, clientRoot, verifiedMemory) {
 
 export function normalizedSentHistory(raw, sentCount) {
   if (validDigest(raw?.hash) && validDigest(raw.first) && Number.isSafeInteger(raw.count)
-    && raw.count > 0 && raw.count <= sentCount)
+    && raw.count > 0 && raw.count <= sentCount) {
+    const shiftPoint = validDigest(raw.withoutMemory) && raw.shiftPoint && normalizedPoints([raw.shiftPoint], raw.count)?.[0];
     return {
       count: raw.count, hash: raw.hash, first: raw.first,
       ...validDigest(raw.withoutMemory) ? { withoutMemory: raw.withoutMemory } : {},
+      ...shiftPoint ? { shiftPoint } : {},
       ...raw.rootHash !== undefined ? { rootHash: validDigest(raw.rootHash) ? raw.rootHash : "invalid" } : {},
       ...validDigest(raw.tailHash) ? { tailHash: raw.tailHash } : {},
     };
+  }
 }
 
 export function shiftedHistoryOffset(digests, prior) {
@@ -209,25 +212,54 @@ export function normalizedToolRecovery(raw, sentCount) {
     } } : {} };
 }
 
+// 旧点因记忆移除而失效时，将独立验证的本轮边界留在 sentHistory，下轮推进时并入历史点。
+// 清除 rewindPoints（如工具结算中断）也会禁用该边界。
+export function verifiedPoints(entry) {
+  const points = entry.rewindPoints;
+  const point = entry.sentHistory?.shiftPoint;
+  if (!points || !point || point.count <= (points.at(-1)?.count ?? 1)) return points;
+  return [...points, point].slice(-MAX_REWIND_POINTS);
+}
+
+export function shiftedRewindPoints(entry, messages, digests, turn) {
+  const prior = entry.sentHistory;
+  const echo = turn?.echo;
+  if (!prior?.withoutMemory || !Number.isSafeInteger(echo) || !entry.replyHash
+    || messages[echo]?.toolCalls?.length || replyDigest(messages[echo]) !== entry.replyHash
+    || memoryPrefix(messages, digests, echo) !== prior.withoutMemory) return { points: [] };
+  const history = digests.slice(0, echo + 1).filter(d => d !== "system");
+  // 旧记忆可能位于任意早期回合，逐点复核前缀及其后的问题，不按固定偏移猜测。
+  const original = verifiedPoints(entry) ?? [];
+  const points = original.filter(p => p.count < history.length
+    && history[p.count] === p.question && hashDigests(history.slice(0, p.count)) === p.hash);
+  if (history.length !== prior.count || history.length < 2 || turn.question <= echo
+    || messages[turn.question]?.role !== "user" || !isRuntimeMemory(messages[turn.memory])) return { points };
+  const shiftPoint = { count: history.length, hash: hashDigests(history), question: digests[turn.question] };
+  return points.length === original.length ? { points: [...points, shiftPoint].slice(-MAX_REWIND_POINTS) }
+    : { points, shiftPoint };
+}
+
 export function advanceRewindPoints(entry, messages, digests, offset, continuation) {
   if (!entry.rewindPoints || !entry.sentHistory || offset <= 0) return;
-  if (continuation) return entry.rewindPoints;
+  const points = verifiedPoints(entry);
+  if (continuation) return points;
   const tail = messages.slice(offset).filter(m => !isSystemRole(m.role));
   if (!entry.replyHash || replyDigest(tail[0]) !== entry.replyHash || tail[0].toolCalls?.length
       || tail.length < 2 || !tail.slice(1).every(m => m.role === "user")) return;
   const count = entry.sentHistory.count + 1;
   const history = digests.filter(d => d !== "system");
   if (count + tail.length - 1 !== history.length) return;
-  return [...entry.rewindPoints, {
+  return [...points, {
     count, hash: hashDigests(history.slice(0, count)), question: history[count],
   }].slice(-MAX_REWIND_POINTS);
 }
 
 // 回退必须紧跟可核对的原答复。只改系统消息、只追加快照或重放旧问题都不产生新分支。
-export function rewindPointOf(entry, digests, tailStart) {
-  if (!entry.rewindPoints?.length || entry.heldTool || tailStart <= 0) return;
+export function rewindPointOf(entry, digests, tailStart, allowRestarted = false) {
+  const points = verifiedPoints(entry);
+  if (!points?.length || (entry.heldTool && !allowRestarted) || tailStart <= 0) return;
   const prefix = digests.slice(0, tailStart).filter(d => d !== "system");
-  const point = entry.rewindPoints.find(p => p.count === prefix.length);
+  const point = points.find(p => p.count === prefix.length);
   if (point && point.question !== digests[tailStart] && point.hash === hashDigests(prefix)) return point;
 }
 

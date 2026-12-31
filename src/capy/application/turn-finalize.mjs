@@ -1,6 +1,7 @@
 import { CapyError } from "../domain/errors.mjs";
 import { phaseOfEntry, planNewPatch, planReusedPatch, THREAD_PHASE, turnEventOf } from "../domain/thread-fsm.mjs";
 import { advanceRewindPoints, hashDigests, replyDigest, sentHistoryOf } from "./conversation.mjs";
+import { shiftedRewindPoints } from "./history-digest.mjs";
 import { rememberOffer, settledHistory } from "./tool-recovery.mjs";
 import { stripMessageUserEnvelopes } from "./tool-sniff.mjs";
 
@@ -9,7 +10,7 @@ function rewindPointsOf({
   deltaMessages, returnBatch, timedOutRecovery,
 }) {
   if (!declaredScope || incremental || derived) return;
-  if (!entry || !reused || historyKind === "memory_shift") return [];
+  if (!entry || !reused) return [];
   if (historyKind !== "matched" && historyKind !== "system_shift") return;
   return advanceRewindPoints(entry, messages, inputDigests(),
     messages.length - deltaMessages.length, Boolean(returnBatch || timedOutRecovery));
@@ -44,6 +45,11 @@ function bindReused(ctx, event, patch) {
       patch.previousPrefixHash = entry.prefixHash;
     patch.sentCount = messages.length;
     patch.sentHistory = derived || !event.fullPrefix ? undefined : sentHistoryOf(messages, digests, bridgeClientRoot, memoryTurn?.memory);
+    if (ctx.historyKind === "memory_shift" && ctx.declaredScope && !incremental && patch.sentHistory) {
+      const { points, shiftPoint } = shiftedRewindPoints(entry, messages, digests, memoryTurn);
+      patch.rewindPoints = points;
+      if (shiftPoint) patch.sentHistory.shiftPoint = shiftPoint;
+    }
     patch.msgDigests = digests;
   }
   if (event.commitInterrupted) {

@@ -1,15 +1,17 @@
 import { CapyError } from "../domain/errors.mjs";
 import { hashDigests, sentHistoryOf } from "./conversation.mjs";
+import { verifiedPoints } from "./history-digest.mjs";
 
 // 一次候选切换只持有原锁。候选创建不转移映射，成功边界是正文完成或首批工具即将交付。
 // 注册表负责映射与引用的单次快照提交和失败回滚，调用方仍负责传输、订阅和原桥结算。
 export function beginThreadTransition({
   kind, prompt, source, responseId, rewind, recoveryState, session, options, release,
-  checkSource, hasPending, messages, digests, clientRoot, derived, historyComplete,
+  checkSource, hasPending, canFork, messages, digests, clientRoot, derived, historyComplete,
 }) {
   const { conversations } = options;
   const sourceJamId = source.jamId;
   const fork = kind !== "rotated";
+  const branch = kind === "rewind" || kind === "fresh_branch";
   let settled = false;
 
   function fail(jamId) {
@@ -18,7 +20,7 @@ export function beginThreadTransition({
     try {
       // 创建结果不明或编号另有归属时，不能把别人的线程交给延迟清理。
       const candidate = jamId && jamId !== sourceJamId && !conversations.hasJam(jamId) ? jamId : "";
-      if (kind === "rewind") options.logger?.event?.("rewind_failed", { created: Boolean(candidate) });
+      if (branch) options.logger?.event?.(`${kind}_failed`, { created: Boolean(candidate) });
       else if (kind === "recovered") options.onJamRecoveryFailed?.(sourceJamId, candidate, session);
       else options.onJamRotationFailed?.(sourceJamId, candidate, session);
     } finally {
@@ -29,7 +31,7 @@ export function beginThreadTransition({
   function bind(jamId, result) {
     checkSource(source);
     if (hasPending(sourceJamId)) return;
-    if (kind === "rewind" && !conversations.canFork(source, rewind.point, rewind.question, responseId)) return;
+    if (branch && !(canFork ? canFork(source) : conversations.canFork(source, rewind.point, rewind.question, responseId))) return;
     // 工具恢复只允许已占位的候选完成文字首轮。父记录保留占位，后续不能重放本批次。
     if (kind === "recovered" && (result.heldTool || source.recoveryAttempt !== hashDigests([jamId]))) return;
     const patch = {
@@ -40,9 +42,9 @@ export function beginThreadTransition({
       sentCount: messages.length, prefixHash: hashDigests(digests), msgDigests: digests,
       sentHistory: derived ? undefined : sentHistoryOf(messages, digests, clientRoot),
       rewindPoints: kind === "rewind" ? [
-        ...source.rewindPoints.filter(p => p.count < rewind.point.count),
+        ...verifiedPoints(source).filter(p => p.count < rewind.point.count),
         { ...rewind.point, question: rewind.question },
-      ] : undefined,
+      ] : branch ? [] : undefined,
       rotationHistoryComplete: historyComplete,
     };
     const saved = conversations.replaceJamIfCurrent(source.key, source, jamId, patch, responseId, fork);
@@ -71,8 +73,8 @@ export function beginThreadTransition({
     } finally {
       release();
     }
-    if (kind === "rewind") options.logger?.event?.("rewind_committed", {
-      messages: messages.length, prefix: rewind.point.count, held: result.heldTool,
+    if (branch) options.logger?.event?.(`${kind}_committed`, {
+      messages: messages.length, prefix: rewind.point?.count ?? 0, held: result.heldTool,
     });
     else if (kind === "recovered") options.logger?.event?.("bridge_recovery_committed", {
       messages: messages.length, state: recoveryState,

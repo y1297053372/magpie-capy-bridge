@@ -7,7 +7,9 @@ import path from "node:path";
 import test from "node:test";
 import { HeadlessDevice } from "../src/capy/adapters/capy/device-tunnel.mjs";
 import { TUNNEL_STREAM_WINDOW } from "../src/capy/adapters/capy/device-tunnel-frame.mjs";
+import { INVOCATION_MAX_WAIT_MS } from "../src/capy/adapters/capy/invocation-router.mjs";
 import { ToolBridgeHub } from "../src/capy/application/tool-bridge.mjs";
+import { DEFAULT_TOOL_WAIT_MS } from "../index.mjs";
 
 const running = { status: "running" };
 const succeeded = {
@@ -149,7 +151,7 @@ test("重复 POST 和 GET 独立计时，省略 wait/hold 保留原响应直到�
     assert.deepEqual(read(id), running);
     assert.equal(frames.length, 0);
   }
-  tick(59_969);
+  tick(29_969);
   assert.equal(frames.length, 0);
   tick(1);
   assert.deepEqual(read(7), running);
@@ -298,4 +300,11 @@ test("流控等待、reset 或写入失败均不确认交付，直到一次完�
   device.addCredit(0, 1024);
   await Promise.resolve();
   assert.equal(result.delivered, true);
+});
+
+test("默认工具等待时限高于 600 秒客户端自动转后台阈值，长轮询单次上限避开 60 秒断流边界", () => {
+  assert.equal(DEFAULT_TOOL_WAIT_MS, 900_000);
+  assert.ok(DEFAULT_TOOL_WAIT_MS > 600_000);
+  assert.equal(INVOCATION_MAX_WAIT_MS, 30_000);
+  assert.ok(INVOCATION_MAX_WAIT_MS >= 25_000 && INVOCATION_MAX_WAIT_MS < 60_000);
 });

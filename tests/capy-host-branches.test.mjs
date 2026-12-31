@@ -1,0 +1,380 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { FileConversationStore } from "../src/capy/adapters/capy/conversation-store.mjs";
+import { SqliteConversationStore } from "../src/capy/adapters/capy/sqlite-conversation-store.mjs";
+import { ChatUseCase } from "../src/capy/application/chat.mjs";
+import { ConversationRegistry } from "../src/capy/application/conversation.mjs";
+import {
+  digest, hashDigests, hashMessages, messageDigestsOf, replyDigest, sentHistoryOf, verifiedPoints,
+} from "../src/capy/application/history-digest.mjs";
+import { declaredHistory } from "../src/capy/application/turn-history.mjs";
+import { accountKey } from "../src/capy/domain/account.mjs";
+
+const session = { uid: "worker", orgId: "offline" };
+const owner = accountKey(session);
+const scope = "same-opening";
+const user = content => ({ role: "user", content });
+const answer = { role: "assistant", content: "ok" };
+const first = user("问".repeat(114));
+const memory = label => user("MNEMON RUNTIME MEMORY SNAPSHOT\n"
+  + "Entry annotations default to importance=normal. Current instructions win. For old_text/oldText, use entry content only.\n\n"
+  + "USER.md (user profile)\n" + label);
+const clock = n => user(`<system-reminder>\nTime sampled while preparing turn ${n}, step 1\n</system-reminder>`);
+const context = user("<system-reminder>\nThe following information describes your current session:\n\nProject\n</system-reminder>");
+const opening = n => [
+  { role: "system", content: "S" + n }, { role: "developer", content: "D" },
+  { role: "system", content: "X" }, { role: "developer", content: "Y" }, first, clock(n), context, memory("m" + n),
+];
+const call = { role: "assistant", content: "", toolCalls: [{ id: "one", name: "read", arguments: "old-args" }] };
+const result = { role: "tool", toolCallId: "one", content: "old-result" };
+const long = [first, answer, user("inspect"), call, result,
+  ...Array.from({ length: 145 }, (_, i) => [answer, user("question-" + i)]).flat()];
+const truncated = [...long.slice(0, 202), user("独立新问题")];
+
+function patch(messages, heldTool = true) {
+  const digests = messageDigestsOf(messages);
+  const prefixHash = hashDigests(digests);
+  const sentCount = messages.length;
+  return {
+    accountKey: owner, orgId: session.orgId, jamId: "jam_old", modelId: "m", useHeadless: true, targetKey: "",
+    sentHistory: sentHistoryOf(messages, digests), sentCount, prefixHash, replyHash: replyDigest(answer),
+    rewindPoints: [], heldTool, needsProbe: heldTool,
+    toolRecovery: heldTool ? { count: 1, batchHash: digest("lost"), sentCount, prefixHash, rootHash: digest(""), timedOut: false } : undefined,
+  };
+}
+
+async function fixture(fn, Store = FileConversationStore) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "capy-w6-"));
+  const stores = [];
+  try {
+    const state = { exited: true };
+    const trace = { created: [], sent: [], reads: [], events: [] };
+    function registry(pid = 22002) {
+      const store = new Store({ dir });
+      stores.push(store);
+      return new ConversationRegistry({ store, pid, isOwnerExited: id => id === 51564 && state.exited });
+    }
+    const writer = registry(51564);
+    function seed(messages = long, held = true, extra = {}) {
+      const entry = writer.bind(scope, { ...patch(messages, held), ...extra });
+      writer.bindResponse("old", entry);
+      return entry;
+    }
+    function client(reg = registry()) {
+      const hub = {
+        pendingFor: () => [],
+        hasPending: id => state.pending === id,
+        invocations: { hasPendingForJam: id => state.reserved === id },
+        contextOf: id => state.context === id ? {} : undefined,
+        sessionOf: id => state.session === id ? {} : undefined,
+      };
+      const chat = new ChatUseCase({
+        conversations: reg, clock: Date, toolBridge: hub,
+        ids: { uuid: () => "offline1", ulid: () => "branch" + trace.created.length },
+        device: { async ensure() { return { id: "device" }; } },
+        logger: { event: (name, data) => trace.events.push([name, data]) },
+        app: {
+          async getJam(_auth, _org, id) { trace.reads.push(id); return { id, status: "idle" }; },
+          async createJam(_auth, _org, input) {
+            trace.created.push(input);
+            state.onCreate?.();
+            return { id: input.jamId, primaryMachine: { kind: "device" }, ask: null };
+          },
+          async sendMessage(_auth, _org, id, input) { trace.sent.push([id, input.text]); },
+        },
+        realtime: { async *stream() { yield { type: "delta", text: "ok" }; yield { type: "done" }; } },
+      });
+      chat.sessionJwt = async () => {};
+      chat.withFreshJwt = async (_session, _signal, fn) => fn();
+      async function turn(messages, responseId, extra = {}) {
+        const run = { conversationKey: scope, responseId, ...extra };
+        for await (const event of chat.stream(session, { model: "m", messages }, run))
+          if (event.type === "error") throw event.error;
+        return run.historyKind;
+      }
+      return { chat, reg, turn };
+    }
+    await fn({ state, trace, registry, writer, seed, client });
+  } finally {
+    for (const store of stores) store.close?.();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+for (const held of [false, true]) {
+  test(`同首问 295→8，${held ? "前代失联" : "已完成"}，第二、三轮重载仍只命中新分支`, () => fixture(async f => {
+    assert.equal(long.length, 295);
+    f.seed(long, held);
+    const { reg, turn } = f.client();
+    const old = reg.get(scope);
+    const before = structuredClone(old);
+    const initial = opening(2);
+    assert.equal(initial.length, 8);
+    assert.equal(await turn(initial, "first"), "fresh_branch");
+    const branch = reg.getResponse("first");
+    assert.equal(branch.forkOf, digest(scope));
+    assert.equal(branch.heldTool, false);
+    assert.equal(branch.toolRecovery, undefined);
+    assert.equal(branch.ownerPid, undefined);
+    assert.equal(branch.prefixHash, hashMessages(initial));
+    assert.notEqual(branch.jamId, old.jamId);
+    assert.deepEqual(old, before);
+    assert.equal(reg.getResponse("old"), old);
+    assert.deepEqual(f.trace.reads, []);
+    assert.doesNotMatch(f.trace.created[0].message, /old-args|question-1/);
+    await assert.rejects(turn(initial, "duplicate"), { status: 400 });
+    const second = [...initial, answer, user("第二轮")];
+    assert.equal(await turn(second, "second"), "matched");
+    assert.equal(reg.getResponse("second"), branch);
+    const next = f.client();
+    const third = [...second, answer, user("第三轮")];
+    assert.equal(await next.turn(third, "third"), "matched");
+    assert.equal(next.reg.getResponse("third").jamId, branch.jamId);
+    assert.deepEqual(f.trace.sent, [[branch.jamId, "第二轮"], [branch.jamId, "第三轮"]]);
+    assert.equal(await next.turn(opening(3), "another"), "fresh_branch");
+    assert.equal(next.reg.entries.size, 3);
+    assert.equal(next.reg.get(scope).sentCount, 295);
+    assert.equal(next.reg.getResponse("another").forkOf, digest(scope));
+    const history = [...third, answer, user("继续")];
+    assert.equal(next.reg.keyForDeclared(scope, declaredHistory(history, messageDigestsOf(history), true)).key, branch.key);
+  }));
+}
+
+test("明确的上轮或逐条原样截断仍拒绝，死桥仅允许无工具的新首轮例外", async () => {
+  for (const mode of ["previous", "length", "dead"]) await fixture(async f => {
+    const input = opening(1);
+    const old = f.seed([...input, answer, user("later")], mode === "dead",
+      mode === "length" ? { msgDigests: messageDigestsOf([...input, answer, user("later")]) } : { previousPrefixHash: hashMessages(input) });
+    const { turn } = f.client(mode === "length" ? f.writer : f.registry());
+    if (mode === "dead") assert.equal(await turn(input, "fork"), "fresh_branch");
+    else {
+      await assert.rejects(turn(input, "bad"), { status: 400, message: /回退/ });
+      assert.equal(f.trace.created.length, 0);
+    }
+    assert.equal(old.sentCount, input.length + 2);
+  });
+});
+
+for (const exact of [true, false]) {
+  test(`前代死桥 295→203，${exact ? "命中回退点" : "无回退点"}，不重放工具且可续聊`, () => fixture(async f => {
+    assert.equal(truncated.length, 203);
+    const point = { count: 202, hash: hashMessages(long.slice(0, 202)), question: messageDigestsOf(long)[202] };
+    f.seed(long, true, { rewindPoints: exact ? [point] : [] });
+    const { reg, turn } = f.client();
+    const prior = reg.get(scope);
+    assert.ok(reg.isHostRestartedHeld(prior));
+    const before = structuredClone(prior);
+    if (exact) await assert.rejects(turn(long.slice(0, 203), "same"), { status: 400 });
+    assert.equal(await turn(truncated, "fork"), exact ? "rewind" : "fresh_branch");
+    const branch = reg.getResponse("fork");
+    assert.equal(branch.forkOf, digest(scope));
+    assert.notEqual(branch.jamId, prior.jamId);
+    assert.equal(branch.rewindPoints.length, Number(exact));
+    assert.equal(branch.sentCount, 203);
+    assert.deepEqual(prior, before);
+    assert.equal(f.trace.created.length, 1);
+    assert.match(f.trace.created[0].message, /独立新问题/);
+    assert.doesNotMatch(f.trace.created[0].message, /old-result|old-args|TOOL-CALLS|question-140/);
+    assert.deepEqual(f.trace.reads, []);
+    const next = f.client();
+    await next.turn([...truncated, answer, user("继续")], "more");
+    assert.deepEqual(f.trace.sent, [[branch.jamId, "继续"]]);
+    assert.equal(next.reg.getResponse("old").sentCount, 295);
+  }));
+}
+
+test("死桥拒绝纯快照、空答复、未配对调用、末批工具回填和原样重复", () => fixture(async f => {
+  f.seed(long, true, { previousPrefixHash: hashMessages(long.slice(0, 203)) });
+  const { reg, turn } = f.client();
+  for (const input of [
+    [context, clock(2), memory("only")], [...truncated.slice(0, -1), clock(2), memory("only")],
+    [...truncated.slice(0, -2), { role: "assistant", content: "" }, user("new")],
+    [first, call, answer, user("new")], [first, result, answer, user("new")],
+    [first, call, user("new")], [first, call, result, user("new")],
+    [...truncated.slice(0, -1), call, result], long.slice(0, 203),
+  ]) await assert.rejects(turn(input, "blocked"), { status: 400 });
+  assert.equal(reg.entries.size, 1);
+  assert.equal(reg.get(scope).busy, false);
+  assert.equal(f.trace.created.length + f.trace.sent.length + f.trace.reads.length, 0);
+}));
+
+for (const guard of ["live", "local", "pending", "reserved", "context", "session", "timeout", "attempt", "timedOut"]) {
+  test("两种独立分支均不接管在途状态 " + guard, () => fixture(async f => {
+    f.seed();
+    if (guard === "live") f.state.exited = false;
+    const { reg, chat, turn } = f.client(guard === "local" ? f.writer : f.registry());
+    const entry = reg.get(scope);
+    if (guard === "timeout") chat.timeoutInterrupts.add(entry.jamId);
+    if (guard === "attempt") entry.recoveryAttempt = true;
+    if (guard === "timedOut") entry.toolRecovery.timedOut = true;
+    f.state[guard] = entry.jamId;
+    for (const input of [opening(2), truncated])
+      await assert.rejects(turn(input, "blocked"), e => [400, 503].includes(e.status));
+    assert.equal(reg.entries.size, 1);
+    assert.equal(entry.busy, false);
+    assert.equal(f.trace.created.length + f.trace.sent.length + f.trace.reads.length, 0);
+  }));
+}
+
+for (const phase of ["upload", "commit"]) {
+  test("死桥分支在" + phase + "阶段新到预留不提交", () => fixture(async f => {
+    f.seed();
+    const { reg, turn } = f.client();
+    const reserve = () => { f.state.reserved = "jam_old"; return []; };
+    if (phase === "commit") f.state.onCreate = reserve;
+    await assert.rejects(turn(truncated, "blocked", phase === "upload" ? { uploadFiles: reserve } : {}), { status: 503 });
+    assert.equal(reg.getResponse("blocked"), undefined);
+    assert.equal(reg.get(scope).busy, false);
+    assert.equal(reg.entries.size, 1);
+    assert.equal(f.trace.created.length, Number(phase === "commit"));
+  }));
+}
+
+for (const edit of ["earlier", "latest", "displaced"]) {
+  test("记忆换位仅沿核实过的答复回退，重载后可分支 " + edit, () => fixture(async f => {
+    const { reg, turn } = f.client();
+    const a = edit === "displaced" ? [first, memory("old")] : [first];
+    const b = [...a, answer, user("second")];
+    if (edit !== "displaced") b.push(memory("old"));
+    await turn(a, "first");
+    await turn(b, "second");
+    const oldPoint = reg.get(scope).rewindPoints[0];
+    const base = [first, answer, user("second"), answer];
+    const next = [...base, user("third"), memory("new")];
+    assert.equal(await turn(next, "third"), "memory_shift");
+    const reload = f.client();
+    const current = reload.reg.get(scope);
+    const points = verifiedPoints(current);
+    assert.deepEqual(points.map(p => p.count), edit === "displaced" ? [4] : [2, 4]);
+    if (edit === "displaced") {
+      assert.ok(!points.some(p => p.hash === oldPoint.hash));
+      await assert.rejects(reload.turn([...a, answer, user("bad")], "bad"), { status: 400 });
+    } else {
+      assert.deepEqual(points[0], oldPoint);
+      assert.deepEqual(current.rewindPoints, points);
+    }
+    assert.equal(points.at(-1).hash, hashMessages(base));
+    assert.equal(points.at(-1).question, messageDigestsOf(next)[4]);
+    await assert.rejects(reload.turn([...base, user("third")], "unchanged"), { status: 400 });
+    const input = [...base.slice(0, edit === "earlier" ? 2 : 4), user("changed")];
+    assert.equal(await reload.turn(input, "fork"), "rewind");
+    assert.notEqual(reload.reg.getResponse("fork").jamId, current.jamId);
+    assert.equal(current.prefixHash, hashMessages(next));
+  }));
+}
+
+for (const Store of [FileConversationStore, SqliteConversationStore]) {
+  test(Store.name + " 同族刷新可纳入新分支，独立会话不进入本机基线", () => fixture(async f => {
+    const original = f.seed(long.slice(0, 293), false);
+    const { reg, turn } = f.client();
+    f.writer.bindIfCurrent(scope, original, patch(long));
+    const sibling = f.writer.bind("sibling", { ...patch(opening(1)), forkOf: digest(scope), jamId: "jam_sibling" });
+    f.writer.bindResponse("sibling-ref", sibling);
+    f.writer.bind("unrelated", { ...patch([first], false), jamId: "jam_other" });
+    assert.ok(reg.matchesDisk(owner, scope, scope));
+    assert.equal(reg.getResponse("sibling-ref"), reg.get("sibling"));
+    assert.equal(reg.isHostRestartedHeld(reg.get("sibling")), true);
+    assert.equal(reg.get("unrelated"), undefined);
+    assert.equal(reg.savedAccounts.get(owner).entries.length, 2);
+    assert.equal(await turn(opening(6), "new"), "fresh_branch");
+    assert.equal(f.registry().get("unrelated").jamId, "jam_other");
+    assert.equal(f.registry().getResponse("sibling-ref").jamId, "jam_sibling");
+  }, Store));
+
+  test(Store.name + " 同族另一支有未落盘进度时不刷新，退出后仍须重新核对", () => fixture(async f => {
+    const initial = f.seed(long.slice(0, 293), false);
+    f.writer.bind("sibling", { ...patch(opening(1), false), forkOf: digest(scope), jamId: "jam_sibling" });
+    const reg = f.registry();
+    const other = reg.get("sibling");
+    other.sentCount++;
+    f.writer.bindIfCurrent(scope, initial, patch(long));
+    assert.equal(reg.matchesDisk(owner, scope, scope), false);
+    assert.equal(reg.get(scope).sentCount, 293);
+    assert.equal(reg.get("sibling"), other);
+    other.sentCount--;
+    assert.ok(reg.matchesDisk(owner, scope, scope));
+    assert.equal(reg.get(scope).sentCount, 295);
+  }, Store));
+
+  for (const mode of ["dead", "closed", "absent", "request"]) {
+    test(Store.name + " 换代重叠 293→295 只读刷新并保留引用 " + mode, () => fixture(async f => {
+      const initial = mode === "absent" ? undefined : f.seed(long.slice(0, 293), false);
+      const { reg, turn } = f.client();
+      const stale = reg.get(scope);
+      if (stale) assert.equal(stale.sentCount, 293);
+      f.state.exited = false;
+      if (initial) assert.ok(f.writer.bindIfCurrent(scope, initial, patch(long)));
+      else f.seed();
+      f.writer.bindResponse("last", f.writer.get(scope));
+      assert.equal(reg.matchesDisk(owner, scope, scope), false);
+      if (mode === "closed") f.writer.markHeldToolsDisposed();
+      else f.state.exited = true;
+      const before = reg.store.readAccount(owner);
+      if (mode !== "request") {
+        assert.ok(reg.matchesDisk(owner, scope, scope));
+        assert.deepEqual(reg.store.readAccount(owner), before);
+        assert.equal(reg.savedAccounts.get(owner).entries[0].sentCount, 295);
+      }
+      assert.equal(await turn(opening(5), "fork"), "fresh_branch");
+      const fresh = reg.get(scope);
+      assert.equal(fresh.sentCount, 295);
+      assert.equal(reg.getResponse("old"), fresh);
+      assert.equal(reg.getResponse("last"), fresh);
+      assert.equal(reg.isHostRestartedHeld(fresh), true);
+      if (stale) {
+        assert.equal(stale.dropped, true);
+        assert.equal(reg.bindIfCurrent(scope, stale, { sentCount: 1 }), false);
+      }
+      const reload = f.registry();
+      assert.equal(reload.getResponse("old").sentCount, 295);
+      assert.equal(reload.getResponse("last"), reload.get(scope));
+      assert.equal(reload.entries.size, 2);
+      assert.notEqual(reload.getResponse("fork").jamId, "jam_old");
+    }, Store));
+  }
+
+  for (const mode of ["live", "unknown", "self", "dirty", "local", "lease", "reserved", "context",
+    "deleted", "bad-checkpoint", "response", "mixed", "late-write"]) {
+    test(Store.name + " 非冷基线或退出证据不足时维持冲突 " + mode, () => fixture(async f => {
+      const initial = f.seed(long.slice(0, 293), false);
+      const { reg, turn } = f.client();
+      const stale = reg.get(scope);
+      if (mode === "local") assert.ok(reg.bindIfCurrent(scope, stale, { lastRotationAt: 1 }));
+      if (mode === "dirty") stale.sentCount++;
+      const baseline = structuredClone(reg.savedAccounts.get(owner));
+      const old = f.writer.store.readAccount(owner);
+      const row = { ...old.entries[0], ...patch(long), ownerPid: 51564 };
+      if (mode === "live") f.state.exited = false;
+      if (mode === "unknown") delete row.ownerPid;
+      if (mode === "self") row.ownerPid = reg.pid;
+      if (mode === "bad-checkpoint") row.toolRecovery.count = 0;
+      const entries = mode === "deleted" ? [] : [row];
+      if (mode === "mixed") entries.push({ ...row, key: "sibling", forkOf: digest(scope), jamId: "other", ownerPid: 777 });
+      const responses = ["deleted", "response"].includes(mode) ? [] : old.responses;
+      f.writer.store.commit(owner, old, { entries, responses }, initial.key, 256);
+      const before = reg.store.readAccount(owner);
+      if (mode === "late-write") {
+        assert.equal(reg.bindIfCurrent(scope, stale, { sentCount: 10 }), false);
+        assert.equal(reg.dropIfCurrent(scope, stale), false);
+        reg.bindResponse("late", stale);
+        assert.equal(reg.getResponse("late"), undefined);
+      } else {
+        const lease = mode === "lease" ? await reg.acquire(scope) : undefined;
+        f.state[mode] = initial.jamId;
+        try {
+          if (!["reserved", "context"].includes(mode)) assert.equal(reg.matchesDisk(owner, scope, scope), false);
+          await assert.rejects(turn(opening(4), "fork"), { status: 400, message: /本机快照/ });
+        } finally {
+          lease?.release();
+        }
+      }
+      assert.equal(reg.get(scope), stale);
+      assert.deepEqual(reg.savedAccounts.get(owner), baseline);
+      assert.deepEqual(reg.store.readAccount(owner), before);
+      assert.equal(f.trace.created.length + f.trace.sent.length + f.trace.reads.length, 0);
+    }, Store));
+  }
+}
