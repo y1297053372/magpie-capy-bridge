@@ -3,6 +3,9 @@ const DEFAULT_MAX_BUFFER_BYTES = 4 * 1024 * 1024;
 const LINE_BREAK = /\r\n|\r|\n/u;
 const RETRY_DIGITS = /^\d+$/u;
 const utf8 = new TextEncoder;
+export function encodeSseKeepalive() {
+  return ": keepalive\n\n";
+}
 function byteLength(text) {
   return utf8.encode(text).length;
 }

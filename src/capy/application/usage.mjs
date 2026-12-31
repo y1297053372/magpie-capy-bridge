@@ -10,18 +10,18 @@ export class UsageUseCase {
     this.options = options;
   }
 
-  async load(apiKey, signal) {
-    const key = `usage:${await keyHash(apiKey)}`;
+  async load(apiKey, signal, options = {}) {
+    // 同一账号可复用两项读数。每次按当前模型目录重新分配窗口。
+    const key = `usage:raw:${await keyHash(apiKey)}`;
     const hit = this.options.cache?.get(key);
-    if (hit)
-      return hit;
     try {
-      const [usageData, balance] = await Promise.all([
+      const readings = hit ?? await Promise.all([
         this.options.publicApi.usage(apiKey, signal),
         this.options.publicApi.balance(apiKey, signal)
       ]);
-      const snapshot = buildUsage(usageData, balance);
-      this.options.cache?.set(key, snapshot, this.options.cacheTtlMs ?? DEFAULT_TTL_MS);
+      const snapshot = buildUsage(readings[0], readings[1], options);
+      if (!hit)
+        this.options.cache?.set(key, readings, this.options.cacheTtlMs ?? DEFAULT_TTL_MS);
       return snapshot;
     } catch (error) {
       if (isAuthError(error))
@@ -34,62 +34,88 @@ export class UsageUseCase {
   }
 }
 
-export function buildUsage(usageData, balance) {
+function remainingDollars(wallet) {
+  for (const field of ["remainingDollars", "balanceDollars", "availableDollars", "creditsDollars"]) {
+    const value = finiteNumber(wallet[field]);
+    if (value !== null) return value;
+  }
+  for (const field of ["remainingCents", "balanceCents", "availableCents", "creditsCents"]) {
+    const value = finiteNumber(wallet[field]);
+    if (value !== null) return value / 100;
+  }
+  return null;
+}
+
+export function buildUsage(usageData, balance, options = {}) {
   const data = usageData && typeof usageData === "object" ? usageData : {};
   const wallet = balance && typeof balance === "object" ? balance : {};
+  const freeModelIds = Array.isArray(options.freeModelIds)
+    ? [...new Set(options.freeModelIds.filter(id => typeof id === "string").map(id => id.trim()).filter(Boolean))]
+    : [];
   const windows = [];
   const currency = String(wallet.currency ?? "USD").toUpperCase();
   const unlimited = wallet.unlimited === true;
-  const remaining = finiteNumber(wallet.remainingDollars);
+  const remaining = remainingDollars(wallet);
   const hasRemaining = remaining !== null;
   const resetsAt = isoOf(wallet.periodEnd);
+  const freeWithoutBalance = !unlimited && !hasRemaining && freeModelIds.length > 0;
+  const split = !unlimited && hasRemaining && remaining <= 0 && freeModelIds.length > 0;
   if (unlimited) {
     windows.push(usageWindow({ name: "余额", used: 0, display: "无限额度", unit: currency }));
   } else if (hasRemaining) {
-    const value = remaining;
     windows.push(usageWindow({
       name: "余额",
-      used: value > 0 ? 0 : 100,
-      display: value > 0 ? `${money(value, currency)} 可用` : "余额已用尽",
+      used: remaining > 0 ? 0 : 100,
+      display: remaining > 0 ? `${money(remaining, currency)} 可用` : "余额已用尽",
+      notModels: split ? freeModelIds : undefined,
       unit: currency,
-      ...resetsAt ? { resetsAt } : {}
+      resetsAt
     }));
-  } else {
-    // Capy 对纯免费/广告模型账号的 /usage/balance 返回 remainingDollars:null 等全空字段。
-    // 这里“没有返回余额”不是“余额用掉 100%”：以前写 used:100 会在 Magpie 额度页显示
-    // “余额 100% (余额未知)”，看起来像余额耗尽。改为 0% 的可用态并写明原因；窗口仍带
-    // used，保证 usage() 的路由判定不会把这个账号当成“无额度信息”。
+  } else if (!freeWithoutBalance) {
+    // 没有模型目录时沿用旧卡片。未知余额不能按耗尽处理。
     windows.push(usageWindow({
       name: "余额",
       used: 0,
       display: "未返回余额 · 免费模型可用",
       unit: currency,
-      ...resetsAt ? { resetsAt } : {}
+      resetsAt
+    }));
+  }
+  if (freeWithoutBalance || split) {
+    // 免费模型必须单独参与路由，不能继承付费余额的耗尽状态或重置时间。
+    windows.push(usageWindow({
+      name: "免费模型",
+      used: 0,
+      display: "免费/广告模型可用",
+      models: split || options.hasPaidModels === true ? freeModelIds : undefined
     }));
   }
   const tokens = tokensText(data.tokens, data.from);
   if (tokens) {
-    windows.push(usageWindow({ name: "Token", used: 0, aside: true, display: tokens, unit: "tokens" }));
+    // 旧调用方依赖 display 的完整单位。提供模型目录时只在 unit 标注一次。
+    const display = freeModelIds.length || typeof options.hasPaidModels === "boolean" ? tokens : `${tokens} tokens`;
+    windows.push(usageWindow({ name: "Token", used: 0, aside: true, display, unit: "tokens" }));
   }
   return buildUsageShape({
     windows,
-    ...unlimited ? { plan: "Unlimited" } : {},
+    ...unlimited ? { plan: "Unlimited" } : freeWithoutBalance ? { plan: "Free (Ads)" } : {},
     ...hasRemaining ? { balance: money(remaining, currency) } : {}
   });
 }
 
 export function withDeviceWindow(snapshot, device) {
-  // 设备在线状态不是额度：aside 窗口不参与路由，used 固定 0。以前未连接时写 used:100
-  // 会让 Magpie 显示“无头设备 100% (未连接…)”，看起来像额度用尽。
+  // 读取失败时保留空窗口，避免只剩不参与路由的设备提示。
+  if (!snapshot.windows?.some(w => !w.aside && (w.used !== undefined || w.balance !== undefined)))
+    return snapshot;
   const deviceWindow = usageWindow({
     name: "无头设备",
     used: 0,
     aside: true,
-    display: device.connected ? `已连接${device.name ? ` · ${device.name}` : ""}` : "未连接（点击对话后自动连接）"
+    display: device.connected ? `已连接${device.name ? ` · ${device.name}` : ""}` : "未连接 · 对话时自动连接"
   });
   return buildUsageShape({
     ...snapshot,
-    windows: [...(snapshot.windows ?? []), deviceWindow]
+    windows: [...snapshot.windows, deviceWindow]
   });
 }
 
@@ -123,7 +149,7 @@ function tokensText(tokens, from) {
     ? `输入 ${compact(input)}（缓存读 ${compact(cacheRead)}${cacheWrite !== null && cacheWrite > 0 ? ` / 写 ${compact(cacheWrite)}` : ""}）`
     : `输入 ${compact(input)}`;
   const period = periodLabel(from);
-  return `${period}${inputText} / 输出 ${compact(output)} tokens`;
+  return `${period}${inputText} / 输出 ${compact(output)}`;
 }
 
 // usage.from 是当前统计周期的起点（实测为当月 1 日 00:00 UTC），显示成“自 12/01”。
@@ -139,17 +165,16 @@ function periodLabel(from) {
 function isoOf(value) {
   if (value === null || value === undefined || value === "")
     return;
-  if (typeof value === "number") {
-    return new Date(value > 1000000000000 ? value : value * 1000).toISOString();
-  }
-  const date = new Date(String(value));
+  const date = new Date(typeof value === "number"
+    ? (value > 1000000000000 ? value : value * 1000)
+    : String(value));
   return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
 }
 
 function finiteNumber(value) {
   if (typeof value === "number")
     return Number.isFinite(value) ? value : null;
-  if (typeof value !== "string" || !value.trim())
+  if (typeof value !== "string" || !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/iu.test(value.trim()))
     return null;
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : null;

@@ -1,6 +1,6 @@
 # 实现细节与协议参考
 
-> 对应代码：**v1.0.1**。本文只描述代码里真实存在的行为；与旧版文档不一致的地方在 §13 列出。
+> 对应代码 **v1.1.0**。本文记录实际实现，§13 列出与旧版文档的差异。
 
 ## 1. 范围、基线与代码地图
 
@@ -10,7 +10,7 @@
 - 代码地图：
   - `index.mjs` 装配插件依赖，提供 `config`、`auth`、`provider`、`chat.headers`、`dispose` 等宿主钩子，维护模型目录与快照、额度查询和签到。
   - `src/capy/adapters/host/http-gateway.mjs` 实现宿主 HTTP 路由、请求解析、附件绑定、流处理与响应编码。14 个导出见 §7.1。
-  - `src/capy/application/chat.mjs`（326 行）的 `ChatUseCase` 编排回合。`legacy-tool-envelope.mjs` 选择工具模式（§5.1、§5.12），`turn-stream.mjs` 负责投递、实时流、公共 SSE 和清理（§6）。`thread-ops.mjs` 提供远端状态探测、等待与恢复、错误映射、广告预检、JWT 缓存和压缩摘要流。`session-jwt.mjs` 计算缓存截止时间并处理单次换票重试（§2.4）。
+  - `src/capy/application/chat.mjs` 的 `ChatUseCase` 编排回合。`legacy-tool-envelope.mjs` 选择工具模式（§5.1、§5.12），`turn-stream.mjs` 负责投递、实时流、公共 SSE 和清理（§6）。`ads-resume.mjs` 解析开关、构造线程链接并控制广告等待与续跑（§6.2）。`thread-ops.mjs` 提供远端状态探测、等待与恢复、错误映射、广告预检、JWT 缓存和压缩摘要流。`session-jwt.mjs` 计算缓存截止时间并处理单次换票重试（§2.4）。
   - 本地会话由 `conversation.mjs` 的 `ConversationRegistry` 管理。`domain/thread-fsm.mjs` 推导阶段和写入补丁。`turn-projection.mjs` 分类消息，`history-digest.mjs` 计算摘要，`turn-history.mjs` 核对全历史，`turn-decision.mjs` 决定动作，`turn-reuse.mjs` 执行取锁、复核、恢复与压缩接续。`turn-prompt.mjs` 筛选附件并拼装提示词，`context-rotation.mjs` 处理预警与轮换，`turn-finalize.mjs` 与 `thread-transition.mjs` 提交原线程或候选线程（§8）。
   - `tool-recovery.mjs` 负责回填归属、恢复输入和失效映射清理。`chat.mjs` 继续导出 `latestToolReturn` 和 `recoverStaleHeldTool`。`tool-session.mjs` 管理本轮订阅、结果结算、工具交付、原生通知和掉线探测。`JamSession` 管理订阅确认与事件队列，`ToolBridgeHub` 持有上下文、挂起调用及响应目标。
   - `tool-mapping.mjs` 负责能力匹配、路径与补丁改写、PowerShell 包装和代理入参构建。`tool-result-shaper.mjs` 负责错误推断、7:3 截断、图片和原生结果信封整形。`invocations.mjs` 管理调用登记、防重与等待方，`tool-outputs.mjs` 管理内存长输出。
@@ -22,7 +22,8 @@
   - 其他边界包括 `adapters/host/magpie-auth.mjs`、`domain/{chat,errors,model,account,net,workspace,context-usage}.mjs`、`protocol/{openai,responses,sse}.mjs`、`observability/redact.mjs` 及 `src/{quota,credential,refresh-lock,usage-cache}.mjs`。
   - `src/capy/application/compaction-bridge.mjs` 管理本机压缩桥接的鉴权、发现文件、摘要与提交票据（§8.3）；可选脚本 `scripts/setup-dsh-compaction-bridge.mjs` 在 `DSH_HOME` 安装/卸载独立的 Cordis 发送端插件（§8.3）。
   - `src/capy/application/compaction-detect.mjs` 负责切换模式归一化、摘要头识别和工具配对与末轮问题校验（§8.4）。云端压缩事件与原线程续流见 §6.1。
-  - `src/` 下 95 个 `.mjs` 均可沿静态导入或再导出从 `index.mjs` 到达。含入口共 96 个生产模块。
+  - `src/` 下 96 个 `.mjs` 均可沿静态导入或再导出从 `index.mjs` 到达。含入口共 97 个生产模块。
+  - 源码自检入口 `scripts/doctor.mjs` 用 `detectSqliteRuntime` 和 `resolveStoreBackend` 报告内置驱动能力与预计后端，不打开会话库或试写 WAL。状态目录只统计会话文件与缓存修改时间，仅从普通小文件 `desktop-version.json` 读取版本。默认对比公开清单，`--offline` 跳过网络，`--json` 输出结构化结果。自检和其他开发脚本均不进入 npm 发布清单。
 
 ## 2. HTTP 客户端画像
 
@@ -110,7 +111,8 @@
 - `device.workspace` 来自 `MAGPIE_CAPY_WORKSPACE`：`linked:<绝对目录>`、`worktree[:repo1,repo2]` 或 JSON；支持 `linked`（`root`，可选 `roots` 映射）与 `worktree`（可选 `repos`、`base`、`startFromOrigin`、`root`）。不设时自动解析，匹配不到才用 `{ "kind": "worktree" }`。
 - `MAGPIE_CAPY_DEVICE_ID` 覆盖 `device.deviceId`；此时插件不再连接自己的无头设备。
 - 插件未实现 `deviceGrant`。0.14.1 的主进程静态配置中仅看到 staging 隧道主机的 device trust pin。生产端是否强制签发仍需联验。
-- `promptVariant`：默认不发；`MAGPIE_CAPY_PROMPT_VARIANT=minimal` 显式尝试，遇 403 回退为不带 variant 并记住该账号（`minimal-gate.mjs`）。
+- `promptVariant` 默认不发。`MAGPIE_CAPY_PROMPT_VARIANT=minimal` 显式尝试。普通新建遇到一般 403 时去掉 variant 重试，并记住该账号（`minimal-gate.mjs`）。账号暂停和广告未加载单独处理。
+- `CapyAppClient.createJam` 要求返回非空 `id`。仅当 `primaryMachine` 缺失或为 `null` 时，用返回的编号调用一次 `getJam`（`maxRetries: 0`）补查，不重复建线程。机器信息仍缺失、格式非法或 `kind` 不在 `device/cloud` 内时抛出 `upstream_error`。投递层另行要求 `kind === "device"`。
 
 ### 3.2 自动项目/工作区解析
 
@@ -189,6 +191,8 @@
 - `ToolBridgeHub.dispatch` 未匹配到工具时返回「客户端没有声明能承接 <handler> 的工具…」，不执行、不挂起。对 `read`、`file_read`、`write`、`file_write`、`edit`、`apply_patch`，分别用 `matchClientTool` 探测命令和补丁能力，提示实际匹配的名称并提醒不要重复尝试原调用。
 - 主轨的 `bridgeContextBlockReason` 和 `nativeToolBlockReason` 保留「该工具未映射到客户端」。`NativeToolGuard` 拦截的调用返回 `MachineServer.Unavailable`。两处拒绝文案通过 `clientToolHint` 只列当前声明的简短工具名，去重后连同替代工具最多 16 个，超出标注剩余数量。拒绝文案不含描述、Schema 或 JSON 信封，主轨提示词不拼工具清单。
 
+- 纯 Shell 回退只适用于文本 `read` / `file_read`。没有兼容读取候选、也没有声明独立读取工具别名时，`readShellFallback` 复用 `bash` 匹配，要求命令工具的 `parameters.type === "object"`。独立读取工具优先，歧义、读图和参数不兼容的独立工具不会转交 Shell。存在扩展工具但原生调用无法映射时，`tool_bridge_unmapped` 记录 handler、扩展工具数和是否观察到 MCP 同步。
+
 ### 5.3 参数映射（`buildArguments` / `buildClientCall`）
 
 - `bindFields` 按能力描述符中 `fields.*.keys` 的顺序选取已声明字段。构造参数时才允许使用 `fallback` 输出键。`buildArguments` 按 `kind` 查表，用字段的 `value` 或整项 `adapt` 转换参数。MCP 直接提取对象型 `arguments`。`buildClientCall` 再检查必填项，失败时不交付调用。
@@ -196,7 +200,8 @@
 - `description` 只在工具声明时传递。优先保留显式说明，否则直接使用包装前的真实命令摘要，不加 `Run shell command:` 前缀。摘要跳过固定 co-author guard，取第一个非空行并压缩空白，超过 120 字符加省略号。说明中的临时 worktree 根替换为客户端目录，缺少独立客户端目录时显示 `.`。空命令不会被 PowerShell 包装成非空脚本。
 - Windows 上客户端只有 PowerShell 工具（如 DSH `pwsh`、Codex CLI Windows `exec_command`）时，`bash`/`shell` 自动包进 Git Bash（`C:\Program Files\Git\bin\bash.exe` 优先，其次 `usr\bin\bash.exe`、x86 目录）；客户端支持 `workdir`/`cwd` 时直接交给它设置工作目录，否则在包装命令里 `Set-Location`。注意 Codex Windows `exec_command` 不可传入 `shell: "...\\bash.exe"`（真机实测 Codex 会将其解析为 WSL `C:\Windows\system32\bash.exe`，导致慢启动与 Windows 路径失配），故保持由默认 PowerShell 调用 Git Bash；另 Codex Windows `-s workspace-write` 存在自身沙箱 helper `orchestrator_helper_exit_nonzero` 缺陷，`-s danger-full-access` 下可正常闭环。
 - `MAGPIE_CAPY_STRIP_COAUTHOR_GUARD=1` 时在包装前剥离 Capy 云端前置的 git co-author guard（`__capy_co_author=…` 到 `unset __capy_co_author`）；默认保留（`git commit` 会带 `Co-authored-by: capy-ai[bot]` 尾注）。
-- `read`：`limit` 夹到 `1e4`；`offset` 透传。
+- 独立 `read` 的 `limit` 上限为 10000，透传 `offset`。回退路径 `read_shell_fallback` 通过客户端 Shell 调用 `node -e`，路径经桥接根映射、worktree 重定向和单引号转义后作为独立参数传入。按 UTF-8 读取全文后切行，起始行从 1 算起，默认读 2000 行，起始行与行数均限制在 1–10000。沿用原命令工具的参数键、cwd 与 Windows Git Bash 包装。
+- `write` / `file_write` / `edit` 有自有字段 `expected` 时优先传该值，否则取 `baseSha`。仅向目标 Schema 声明的首个匹配键传值，顺序为 `expected`、`expectedSha`、`expected_sha`、`baseSha`、`base_sha`。条件校验由客户端执行。
 - `read`/`write`/`edit`/`file_read`/`file_write` 的相对路径按桥接根解析。已核实的内部转存按 §5.10.1 就地结算。其余交付客户端的路径仍沿用 `sanitizeCapySpoolPath`，Windows 下 `.capy/tool-outputs/` 文件名中的冒号换成下划线。
 - `apply_patch`：补丁内 `*** Add File:` / `*** Update File:` / `*** Delete File:` / `*** Move to:` 的相对路径按桥接根改写为绝对路径，绝对路径原样保留。
 - `mcp_call`：`arguments` 对象原样透传。
@@ -219,6 +224,7 @@
 - 超限时先取 `headEnd = Math.floor(budget * 0.7)` 和 `tailStart = value.length - (budget - headEnd)`。`splitsSurrogatePair` 检查切点两侧是否依次为高、低代理项。若切入代理对，头部结束下标减一，尾部开始下标加一，各自独立调整。省略量为修正后的 `tailStart - headEnd`，省略说明和后续指引另计。
 - Chat 的 `role:tool`、Responses 的 `function_call_output` 和工具消息识别布尔 `isError:true`、`is_error:true`。`inferToolError` 还识别末尾非零 `[exit code: N]` 和 `Error:` 等前缀。没有独立的审批计时或审批状态推断。
 - 失败结果统一 `failureResult(text)`：`{ kind:"failure", message, isError:true }`。
+- `ToolBridgeHub.settle` 优先读取 `content`，缺失时按成功或失败选择 `stdout` 或 `stderr`。显式非零整数退出码也标记失败。Shell 读取回退的结果去掉末尾 `[exit code: N]`，再按原读取 handler 整形。文件缺失返回 `kind:"missing"`，其他读取错误返回 `failureResult`。
 
 ### 5.5 工具表来源与落盘
 
@@ -347,6 +353,16 @@
 
 **有界续流。** 确认压缩后优先等原连接，默认 15 秒内仅在迭代器耗尽时重订阅一次，重复空边界不延长窗口。收到非空正文即清除计时器，成功提交时记录 `cloud_compaction_continued`。超时或续流仍为空且无工具可交付时，`cloud_compaction_empty` 标记上游已结束并要求下轮探测，返回 `502`（`retryable: false`）。此路径不主动中断原线程或重投已受理消息。外部取消仍按取消处理。回归见 `tests/capy-cloud-compaction.test.mjs`。
 
+### 6.2 下游 SSE 保活与广告等待
+
+`turn-stream.mjs` 的 `readWithKeepalive` 包裹实时与公共流读取。默认静默 15 秒时，`waitWithKeepalive` 在同一个待完成的迭代器读取上产生 `type: "keepalive"`。用量、内部工具通知、运行状态不推迟心跳。保活位于掉线检测和云端压缩续流之外，不刷新上游活动时间或延长压缩期限。
+
+Chat 和 Responses 的流式编码器用 `encodeSseKeepalive()` 发送 `: keepalive\n\n` 注释。它可穿过工具嗅探缓冲，不产生正文、业务事件、序号、用量或终态。非流式聚合忽略该事件。
+
+`ChatUseCase.adsResumeConfig()` 每回合读取一次配置。`runWithAdsResume` 只处理广告未加载拒绝，普通 403 不会触发等待。没有交付正文、推理、最终回答或工具调用时，按配置至多打开一次 `https://capy.ai/threads/{jamId}`。可注入 `openUrl`，缺省交给系统浏览器。插件不操作广告内容。默认不等待，错误可附线程链接和实际等待秒数，链接不携带查询、片段或登录材料。
+
+开启等待后，`canResumeAds` 要求已有可继续的线程、未收尾、非工具回填、没有工具调用迹象、待办或预留。等待与重试前检查共享同一截止时间和心跳。每次重试先刷新短效 JWT、预检线程广告并复核当前租约与线程编号。复用线程投递被拒才沿用同一 `clientKey` 再发，已受理的消息只重订阅原线程。新建未受理时不另建线程。取消会停止等待，超时保留 `ads_not_loaded` 错误。回归见 `tests/capy-ads-resume.test.mjs`。
+
 ## 7. 协议层：Responses API 与 Chat Completions
 
 ### 7.1 路由与入口
@@ -434,7 +450,7 @@ Responses 按账号和组织查找 `previous_response_id`。引用失效时，�
 | 插件自身异常 | 502 | `internal_error` |
 
 - Chat 和 Responses 的 JSON、SSE 均使用 `toOpenAiError`。`publicErrorMessage` 在协议出口保留原错误文本并补充处理建议。优先使用 `CapyError.hint`，空串表示已有完整指引。其他情况由 `errorGuidance` 和 `invalidRequestGuidance` 根据类别、状态和原文选择建议。不拼接异常的 `detail`、`cause` 或堆栈，不改变错误码、状态、可重试性或流的终态。账号暂停及已有完整说明的广告拒绝保持原文。
-- `threadUnavailable` 按本地占用、远端运行、等待人工、等待工具、设备离线、状态未知及线程缺失分别提供建议。429 的提示与 HTTP 头共用 `retryAfterSeconds`，仅对非负有限毫秒数向上取整。SSE 已开始时只在错误消息中说明等待时间。
+- `threadUnavailable` 按本地占用、远端运行、等待人工、等待工具、设备离线、状态未知及线程缺失分别提供建议。设备隧道要求升级时，`device_update_required` 或对应错误文案会提示先更新 Magpie 或 Capy 桌面端再连接。429 的提示与 HTTP 头共用 `retryAfterSeconds`，仅对非负有限毫秒数向上取整。SSE 已开始时只在错误消息中说明等待时间。
 - 广告未加载闸门：`mapUpstream`、realtime `provider-error`、`getJamEvents` 的 `jamFailure` 与线程详情帧错误都识别该原文，统一映射为 `CapyError("ads_not_loaded", …, {status:403, retryable:false})`；广告模型的复用线程在 `sendMessage` 之前调用 `GET /app/orgs/{org}/jams/{jam}/ad` 预检并记录 `thread_ad_preflight`（`jamId`/`ok`/`fields` 或错误摘要，不记广告内容）；取消或换票后仍报 `session_expired` 时停止发送，其他预检失败或端点不可用时继续发送；新建线程首条消息不做预检。
 
 ## 8. 线程复用与 compaction
@@ -724,17 +740,21 @@ Responses 按账号和组织查找 `previous_response_id`。引用失效时，�
 - 多模态能力：实时接口不提供图片/PDF 能力字段；`VERIFIED_INPUT_CAPABILITIES` 只对 `deepseek/deepseek-v4.1-flash-1214-ads` 与 `deepseek/deepseek-v4.1-flash-ads` 标注 `image: true`，其余模型按纯文本处理不虚报；上下文/输出上限来自实时 `limits`，未知则不填（`limit.context` 回落 `128000`）。
 - `provider.models` 每条模型写全 `capabilities.input` 五个布尔、`capabilities.output` 五个布尔、`toolcall`、`attachment`、`reasoning`、`temperature: false`、`interleaved: false`、`modalities`、`variants`；`free` 仅在 true 时写。
 - 快照：最近一次成功获取并合并的目录写入 `stateDir/model-catalog.json`，只用于未登录时 `config().models` 的初始声明与实时接口临时不可用时的兜底；全新状态目录在首次登录拉取前模型表为空。`CatalogUseCase` 对同账号并发请求做 inflight 去重，内存缓存 10 分钟（`DEFAULT_TTL_MS`）；app 目录缓存 5 分钟（`AppFreeModelCache`，两源都失败时不用空结果覆盖旧缓存）。
-- 额度窗口（`usage.mjs`）：
-  - `余额`：`unlimited` → `used:0`「无限额度」；`remainingDollars` 为有限数 → `used: value > 0 ? 0 : 100`，显示 `$x 可用` 或「余额已用尽」；全空（`remainingDollars:null` 等）→ `used:0`「未返回余额 · 免费模型可用」，仍保留一条可路由窗口。
-  - `Token`：`used:0`、`aside:true`，显示 `自 MM/DD 输入 …（缓存读 … / 写 …） / 输出 … tokens`。
-  - `无头设备`：`used:0`、`aside:true`，显示「已连接 · 设备名」或「未连接（点击对话后自动连接）」。
-  - `resetsAt` 统一转 ISO；`aside` 窗口不写 `amount`/`limit`。
+- `auth.usage` 按 `uidOf(auth)` 使用 SWR 缓存，成功 60 秒、失败 5 秒，无旧值时等待上限 10 秒。`fetchUsage` 最多等 2 秒取得当前账号的合并目录，沿用账号内存缓存，禁止读取共享磁盘快照作为免费依据。超时不取消共享查询。目录为空或失败时照常读额度，额度接口自身的鉴权错误仍会报告登录失效。
+- `freeModelIds` 只取 `free === true` 的模型，过滤空 ID 并去重。任一模型 `free !== true` 即设置 `hasPaidModels`。`UsageUseCase.load` 按账号密钥摘要缓存两项原始读数 60 秒，每次按传入目录调用 `buildUsage` 构造窗口。
+- 余额依次取首个有效的 `remainingDollars`、`balanceDollars`、`availableDollars`、`creditsDollars`，再按同序尝试对应的 `*Cents` 并除以 100。只收有限数字与十进制数字字符串，零是有效读数。
+  - 无限额度优先，显示 `plan: "Unlimited"` 与单个可路由余额窗口。正余额也只需一个 `used: 0` 的余额窗口。
+  - 余额 ≤ 0 时，余额窗口为 `used: 100`。若有免费模型，该窗口加 `notModels: freeModelIds`，另建 `used: 0`、`models: freeModelIds` 的「免费模型」窗口，不继承余额的 `resetsAt`。
+  - 无有效余额且有免费模型时显示 `plan: "Free (Ads)"` 和「免费/广告模型可用」。混合目录用 `models` 限定到免费模型。缺少免费依据时保留旧版「未返回余额 · 免费模型可用」余额窗口，`used: 0`。
+  - `Token` 与「无头设备」均为 `used: 0`、`aside: true`，不参与路由。提供目录信息时仅通过 `unit: "tokens"` 标明单位，旧调用保留显示文本后缀。未连接设备提示「未连接 · 对话时自动连接」。读取失败时不向空窗口列表追加设备提示。
 - 签到：Capy 无每日签到，`checkin` 返回 `outcome: "inactive"`。
 - usage 解析：realtime `step-finish`/`finish` 的 usage 解析 `inputTokens`/`outputTokens`/`cacheReadTokens`/`cacheWriteTokens`（兼容 `cacheWriteInputTokens`、`cache_creation_input_tokens`、`cache_write_tokens`、`cacheWrite` 等命名）/`reasoningTokens` 及常见别名，并以 `GET /app/orgs/{org}/jams/{jam}/events/context-usage` 的真实 `usedTokens` 覆盖 prompt tokens；Chat Completions 输出 `prompt_tokens_details.cached_tokens` / `cache_write_tokens` 与 `completion_tokens_details.reasoning_tokens`；Responses 输出 `input_tokens_details.cached_tokens` / `cache_write_tokens` 与 `output_tokens_details.reasoning_tokens`。
 - `tokenCount` 接受非负安全整数和十进制整数字符串，区分真实 0 与缺字段、null、空白、布尔值等无效值。`usageFromRecord` 也接受仅含推理或缓存明细的记录。`RealtimeClient` 用 `generationUsage` 记录本次生成的步骤数、各字段出现次数和累计值，遇到 `start`、`turn-start`、`run-start` 或处理完 `finish` 后重置。`step-start` 不重置。每个有效 `step-finish` 立即上报，空步骤只计步骤数。
 - `finish` 只补本次生成从未出现的字段。对部分步骤漏报的输出、缓存写入、推理，额外补合计超过已报总和的差额，不倒扣。已逐步完整上报的字段即使为零也不覆盖。非空补差作为独立 usage 事件计入 `realtimeSamples`。`recordUsage` 对输入和缓存读取保留最后一次有效值，对输出、缓存写入、推理累加。Chat 与 Responses 的流式和非流式共用 `http-gateway.mjs` 中 `createUsageEnricher` 返回的 `enrichUsage`，按终态线程占用、实时输入、本地估算依次选取，不叠加缓存读写。
 - `context_usage_sample` 在 `passthroughStream` 首次遇到 done 或 tool 时生成。`boundary` 表示交付边界，`historyKind` 区分 new、matched、system_shift、repeated、retry、incremental、tool、reconciled、rotated。`source` 为 jam、realtime 或 estimate，同时记录 `estimatedInput`、`realtimeInput`、`realtimeOutput`、`realtimeSamples`。可选预检和终态补读分别用 `preflight`、`terminal` 表示 skipped、ok、missing 或 error。`reads` 仅统计该请求实际调用 `getContextUsage` 的次数，终态最多一次，超时预算 2500 毫秒。失败且未到达交付边界时没有此事件。
 - `jamBefore`、`jamAfter` 缺失记 null。只有 `sameJam` 为真且两次读数有效时计算 `jamDelta`。窗口与上游阈值分别记录 `beforeWindowTokens`、`beforeCompactAtTokens`、`windowTokens`、`compactAtTokens`。不为观测另发请求，不在该事件中附加会话编号、路径、正文或原始错误。历史变化和占用下降分别记录，两者同时出现也无法证明客户端或上游执行了压缩。
+
+- `getContextUsage` 和 `contextUsageSample` 从终态 `context-usage` 保留可选诊断字段。`defaultCompactAtTokens`、`threadCompactAtTokens` 经 `tokenCount` 校验，允许零。`compactMode` 须以 ASCII 字母开头，仅含字母、数字、下划线或连字符，最多 64 字符。这些字段不参与占用、预警或轮换计算。
 
 ## 10. 登录与凭据
 
@@ -772,9 +792,14 @@ Responses 按账号和组织查找 `previous_response_id`。引用失效时，�
 | `MAGPIE_CAPY_PROJECT_ID` | — | 固定项目 id；设置后 `createJam` 走项目端点，不设时按 `x-magpie-work-dir` 自动匹配 |
 | `MAGPIE_CAPY_DEVICE_ID` | — | 固定 `createJam` 的 `deviceId`（`device_...`，不是 `machine_...`）；指向非本插件拥有的设备时不再连接自己的无头设备 |
 | `MAGPIE_CAPY_WORKSPACE` | — | 固定工作区：`linked:<绝对目录>`、`worktree[:repo1,repo2]` 或 JSON；不设时自动匹配 `linked`，匹配不到才用 `{ kind: "worktree" }` |
-| `MAGPIE_CAPY_PROMPT_VARIANT` | `auto` | `auto`/`default` 不发 variant；`minimal` 显式尝试，遇 403 回退为不带 variant 并记住该账号 |
+| `MAGPIE_CAPY_PROMPT_VARIANT` | `auto` | `auto`/`default` 不发 variant，`minimal` 显式尝试，普通 403 的回退条件见 §3.1 |
 | `MAGPIE_CAPY_NATIVE_TOOL_BRIDGE` | `1` | 原生工具桥主轨；`0` 回退旧 JSON 信封提示词模式。实时通道已配置但暂不可用时返回 `upstream_unavailable` 可重试错误、不静默降级（`MAGPIE_CAPY_REALTIME=0` 整体关闭时才走旧信封） |
 | `MAGPIE_CAPY_REALTIME` | `1` | `0` 关闭 realtime WS 加速（线程复用与原生工具桥主轨也关闭） |
+| `MAGPIE_CAPY_WAIT_ON_ADS` | 随 `wait-on-ads`，默认关 | 广告未加载时等待并尝试同线程续跑 |
+| `MAGPIE_CAPY_OPEN_ON_ADS` | 随等待开关 | 独立控制是否尝试打开线程网页 |
+| `MAGPIE_CAPY_ADS_WAIT_MS` | `90000` | 广告等待总窗口，5000–600000 ms |
+| `MAGPIE_CAPY_ADS_RETRY_MS` | `8000` | 每次广告拒绝后的重试间隔，1000–60000 ms |
+| `MAGPIE_CAPY_ADS_KEEPALIVE_MS` | `10000` | 等待及重试前检查期间的保活间隔，1000–60000 ms |
 | `MAGPIE_CAPY_THREAD_REUSE` | `1` | 多轮线程复用；`0` 关闭 |
 | `MAGPIE_CAPY_THREAD_PERSIST` | `1` | 跨重启持久化线程与 `previous_response_id` 映射；`0` 仅内存 |
 | `MAGPIE_CAPY_STORE` | `auto` | 线程持久化后端。`auto` 按运行时选择，`sqlite` 请求使用内置 SQLite WAL，`file` 使用版本 1 JSON 文件。选择、回退与单向迁移见 §8 |
@@ -803,6 +828,8 @@ Responses 按账号和组织查找 `previous_response_id`。引用失效时，�
 
 插件选项（Magpie 传入的 `_options`，优先于对应环境变量）：`providerId`、`toolsEnabled`、`projectId`、`deviceId`、`workspace`、`promptVariant`、`realtime`、`prewarmDevice`、`proxy`。
 
+广告等待单独按环境变量、构造选项、Magpie 顶部布尔开关 `wait-on-ads`、默认关闭的顺序取值。入口接受 `waitOnAds` 或 `"wait-on-ads"`、`openOnAds`、`adsWaitMs`、`adsRetryMs`、`adsKeepaliveMs`，也可通过 `adsResume` 提供配置。`resolveAdsResumeConfig` 仅把 `1` 和 `true` 视为开启（忽略大小写及首尾空白）。时间值截为整数并限制在表内范围，空值和非有限值回落默认值。
+
 ## 13. 已知限制、文档口径与参考源
 
 ### 13.1 与旧版文档的差异（已按代码修正）
@@ -821,7 +848,7 @@ Responses 按账号和组织查找 `previous_response_id`。引用失效时，�
 - 默认沿用普通会话规则。只有启用 §8.3 并匹配显式登记的摘要票据才隔离摘要。正文关键词和用途头不能代替票据。
 - `MAGPIE_CAPY_REALTIME=0` 同时关闭线程复用与原生工具桥主轨（回退旧 JSON 信封）。
 - `ToolBridgeHub` 类默认 `waitMs = 300000`，但 `index.mjs` 传入默认 `600000`。
-- CHANGELOG 0.4.1 的「621 pass / 45/45」是历史数字。当前门禁 10/10，语义测试 2653/2653。Capy Desktop `0.14.1` 定向适配新增 38 项回归，P0 云端压缩续流新增 32 项，P1 跨客户端压缩适配新增 55 项。短效 JWT 与原生工具阻断引导新增 35 项回归。R1–R4 在 2379 项基础上新增 114 项（线程状态与消息投影 52、设备帧与调用路由 9、流处理与工具映射 34、SQLite 存储 19）。阶段 21 后真机联调修复曾新增 2 项回归（`capy-device` ULID + 主目录回读、`capy-compaction-bridge` 运行期热开/热关），阶段 21 新增审查与直测 247 项（`capy-turn-reuse` 43 项、`capy-tool-session` +19 项、`capy-platform-audit` 101 项、`capy-domain-audit` 60 项、`capy-services-audit` 24 项），阶段 20 新增审查与直测 186 项（`capy-turn-prompt-rotation` 48 项、`capy-protocol-audit` 62 项、`capy-adapters-audit` 68 项、`capy-stage15-19-audit` 8 项），阶段 15C–19 新增测试 351 项。从 v0.4.1 至今删除了 29 个模板遗留测试文件。
+- CHANGELOG 0.4.1 的「621 pass / 45/45」是历史数字。当前门禁 10/10，语义测试 2717/2717。v1.1.0 新增 64 项回归，覆盖额度与自检、广告续跑与保活、工具回退和上游兼容处理。Capy Desktop `0.14.1` 定向适配新增 38 项回归，P0 云端压缩续流新增 32 项，P1 跨客户端压缩适配新增 55 项。短效 JWT 与原生工具阻断引导新增 35 项回归。R1–R4 在 2379 项基础上新增 114 项（线程状态与消息投影 52、设备帧与调用路由 9、流处理与工具映射 34、SQLite 存储 19）。阶段 21 后真机联调修复曾新增 2 项回归（`capy-device` ULID + 主目录回读、`capy-compaction-bridge` 运行期热开/热关），阶段 21 新增审查与直测 247 项（`capy-turn-reuse` 43 项、`capy-tool-session` +19 项、`capy-platform-audit` 101 项、`capy-domain-audit` 60 项、`capy-services-audit` 24 项），阶段 20 新增审查与直测 186 项（`capy-turn-prompt-rotation` 48 项、`capy-protocol-audit` 62 项、`capy-adapters-audit` 68 项、`capy-stage15-19-audit` 8 项），阶段 15C–19 新增测试 351 项。从 v0.4.1 至今删除了 29 个模板遗留测试文件。
 
 ### 13.3 参考源
 

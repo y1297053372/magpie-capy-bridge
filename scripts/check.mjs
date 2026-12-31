@@ -19,7 +19,7 @@ function ok(cond, label, detail = "") {
 const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"))
 const index = readFileSync(join(ROOT, "index.mjs"), "utf8")
 console.log("品牌与元数据")
-ok(pkg.name === "magpie-capy-plus", "package.name 为本项目自有包名")
+ok(pkg.name === "magpie-capy-bridge", "package.name 为本项目自有包名")
 ok(typeof pkg.magpie?.name === "string" && pkg.magpie.name.length > 0, "magpie.name 已填写")
 ok(!/Desktop\s*助手/i.test(pkg.magpie?.name ?? ""), "magpie.name 不再沿用上游显示名", pkg.magpie?.name)
 ok(/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(pkg.magpie?.icon ?? ""), "magpie.icon 为内嵌 PNG data URI")

@@ -17,6 +17,7 @@ import {
 // 保留原工具桥入口，供设备隧道、会话和协议适配器继续使用。
 export {
   BRIDGEABLE, PROXY_TOOL_DEFINITION, PROXY_TOOL_NAME, buildClientCall, forcedToolName,
+  READ_SHELL_FALLBACK_KIND,
   isBridgeableHandler, isExtraClientTool, matchClientTool, mcpToolsOf, nativeToolCode,
   parseClientTools, redirectWorktreePathInCommand, rewriteCapyTools, rewritePatchPaths,
   stripCapyCoAuthorGuard, summarizeShellCommand, wrapPosixForPowerShell,
@@ -438,6 +439,18 @@ export class ToolBridgeHub {
         this.invocations.release(claim.entry);
     }
   }
+  logUnmappedNativeTool(context, handler) {
+    const extensions = context?.clientTools?.filter(isExtraClientTool) ?? [];
+    if (extensions.length === 0)
+      return;
+    try {
+      this.logger?.event?.("tool_bridge_unmapped", {
+        handler,
+        clientExtensionTools: extensions.length,
+        mcpSyncObserved: context?.reportedToolNames instanceof Set,
+      });
+    } catch {} // 排障日志失败不能改变工具拒绝结果。
+  }
   dispatch(jamId, invocation) {
     const context = this.contexts.get(jamId);
     if (!context || context.closed)
@@ -458,9 +471,13 @@ export class ToolBridgeHub {
       if (reason) return { held: false, refusal: failureResult(reason) };
       mapped = matchImageTool(params, context.clientTools);
       if (!mapped && isImagePath(params.path ?? params.file_path ?? ""))
+        this.logUnmappedNativeTool(context, handler);
+      if (!mapped && isImagePath(params.path ?? params.file_path ?? ""))
         return { held: false, refusal: failureResult("客户端未声明图片工具，请直接提供图片附件。") };
     }
     mapped ??= matchClientTool(handler, params, context.clientTools);
+    if (!mapped)
+      this.logUnmappedNativeTool(context, handler);
     if (!mapped)
       return {
         held: false,
@@ -505,6 +522,7 @@ export class ToolBridgeHub {
       streamId: invocation?.streamId,
       handler,
       params,
+      readFallback: mapped.kind === "read_shell_fallback",
       clientParameters: structuredClone(mapped.tool.parameters),
       image: mapped.kind === "image" || (mapped.kind === "mcp" && isImageToolName(mapped.tool.name)),
       originalPath: String(args.path ?? args.file_path ?? ""),
@@ -554,9 +572,16 @@ export class ToolBridgeHub {
       this.finish(pending, shapeImageResult(pending.originalPath, result));
       return true;
     }
-    const content = result?.content ?? "";
-    const isError = inferToolError(content, result?.isError === true);
-    const shaped = shapeClientResult(pending.handler, pending.params, content, isError, this.mcpResultMaxChars);
+    const exitCode = Number(result?.exitCode);
+    const explicitError = result?.isError === true
+      || Number.isInteger(exitCode) && exitCode !== 0;
+    const content = result?.content
+      ?? (explicitError ? result?.stderr ?? result?.stdout : result?.stdout)
+      ?? "";
+    const isError = inferToolError(content, explicitError);
+    const shaped = shapeClientResult(pending.handler, pending.params, content, isError, this.mcpResultMaxChars, {
+      shellFallback: pending.readFallback === true,
+    });
     this.appendNewToolsNotice(jamId, shaped);
     this.finish(pending, shaped);
     return true;

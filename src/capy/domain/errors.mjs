@@ -165,6 +165,27 @@ export const ADS_NOT_LOADED_DETAIL = "ads_not_loaded";
 export const ADS_NOT_LOADED_MESSAGE = "Capy 广告模型被上游拦截（广告未加载）：请用官方 Capy 网页或桌面端打开这条线程并看到广告卡片后再试，或改用非广告模型（如 particle/particle-1）。";
 const ADS_NOT_LOADED_PATTERN = /ads pay for this free model|has not loaded them for your recent messages/iu;
 
+function safeThreadUrl(value) {
+  if (typeof value !== "string" || !value.trim())
+    return "";
+  try {
+    const url = new URL(value.trim());
+    if (url.protocol !== "https:" || !/(?:^|\.)capy\.ai$/iu.test(url.hostname))
+      return "";
+    // 查询参数和片段可能携带令牌或其他会话材料，只保留可导航的 origin/path。
+    return redactMessage(`${url.origin}${url.pathname}`);
+  } catch {
+    return "";
+  }
+}
+
+function safeWaitedSeconds(value) {
+  const seconds = Number(value);
+  if (!Number.isFinite(seconds) || seconds < 0 || seconds > 86_400)
+    return undefined;
+  return Math.round(seconds * 10) / 10;
+}
+
 export function isAdsNotLoadedMessage(text) {
   return ADS_NOT_LOADED_PATTERN.test(String(text ?? ""));
 }
@@ -173,8 +194,22 @@ export function isAdsNotLoadedError(value) {
   return isCapyError(value) && value.kind === "ads_not_loaded";
 }
 
-export function adsNotLoadedError() {
-  return new CapyError("ads_not_loaded", ADS_NOT_LOADED_MESSAGE, { detail: ADS_NOT_LOADED_DETAIL });
+export function createAdsNotLoadedError(options = {}) {
+  const threadUrl = safeThreadUrl(options?.threadUrl);
+  const waitedSec = safeWaitedSeconds(options?.waitedSec);
+  const details = [];
+  if (waitedSec !== undefined)
+    details.push(`已等待 ${waitedSec} 秒仍未看到广告卡片`);
+  if (threadUrl)
+    details.push(`请打开线程 ${threadUrl}，等待广告卡片出现后再试`);
+  const message = details.length > 0
+    ? `${ADS_NOT_LOADED_MESSAGE} ${details.join("。")}。`
+    : ADS_NOT_LOADED_MESSAGE;
+  return new CapyError("ads_not_loaded", message, { detail: ADS_NOT_LOADED_DETAIL });
+}
+
+export function adsNotLoadedError(options = {}) {
+  return createAdsNotLoadedError(options);
 }
 
 export function mapUpstream(status, body, fallback = "", retryAfterMs) {
@@ -294,7 +329,9 @@ export function publicErrorMessage(error, knownKind, knownStatus) {
   const status = knownStatus ?? publicStatusOf(error, kind);
   const raw = error instanceof Error ? error.message : error;
   const message = typeof raw === "string" ? redactMessage(raw) : "";
-  if (isAccountSuspended(error) || message === ADS_NOT_LOADED_MESSAGE || message.includes("处理方法是"))
+  if (isAccountSuspended(error)
+      || (isAdsNotLoadedError(error) && error.detail === ADS_NOT_LOADED_DETAIL)
+      || message.includes("处理方法是"))
     return message;
   const hint = (isCapyError(error) ? error.hint : undefined) ?? errorGuidance(error, kind, status, message);
   if (!hint) return message;
@@ -348,6 +385,8 @@ function invalidRequestGuidance(status, message) {
 function errorGuidance(error, kind, status, message) {
   if (status === 499 || message === "下载远程附件已取消")
     return "本次等待已结束。如有工具在运行，请检查文件或进程状态，取消请求不保证本地操作已停止。";
+  if (error?.code === "device_update_required" || /设备隧道要求升级客户端|update-required/iu.test(message))
+    return "设备连接要求升级客户端。请更新 Magpie 或 Capy 桌面客户端后再连接，确认版本更新完成后再试。";
   switch (kind) {
     case "invalid_request":
       return invalidRequestGuidance(status, message);

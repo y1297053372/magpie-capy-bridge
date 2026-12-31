@@ -1,6 +1,6 @@
 import os from "node:os";
 import { randomUUID } from "node:crypto";
-import { tokenCount } from "../../domain/context-usage.mjs";
+import { contextUsageMetadata, tokenCount } from "../../domain/context-usage.mjs";
 import { ACCOUNT_SUSPENDED_TAG, CapyError, adsNotLoadedError, isAccountSuspended, isAdsNotLoadedMessage, mapUpstream } from "../../domain/errors.mjs";
 import { MAX_429_RETRIES, parseRetryAfterMs, requestJson } from "../platform/http.mjs";
 import { ClerkClient } from "./clerk-client.mjs";
@@ -290,7 +290,11 @@ export class CapyAppClient {
     const id = String(record.id ?? "").trim();
     if (!id)
       throw new CapyError("upstream_error", "Capy 创建线程没有返回 id");
-    const machine = record.primaryMachine;
+    let machine = record.primaryMachine;
+    if (machine === undefined || machine === null) {
+      const detail = await this.getJam(jwt, orgId, id, signal, clientId, { maxRetries: 0 });
+      machine = detail?.primaryMachine;
+    }
     if (!machine || typeof machine !== "object" || Array.isArray(machine)) {
       throw new CapyError("upstream_error", "Capy 创建线程没有返回 primaryMachine");
     }
@@ -365,6 +369,8 @@ export class CapyAppClient {
         return {
           id: String(record.id ?? jamId),
           status: String(record.status ?? ""),
+          ...record.primaryMachine && typeof record.primaryMachine === "object" && !Array.isArray(record.primaryMachine)
+            ? { primaryMachine: record.primaryMachine } : {},
           ...typeof record.runStatus === "string" ? { runStatus: record.runStatus } : {},
           ...record.ask === null || record.ask && typeof record.ask === "object" ? { ask: record.ask } : {}
         };
@@ -429,6 +435,7 @@ export class CapyAppClient {
       usedTokens: tokenCount(body?.usedTokens),
       windowTokens: tokenCount(body?.windowTokens) || undefined,
       compactAtTokens: tokenCount(body?.compactAtTokens) || undefined,
+      ...contextUsageMetadata(body),
     };
   }
 

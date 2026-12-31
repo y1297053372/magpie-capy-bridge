@@ -1,4 +1,50 @@
-import { CapyError } from "../domain/errors.mjs";
+import { adsNotLoadedError, CapyError, isAdsNotLoadedMessage } from "../domain/errors.mjs";
+
+// 每次读取只挂一对回调。心跳唤醒等待方，不重复 next，也不在静默的 Promise 上累积回调。
+// 广告等待可只给截止时间，跨多次短重试共用同一份心跳时刻。
+export async function* waitWithKeepalive(pending, heartbeat, signal, until = Infinity) {
+  let result, wake;
+  const settle = value => {
+    result = value;
+    wake?.();
+  };
+  if (pending !== undefined)
+    Promise.resolve(pending).then(value => settle({ value }), error => settle({ error }));
+  const stop = () => wake?.();
+  signal?.addEventListener("abort", stop, { once: true });
+  try {
+    for (;;) {
+      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+      if (result) {
+        if ("error" in result) throw result.error;
+        return result.value;
+      }
+      const now = Date.now();
+      if (now >= until) return;
+      if (now >= heartbeat.next) {
+        heartbeat.next = now + heartbeat.interval;
+        yield { type: "keepalive" };
+        continue;
+      }
+      const time = Math.min(until, heartbeat.next);
+      let timer;
+      try {
+        await new Promise(resolve => {
+          wake = resolve;
+          if (Number.isFinite(time)) {
+            timer = setTimeout(resolve, time - now);
+            timer.unref?.();
+          }
+        });
+      } finally {
+        wake = undefined;
+        clearTimeout(timer);
+      }
+    }
+  } finally {
+    signal?.removeEventListener("abort", stop);
+  }
+}
 
 export class PublicSseNormalizer {
   partial = new Map;
@@ -17,6 +63,8 @@ export class PublicSseNormalizer {
       return [];
     if (this.errored || this.finished)
       return [];
+    if (frame.type === "keepalive")
+      return [frame];
     switch (frame.event) {
       case "assistant":
         return this.onAssistant(parseJson(frame.data));
@@ -141,6 +189,8 @@ export class PublicSseNormalizer {
   }
 }
 function mapStreamError(code, message) {
+  if (code === "ads_not_loaded" || isAdsNotLoadedMessage(message))
+    return adsNotLoadedError();
   if (code === "region_unsupported") {
     return new CapyError("region_unsupported", message, { detail: code });
   }

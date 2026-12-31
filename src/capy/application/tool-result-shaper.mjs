@@ -6,6 +6,14 @@ function sha256Of(text) {
   return createHash("sha256").update(String(text ?? ""), "utf8").digest("hex");
 }
 
+function shellExitMarker(text) {
+  return String(text ?? "").replace(/\s*\[exit code: \d+\]\s*$/u, "");
+}
+
+function isMissingFileError(text) {
+  return /\bENOENT\b|no such file|not found|cannot find|does not exist|missing/iu.test(String(text ?? ""));
+}
+
 export function ok(result) {
   return { status: "succeeded", result };
 }
@@ -77,10 +85,20 @@ export function shapeImageResult(originalPath, result) {
   return { kind: "media", mediaKind: "image", name: `${base}${ext}`, mediaType, bytes: img.data, isError: false };
 }
 
-export function shapeClientResult(handler, params, content, isError = false, maxMcpChars = DEFAULT_MCP_RESULT_MAX_CHARS) {
-  const text = typeof content === "string" ? content : content == null ? "" : String(content);
+export function shapeClientResult(handler, params, content, isError = false, maxMcpChars = DEFAULT_MCP_RESULT_MAX_CHARS, options = {}) {
+  let text = typeof content === "string" ? content : content == null ? "" : String(content);
   const error = isError === true;
   const args = params && typeof params === "object" && !Array.isArray(params) ? params : {};
+  const shellFallback = handler === "read_shell_fallback" || options?.shellFallback === true;
+  const resultHandler = handler === "read_shell_fallback" ? (options?.originalHandler || "read") : handler;
+  if (shellFallback && (resultHandler === "read" || resultHandler === "file_read")) {
+    const clean = shellExitMarker(text);
+    if (error)
+      return isMissingFileError(clean)
+        ? { kind: "missing", isError: false }
+        : failureResult(clean || "读取文件失败");
+    text = clean;
+  }
   if (handler === "bash" || handler === "shell") {
     const exitMatch = /\[exit code: (\d+)\]\s*$/u.exec(text);
     const exitCode = error ? (exitMatch ? Number(exitMatch[1]) : 1) : 0;
@@ -94,7 +112,7 @@ export function shapeClientResult(handler, params, content, isError = false, max
       isError: error
     };
   }
-  if (handler === "read") {
+  if (resultHandler === "read") {
     return {
       kind: "read",
       content: text,
@@ -138,8 +156,8 @@ export function shapeClientResult(handler, params, content, isError = false, max
       isError: false
     };
   }
-  if (handler === "file_read") {
-    if (error && /not found|no such file|missing/iu.test(text))
+  if (resultHandler === "file_read") {
+    if (error && isMissingFileError(text))
       return { kind: "missing", isError: false };
     return {
       kind: "read",

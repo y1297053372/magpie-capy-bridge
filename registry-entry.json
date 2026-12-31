@@ -1,5 +1,5 @@
 {
-  "package": "magpie-capy-plus",
+  "package": "magpie-capy-bridge",
   "name": "CapyBridge",
   "providers": [
     "capy"

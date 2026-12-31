@@ -2,7 +2,7 @@
 
 **CapyBridge** 将 [Capy AI](https://capy.ai) 接入 [Magpie](https://usemagpie.ai) 本地网关，通用适配各类 OpenAI 兼容客户端与 AI 编程助手（深度实测 DSH、Claude Code、Codex，也支持 OpenCode、Cline 等其他接入 Magpie 的 Agent），让客户端透明调用 Capy 模型与本机工具。
 
-当前版本 **1.0.1** · 供应商显示名 **Capy** · provider id `capy` · [常用配置](#常用配置) · [常见问题](#常见问题faq) · [更新记录](./CHANGELOG.md)
+当前版本 **1.1.0** · 供应商显示名 **Capy** · provider id `capy` · [常用配置](#常用配置) · [常见问题](#常见问题faq) · [更新记录](./CHANGELOG.md)
 
 这是面向 Capy 和 Magpie 的**非官方插件**，基于 [wengchengjian/magpie-capy-desktop](https://github.com/wengchengjian/magpie-capy-desktop)（MIT，0.3.18）二次开发，优先适配 DSH。详见[来源声明](./NOTICE.md)。
 
@@ -19,14 +19,14 @@
 先安装并启动 Magpie。用下面的命令固定到正式版，无需单独安装 npm 包。
 
 ```bash
-magpie plugin add github:y1297053372/magpie-capy-plus#v1.0.1
+magpie plugin add github:y1297053372/magpie-capy-bridge#v1.1.0
 magpie plugin list
 ```
 
-列表中 `magpie-capy-plus` 显示 `on` 即已启用。还可通过以下方式安装。
+列表中 `magpie-capy-bridge` 显示 `on` 即已启用。还可通过以下方式安装。
 
-- **跟随 `main`** 可运行 `magpie plugin add github:y1297053372/magpie-capy-plus`。手动执行 `magpie plugin update` 会更新所有已启用的插件，请先等工具执行完毕。
-- 在 **Magpie 桌面端** 打开 **Plugins → Add a plugin → GitHub**，填写 `y1297053372/magpie-capy-plus`。需要固定版本时用上面的带标签命令。
+- **跟随 `main`** 可运行 `magpie plugin add github:y1297053372/magpie-capy-bridge`。手动执行 `magpie plugin update` 会更新所有已启用的插件，请先等工具执行完毕。
+- 在 **Magpie 桌面端** 打开 **Plugins → Add a plugin → GitHub**，填写 `y1297053372/magpie-capy-bridge`。需要固定版本时用上面的带标签命令。
 
 更新插件或等待 Magpie 热重载时，请先让在途的工具调用结束。宿主重载可能断开原工具桥，新宿主不会接管旧调用。
 
@@ -96,17 +96,23 @@ magpie provider models capy deepseek/deepseek-v4.1-flash-1214-ads
 1. 在有 README 的测试项目里问「请用只读工具确认当前目录，读出 README 的第一行，不要修改文件」。核对客户端工具卡片、目录和返回内容。
 2. 在[日志](#状态目录与日志)中找到本轮的 `mcp_sync_bridged`。确认 `serverKeys` 含 `bridge`，`toolsSource` 为 `context` 时表示使用当前会话的工具。`count` 包含一个常驻代理 `capy_bridge_call`，其名称在日志中会脱敏为 `capy_…`。若只有 1 项，说明本次没有同步其他扩展工具。
 
+**一键自检。** 在插件源码根目录运行 `node scripts/doctor.mjs` 或 `npm run doctor`，检查 Node 版本、SQLite 驱动、状态目录、缓存时间、Windows Git Bash 和代理配置。报告末尾列出 Capy 端必配清单。自检只读，默认还会请求公开版本清单，超时为 4 秒。
+
+不联网时用 `node scripts/doctor.mjs --offline`。加上 `--json` 可输出结构化报告，例如 `npm run --silent doctor -- --offline --json`。代理地址只显示协议、主机和端口，分享前仍请确认主机名可公开。
+
 ## 核心特性一览
 
 | 能力 | 使用效果 |
 | --- | --- |
 | 实时模型目录 | 合并公共目录、账号目录和路由信息，免费模型优先显示。 |
 | 原生工具桥 | Capy 通过设备隧道调用客户端声明的工具，默认不把工具表拼进提示词。`capy_bridge_call` 可按名查询或调用中途加载的工具。 |
+| 纯 Shell 客户端 | 没有独立读取工具时，可通过兼容的 Shell 调用 Node，按行读取 UTF-8 文本。独立读取工具优先。 |
+| 流式保活 | Chat 和 Responses 等待上游输出时，默认每静默 15 秒发送一条 SSE 注释，不计入回复或用量。 |
 | 工作目录对齐 | 命令和相对路径优先使用 DSH 或 Codex 的目录快照，再看 `x-magpie-work-dir`。目录须为本机存在的绝对路径，否则回退到 Capy 工作区。 |
 | 长对话 | 复用线程，通常只发送增量。识别多种客户端压缩摘要后可切短线程。Capy 云端自行压缩时，会核对投递回执并限时等待续流。 |
 | 跨重启续聊 | Magpie 的 Bun 宿主默认用 SQLite WAL 保存会话和响应引用，自动导入旧 JSON，无需第三方数据库依赖。宿主重启时，可跳过未确认的工具操作，在新分支恢复对话。 |
 | 连接与登录 | 设备隧道通过心跳检测掉线并退避重连。短效 Clerk JWT 自动续票，减少长时间排队后误报登录过期的情况。 |
-| 额度卡片 | 分开显示余额、输入输出 Token、缓存读写和无头设备状态。Capy 无每日签到。 |
+| 额度与路由 | 混合账号付费余额用尽时，当前账号目录确认的免费模型仍有独立可用额度，不因付费余额归零而降权。Token 和设备状态只作展示。Capy 无每日签到。 |
 | 代理与安全 | HTTP、WebSocket、浏览器登录和附件下载共用代理配置。限制远程附件地址与设备文件路径，日志对敏感字段脱敏。 |
 
 协议、工具映射与线程处理细节见 [docs/internals.md](./docs/internals.md)。
@@ -133,6 +139,7 @@ magpie provider models capy deepseek/deepseek-v4.1-flash-1214-ads
 | 选项 | 默认 | 作用 |
 | --- | --- | --- |
 | 附带会话头 `session-header` | 开 | 有会话 ID 时附加 `x-capy-session`（最多 128 个字符）。关闭只影响这个头。 |
+| 广告拦截时等待并自动续跑 `wait-on-ads` | 关 | 遇到广告未加载拦截且尚无输出时，尝试打开原线程网页。允许续跑时保持 SSE 连接，等待广告加载并在原线程重试。每回合读取一次。 |
 | 压缩后自动切换短线程 `compaction-switch` | 开 | 开对应 `auto`，关对应 `off`。DSH、Claude Code、Codex、OpenCode 等可直接使用，无需安装脚本。 |
 | 启用 DSH 压缩桥接 `compaction-bridge` | 关 | 启动带鉴权的本机环回接收端，配合可选的 DSH 发送端隔离摘要并核对检查点。支持运行时开关。 |
 
@@ -144,6 +151,11 @@ magpie provider models capy deepseek/deepseek-v4.1-flash-1214-ads
 | --- | --- | --- |
 | `MAGPIE_CAPY_PROXY` | 自动 | 指定代理 URL，`off`、`false` 或 `none` 强制直连。 |
 | `MAGPIE_CAPY_BROWSER` | 自动查找 | 指定浏览器登录用的可执行文件路径。 |
+| `MAGPIE_CAPY_WAIT_ON_ADS` | 随界面，默认关 | `1` 开启广告等待，`0` 强制关闭。设置后优先于界面。 |
+| `MAGPIE_CAPY_OPEN_ON_ADS` | 随广告等待开关 | `0` 禁止自动打开网页，适合无头环境。`1` 可单独启用浏览器提示，每轮至多一次。 |
+| `MAGPIE_CAPY_ADS_WAIT_MS` | `90000` | 广告等待窗口，范围 5000–600000 毫秒。 |
+| `MAGPIE_CAPY_ADS_RETRY_MS` | `8000` | 广告拦截后再次尝试前的等待时间，范围 1000–60000 毫秒。 |
+| `MAGPIE_CAPY_ADS_KEEPALIVE_MS` | `10000` | 广告等待期间的 SSE 保活间隔，范围 1000–60000 毫秒。 |
 | `MAGPIE_CAPY_COMPACTION_SWITCH` | 随界面，默认 `auto` | 设置后优先于界面。`auto` 识别标准摘要，`off` 关闭自动切换，`always` 放宽到首条非系统消息已替换且非系统消息数未增加的历史，可能误判普通编辑。 |
 | `MAGPIE_CAPY_COMPACTION_BRIDGE` | `0` | 设为 `1` 可强制开启 DSH 接收端。设为 `0` 仍允许界面开启。 |
 | `MAGPIE_CAPY_THREAD_REUSE` | `1` | 复用 Capy 线程，依赖实时通道。 |
@@ -212,10 +224,10 @@ magpie provider models capy deepseek/deepseek-v4.1-flash-1214-ads
 | 目录为空或客户端找不到模型 | 先用 `magpie provider models capy` 核对登录与完整 ID，再用对应的 `magpie models` 命令检查客户端可见范围。 |
 | 401 登录失效 | 插件最多复用短效 Clerk JWT 35 秒，能读到过期时间就提前 20 秒停止复用。会话请求遇到鉴权过期会换票重试一次。仍报错时重新登录 Capy。 |
 | 403 `region_unsupported` | 核对当前出口地区和代理分流。所在地区不支持广告模型时，选用当地可用的非广告模型。 |
-| 403 `ads_not_loaded` | 用官方网页或桌面端打开对应线程，等广告卡片加载后再试，或改用非广告模型。插件的广告预检不能保证通过。 |
+| 403 `ads_not_loaded` | 在官方网页或桌面端打开原线程，等广告卡片加载。可开启 `wait-on-ads` 自动尝试续跑，或改用非广告模型。已输出内容、正在回填工具或新线程尚未受理时不会自动重投。 |
 | 403 `AccountSuspended` | 账号已暂停，插件会暂停设备配对尝试 60 秒。请到 Capy 查看账号状态或申诉。 |
 | 429 或一直排队 | 按提示的等待时间重试，减少并行请求。插件声明的最大并发数为 2，广告模型还受上游槽位限制。 |
-| 余额显示 0% | 「未返回余额 · 免费模型可用」表示上游未返回金额。额度卡片会另行标出「余额已用尽」。设备连接状态不计入额度。 |
+| 余额显示 0% 或已用尽 | 「免费模型」表示目录已确认免费选项。付费余额耗尽时查看独立的免费窗口。若出现「未返回余额 · 免费模型可用」，上游未返回金额且未确认免费清单，请刷新账号目录核对。 |
 
 ### 客户端压缩后，为什么云端占用没降？
 
@@ -313,10 +325,10 @@ try {
 exit $exitCode
 ```
 
-`check.mjs` 包含 9 项品牌与元数据检查和全量语义测试（1.0.1 共 2653 项）。修复请附回归测试，详见 [维护约定](./AGENTS.md)。[反馈问题](https://github.com/y1297053372/magpie-capy-plus/issues) 时请附 Magpie 和插件版本、模型 ID、复现步骤、出口地区与脱敏报错，勿附凭据、原始日志或状态文件。
+`check.mjs` 包含 9 项品牌与元数据检查和全量语义测试（1.1.0 共 2717 项）。修复请附回归测试，详见 [维护约定](./AGENTS.md)。[反馈问题](https://github.com/y1297053372/magpie-capy-bridge/issues) 时请附 Magpie 和插件版本、模型 ID、复现步骤、出口地区与脱敏报错，勿附凭据、原始日志或状态文件。
 
 ## 参考源与许可
 
-- 本仓库 `magpie-capy-plus` 基于 [wengchengjian/magpie-capy-desktop](https://github.com/wengchengjian/magpie-capy-desktop)（MIT，0.3.18）二次开发，保留原始版权、[LICENSE](./LICENSE) 与 [NOTICE.md](./NOTICE.md) 归属声明。
+- 本仓库 `magpie-capy-bridge`（原名 `magpie-capy-plus`）基于 [wengchengjian/magpie-capy-desktop](https://github.com/wengchengjian/magpie-capy-desktop)（MIT，0.3.18）二次开发，保留原始版权、[LICENSE](./LICENSE) 与 [NOTICE.md](./NOTICE.md) 归属声明。
 - Capy 协议实现按 MIT 许可从 [baiz329/magpie-capy-server](https://github.com/baiz329/magpie-capy-server) 的 TypeScript 源码转写为 ESM。另参考 `haohaomin/capy2api-go`、`pingmike2/capy-magpie`、`B1NXiN/Capy-Proxy`、`ThanatosXingYu/Capy2Api` 等社区项目，完整来源及各自许可见 [NOTICE.md](./NOTICE.md)。
 - 本仓库新增代码以 [MIT 许可](./LICENSE) 发布。

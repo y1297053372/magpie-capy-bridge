@@ -2,7 +2,7 @@
 
 ## Capy Plus 社区增强版归属
 
-本仓库（`magpie-capy-plus`）为 [wengchengjian/magpie-capy-desktop](https://github.com/wengchengjian/magpie-capy-desktop)（MIT，`0.3.18`）的非官方二次开发版本。原项目的 MIT 许可与下述归属声明完整保留。
+本仓库（`magpie-capy-bridge`，原名 `magpie-capy-plus`）为 [wengchengjian/magpie-capy-desktop](https://github.com/wengchengjian/magpie-capy-desktop)（MIT，`0.3.18`）的非官方二次开发版本。原项目的 MIT 许可与下述归属声明完整保留。
 
 在增强过程中参考了以下社区的公开协议事实与工程机制（代码由本项目自行编写或按原 MIT 许可吸收并保留归属）：
 - `haohaomin/capy2api-go`（MIT）：多步 usage「输入取快照、输出累加」口径、会话基线去重与线程回收机制。

@@ -3,6 +3,7 @@ import path from "node:path";
 
 // 与设备结果编码支持的原生 handler 保持一致。搜索工具仍经 MCP 交付。
 export const BRIDGEABLE = new Set(["bash", "shell", "read", "write", "edit", "apply_patch", "file_read", "file_write", "mcp_call"]);
+export const READ_SHELL_FALLBACK_KIND = "read_shell_fallback";
 
 const FILE_PATH = {
   keys: ["path", "file_path", "filepath", "filename", "file", "target_file", "absolute_path", "filePath", "fileName", "targetFile", "absolutePath"],
@@ -19,7 +20,7 @@ const SEARCH_ROOT = {
 const CAPABILITY_SPECS = {
   shell: {
     kind: "run", handlers: ["bash", "shell", "powershell"],
-    aliases: ["execute_command", "run_command", "run_shell_command", "run_terminal_cmd", "shell_exec", "execute_bash", "terminal", "shell", "bash", "pwsh", "powershell", "exec", "command", "execute", "run"],
+    aliases: ["execute_command", "exec_command", "shell_command", "run_command", "run_shell_command", "run_terminal_cmd", "shell_exec", "execute_bash", "terminal", "shell", "bash", "pwsh", "powershell", "exec", "command", "execute", "run"],
     hit: /(exec|command|shell|bash|terminal|pwsh|powershell)/u, miss: /(read|write|edit|patch|list|glob|search)/u,
     powerShell: /^(?:pwsh|powershell)$/iu,
     windowsPowerShell: /^exec_command$/iu,
@@ -52,6 +53,10 @@ const CAPABILITY_SPECS = {
       path: FILE_PATH,
       content: { keys: ["content", "text", "file_text", "contents", "new_content", "data", "fileContent", "file_content", "newContent"],
         core: true, fallback: "content", value: args => String(args.content ?? "") },
+      // 只在目标 Schema 声明了条件字段时透传，避免严格 Schema 客户端收到未知键。
+      expected: { keys: ["expected", "expectedSha", "expected_sha", "baseSha", "base_sha"],
+        value: args => Object.hasOwn(args, "expected") ? args.expected
+          : Object.hasOwn(args, "baseSha") ? args.baseSha : undefined },
     },
   },
   edit: {
@@ -66,6 +71,10 @@ const CAPABILITY_SPECS = {
         core: true, fallback: "new_string", value: args => String(args.newString ?? args.new_string ?? args.new_text ?? args.newText ?? "") },
       replaceAll: { keys: ["replace_all", "replaceAll"], fallback: "replace_all", type: "boolean",
         value: args => args.replaceAll === true || args.replace_all === true ? true : undefined },
+      // edit 和 write 共用 Capy 的 expected 条件写入声明。
+      expected: { keys: ["expected", "expectedSha", "expected_sha", "baseSha", "base_sha"],
+        value: args => Object.hasOwn(args, "expected") ? args.expected
+          : Object.hasOwn(args, "baseSha") ? args.baseSha : undefined },
     },
   },
   patch: {
@@ -347,6 +356,21 @@ function matchMcpTool(params, clientTools) {
   return tool ? { tool, kind: "mcp" } : null;
 }
 
+function hasDeclaredIndependentReadTool(clientTools) {
+  return clientTools.some((tool) => CAPABILITY_SPECS.read.aliases.includes(normalizeName(tool.name)));
+}
+
+function readShellFallback(clientTools) {
+  // 先复用完整 shell 能力匹配，保证 exec_command/shell_command 的命令键、cwd
+  // 和 Windows PowerShell 包装规则与普通 bash 调用完全一致。
+  const shell = matchClientTool("bash", {}, clientTools);
+  // 回退只对明确声明为 object 的命令 Schema 开放。缺少顶层类型且没有必填字段的
+  // 旧式宽松声明无法证明命令参数形状，继续走原有拒绝路径，避免误把任意工具当 shell。
+  return shell?.tool?.parameters?.type === "object"
+    ? { tool: shell.tool, kind: READ_SHELL_FALLBACK_KIND }
+    : null;
+}
+
 export function matchClientTool(handler, params, clientTools) {
   if (!Array.isArray(clientTools) || clientTools.length === 0)
     return null;
@@ -376,6 +400,8 @@ export function matchClientTool(handler, params, clientTools) {
   if (keywords.length) return select(keywords);
   const inferred = candidates.filter(tool => matchesSignature(tool, spec));
   if (inferred.length) return select(inferred);
+  if (spec === CAPABILITY_SPECS.read && candidates.length === 0 && !hasDeclaredIndependentReadTool(clientTools))
+    return readShellFallback(clientTools);
   return select(candidates.filter(tool => tool.name === CAPABILITY_SPECS.execute.name));
 }
 
@@ -654,11 +680,42 @@ function shellArguments(handler, args, tool, options, keys) {
   return out;
 }
 
+function shellQuote(value) {
+  return `'${String(value ?? "").replaceAll("'", "'\\\"'\\\"'")}'`;
+}
+
+function readRangeValue(value, fallback, maximum = 10_000) {
+  const number = Number(value);
+  if (!Number.isFinite(number))
+    return fallback;
+  return Math.max(1, Math.min(maximum, Math.trunc(number)));
+}
+
+function readShellCommand(params, options) {
+  const rawPath = params.path ?? params.file_path ?? params.filepath ?? params.filename ?? params.file ?? "";
+  let filePath = mapClientPath(rawPath, options.root);
+  if (options.worktreeRoot && options.root && options.worktreeRoot !== options.root)
+    filePath = redirectWorktreePathInCommand(filePath, options.worktreeRoot, options.root);
+  const offset = readRangeValue(params.offset ?? params.start_line ?? params.startLine ?? params.from, 1);
+  const limit = readRangeValue(params.limit ?? params.lines ?? params.num_lines ?? params.numLines ?? params.count, 2_000);
+  // 通过 argv 传路径，脚本本身只读文件。单引号由 shellQuote 编码，路径中的命令字符不会
+  // 变成 shell 语法。Node 的 UTF-8 解码在 Windows Git Bash、Linux 和 macOS 上一致。
+  const script = "const fs=require('node:fs');const p=process.argv[1];const start=Number(process.argv[2]);const limit=Number(process.argv[3]);const text=fs.readFileSync(p,'utf8');const lines=text.split(/\\r?\\n/u);process.stdout.write(lines.slice(start-1,start-1+limit).join('\\n'));";
+  return `node -e ${shellQuote(script)} -- ${shellQuote(filePath)} ${offset} ${limit}`;
+}
+
+function readShellArguments(params, tool, options) {
+  const keys = bindFields(CAPABILITY_SPECS.shell, propertiesOf(tool), true);
+  return shellArguments("bash", { command: readShellCommand(params, options) }, tool, options, keys);
+}
+
 export function buildArguments(handler, params, tool, options = {}) {
   const args = params && typeof params === "object" && !Array.isArray(params) ? params : {};
   const kind = options.kind ?? (handler === "mcp_call" ? "mcp" : SPECS_BY_HANDLER.get(handler)?.kind);
   if (kind === "mcp")
     return args.arguments && typeof args.arguments === "object" && !Array.isArray(args.arguments) ? args.arguments : {};
+  if (kind === READ_SHELL_FALLBACK_KIND)
+    return readShellArguments(args, tool, options);
   const spec = targetSpec(tool, SPECS_BY_KIND.get(kind));
   if (!spec || (spec.name && tool.name !== spec.name)) return args;
   const keys = bindFields(spec, propertiesOf(tool), true);

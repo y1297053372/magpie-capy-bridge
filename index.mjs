@@ -33,6 +33,7 @@ import { AttachmentUploads } from "./src/capy/application/attachments.mjs"
 import { DeviceUseCase } from "./src/capy/application/device.mjs"
 import { CatalogUseCase } from "./src/capy/application/catalog.mjs"
 import { ChatUseCase } from "./src/capy/application/chat.mjs"
+import { resolveAdsResumeConfig } from "./src/capy/application/ads-resume.mjs"
 import { CompactionBridge, startCompactionBridgeServer } from "./src/capy/application/compaction-bridge.mjs"
 import { ConversationRegistry } from "./src/capy/application/conversation.mjs"
 import { cleanupOwnedJam } from "./src/capy/application/thread-state.mjs"
@@ -274,6 +275,18 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   }
   await syncCompactionBridge()
   chat = new ChatUseCase({
+    adsResume() {
+      const ads = _options?.adsResume
+      return resolveAdsResumeConfig({
+        waitOnAds: process.env.MAGPIE_CAPY_WAIT_ON_ADS ?? _options?.waitOnAds ?? _options?.["wait-on-ads"]
+          ?? (typeof ads === "boolean" ? ads : ads?.waitOnAds) ?? _ctx?.magpie?.option?.(providerId, "wait-on-ads") ?? false,
+        openOnAds: process.env.MAGPIE_CAPY_OPEN_ON_ADS ?? _options?.openOnAds ?? ads?.openOnAds,
+        waitMs: process.env.MAGPIE_CAPY_ADS_WAIT_MS ?? _options?.adsWaitMs ?? ads?.waitMs,
+        retryMs: process.env.MAGPIE_CAPY_ADS_RETRY_MS ?? _options?.adsRetryMs ?? ads?.retryMs,
+        keepaliveMs: process.env.MAGPIE_CAPY_ADS_KEEPALIVE_MS ?? _options?.adsKeepaliveMs ?? ads?.keepaliveMs,
+      })
+    },
+    openUrl: _options?.openUrl,
     ...(compactionBridge ? {
       compactionBridge,
       onCompactionSummaryFinished,
@@ -387,7 +400,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
       .map((raw) => describeModel(raw, { toolsEnabled })))
   }
 
-  async function loadCatalogFor(session, signal = prewarmAbort.signal) {
+  async function loadCatalogFor(session, signal = prewarmAbort.signal, { allowSnapshot = true } = {}) {
     const appEntries = await appModelsFor(session, signal)
     try {
       const snapshot = await catalog.load(session.accessToken, signal)
@@ -401,6 +414,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
         modelSnapshot.save(models)
         return { models }
       }
+      if (!allowSnapshot) throw error
       const cached = snapshotModels()
       if (cached.length > 0)
         return { models: cached }
@@ -434,7 +448,25 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
 
   async function fetchUsage(auth) {
     const session = sessionOfAuth(auth)
-    const snapshot = await usage.load(session.accessToken)
+    // 落盘目录跨账号共享，不能用作免费凭证。只限制额度页的等待，不中断共享目录请求。
+    let options, timer
+    try {
+      const { models } = await Promise.race([
+        loadCatalogFor(session, undefined, { allowSnapshot: false }),
+        new Promise(resolve => { timer = setTimeout(() => resolve({ models: [] }), 2000) }),
+      ])
+      if (models.length) {
+        options = {
+          freeModelIds: models.filter(model => model.free === true).map(model => model.id),
+          hasPaidModels: models.some(model => model.free !== true),
+        }
+      }
+    } catch {
+      // 目录单独失败时仍查余额，由额度接口自行判定登录状态。
+    } finally {
+      clearTimeout(timer)
+    }
+    const snapshot = await usage.load(session.accessToken, undefined, options)
     if (snapshot.error) return { error: snapshot.error, windows: [] }
     const info = device.peek(session)
     return withDeviceWindow(snapshot, {
@@ -466,6 +498,13 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
           label: "附带会话头",
           description: "打开后每个请求带 x-capy-session；关掉便于对比上游的缓存命中。",
           default: true,
+          placement: "top",
+        },
+        {
+          key: "wait-on-ads",
+          label: "广告拦截时等待并自动续跑",
+          description: "默认关闭：打开后遇到广告未加载拦截时，会打开线程网页并在 SSE 保活下等待广告加载后同线程自动续跑（环境变量 MAGPIE_CAPY_WAIT_ON_ADS 优先）。",
+          default: false,
           placement: "top",
         },
         {

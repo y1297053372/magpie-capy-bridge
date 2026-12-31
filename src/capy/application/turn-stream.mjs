@@ -1,7 +1,8 @@
 import { buildPrompt } from "../domain/chat.mjs";
-import { CapyError, isAccountSuspended, missingFinalReply } from "../domain/errors.mjs";
+import { CapyError, isAccountSuspended, isAdsNotLoadedError, isAdsNotLoadedMessage, missingFinalReply } from "../domain/errors.mjs";
 import { compactMetadata } from "../adapters/capy/realtime-events.mjs";
-import { PublicSseNormalizer } from "./stream.mjs";
+import { PublicSseNormalizer, waitWithKeepalive } from "./stream.mjs";
+import { runWithAdsResume } from "./ads-resume.mjs";
 import { threadUnavailable } from "./thread-state.mjs";
 import {
   askError, errorMessage, findPostSendCompaction, isAbort, isEmptyReplyError, isMissingThreadError, onceRelease, recordUsage,
@@ -10,6 +11,11 @@ import { createNativeToolTracker, createToolBridgeLifecycle } from "./tool-sessi
 import { finalizeTurnThread } from "./turn-finalize.mjs";
 import { HISTORY_RECOVERY_INSTRUCTION, HISTORY_RECOVERY_NOTICE } from "./turn-prompt.mjs";
 import { missingRecoveryThread } from "./turn-reuse.mjs";
+
+function isAdsBlocked(error) {
+  return isAdsNotLoadedError(error) || error?.detail === "ads_not_loaded" || error?.code === "ads_not_loaded"
+    || isAdsNotLoadedMessage(error?.message);
+}
 
 // 覆盖复用探测、预检、流前暂停和生成器提前关闭。重建时 release 始终指向最新租约。
 export async function* withTurnLease({ options, run, compaction }, streamTurn) {
@@ -95,14 +101,15 @@ async function sendToThread(ctx) {
   registerTools(ctx, entry.jamId, interruptedRecovery);
   try {
     // 恢复及记忆换位在认领前已预检。普通复用仅在发送新消息前加载一次线程广告。
-    if (adsModel && !timedOutRecovery && !interruptedRecovery && historyKind !== "memory_shift")
+    if (adsModel && !ctx.retryingAds && !timedOutRecovery && !interruptedRecovery && historyKind !== "memory_shift")
       await chat.preflightThreadAd(session, withJwt, entry.jamId, run.signal);
+    ctx.clientKey ??= options.ids.uuid();
     const input = {
       text: prompt,
       modelId,
       ...run.reasoningMode ? { reasoningMode: run.reasoningMode } : {},
       ...files.length > 0 ? { files } : {},
-      clientKey: options.ids.uuid(),
+      clientKey: ctx.clientKey,
     };
     // 换票只重试这次投递，沿用已选定的线程和 clientKey。
     const receipt = await withJwt(run.signal, jwt => options.app.sendMessage(jwt, session.orgId, thread.id, input,
@@ -117,7 +124,7 @@ async function sendToThread(ctx) {
       toolBridgeHub.unregister(thread.id, "发送消息失败");
     if (track.toolBridge)
       options.nativeToolGuard?.unblock(thread.id);
-    if (!isMissingThreadError(error)) throw error;
+    if (ctx.retryingAds || !isMissingThreadError(error)) throw error;
     await replaceMissingThread(ctx);
   }
 }
@@ -147,6 +154,7 @@ async function createThread(ctx) {
   const { entry, historyRecovery, useHeadless, deviceId, projectId, workspace, switchClaim } = reuse;
   const { checkSwitchSource } = reuse.checks;
   const jamId = `jam_${options.ids.ulid()}`;
+  ctx.requestJamId = jamId;
   const requestId = options.ids.ulid();
   const create = async (promptVariant) => {
     if (transition) checkTransition(ctx, jamId);
@@ -191,6 +199,7 @@ async function createThread(ctx) {
       options.device.noteSuspended?.(session);
       throw error;
     }
+    if (isAdsBlocked(error)) throw error;
     if (!historyRecovery && !switchClaim && run.promptVariant === "minimal" && error instanceof CapyError && error.status === 403) {
       run.onVariantFallback?.();
       try {
@@ -380,7 +389,7 @@ async function* streamAfterSend(ctx, realtime, params) {
     }
   } catch (error) {
     if (params.signal?.aborted) throw new DOMException("Aborted", "AbortError");
-    if (!ctx.cloudCompactionWait || hasText || error instanceof CapyError) throw error;
+    if (!ctx.cloudCompactionWait || hasText || error instanceof CapyError || isAdsBlocked(error)) throw error;
     // 续流连接中途关闭也不能引导网关重投已送达的消息。
     yield { type: "cloud_compaction_empty" };
   } finally {
@@ -393,9 +402,9 @@ async function* streamAfterSend(ctx, realtime, params) {
   }
 }
 
-function openRealtime(ctx, realtime, prefetchAbort, jwt) {
+function openRealtime(ctx, realtime, jwt) {
   const { chat, session, run, thread, bridge, toolBridgeActive } = ctx;
-  if (ctx.reuse.reused && ctx.sentReceipt && !run.recoveryTextOnly && run.historyKind !== "compaction_summary") {
+  if (ctx.reuse.reused && ctx.sentReceipt && !ctx.cloudCompactionWait && !run.recoveryTextOnly && run.historyKind !== "compaction_summary") {
     const client = realtime;
     realtime = { connectTimeoutMs: client.connectTimeoutMs, stream: params => streamAfterSend(ctx, client, params) };
   }
@@ -406,7 +415,7 @@ function openRealtime(ctx, realtime, prefetchAbort, jwt) {
   }
   return realtime.stream({
     ...auth, jamId: thread.id,
-    signal: prefetchAbort ? AbortSignal.any([prefetchAbort.signal, run.signal].filter(Boolean)) : run.signal,
+    signal: ctx.readSignal,
   })[Symbol.asyncIterator]();
 }
 
@@ -422,6 +431,7 @@ function settleReturn(ctx) {
 // 仅整批回填已结算的失败需要在错误帧交付前完成中断和快照，避免立即重载后重复回填。
 async function failureEvent(ctx, error) {
   const { bridge, turn } = ctx;
+  if (isAdsBlocked(error)) ctx.upstreamEnded = true;
   if (bridge.batchSettled && !turn.finalized) {
     if (!turn.interruptAttempted && !ctx.upstreamEnded) await bridge.interruptThread();
     bridge.finishBridge();
@@ -480,6 +490,43 @@ async function* deliverNativeAction(ctx, action) {
 // 只有未交付正文、推理或工具且未提交的新线程可转去公开流。正常结束和错误均不重放。
 const PUBLIC_FALLBACK = Symbol("public-fallback");
 
+// 放在设备掉线探测与压缩续流之外，避免把下游心跳当成 Capy 活动或重置续流期限。
+async function* readWithKeepalive(ctx, events) {
+  const interval = Number(ctx.options.streamKeepaliveMs ?? ctx.options.keepaliveMs ?? 15_000);
+  if (!(interval > 0 && Number.isFinite(interval))) return yield* events;
+  const heartbeat = { interval, next: Date.now() + interval };
+  const iterator = events[Symbol.asyncIterator]?.() ?? events[Symbol.iterator]();
+  let reading = false, exhausted = false;
+  try {
+    for (;;) {
+      const pending = iterator.next();
+      reading = true;
+      const step = yield* waitWithKeepalive(pending, heartbeat, ctx.readSignal);
+      reading = false;
+      if (step.done) {
+        exhausted = true;
+        return;
+      }
+      // usage、内部工具通知和 run 状态有可能持续到达，下游仍然没有可读内容。
+      if (["delta", "final", "reasoning", "keepalive"].includes(step.value?.type)
+          || ["assistant", "transcript"].includes(step.value?.event))
+        heartbeat.next = Date.now() + interval;
+      yield step.value;
+    }
+  } catch (error) {
+    if (!ctx.readSignal.aborted) reading = false;
+    throw error;
+  } finally {
+    if (reading) {
+      // 消费者可在心跳处直接 return。先唤醒静默源，不能等待排在 next 后面的 return。
+      ctx.readAbort.abort();
+      void Promise.resolve(iterator.return?.()).catch(() => {});
+    } else if (!exhausted) {
+      await iterator.return?.();
+    }
+  }
+}
+
 async function* consumeRealtime(ctx, events) {
   const { chat, options, session, withJwt, run, request, thread, reuse, transition, track,
     toolBridgeActive, nativeBridgeEvents, bridge, turn } = ctx;
@@ -493,9 +540,9 @@ async function* consumeRealtime(ctx, events) {
   let emitted = false;
   try {
     const watchedEvents = useHeadless && typeof options.device?.peek === "function"
-      ? chat.watchDeviceStall(events, session, { signal: run.signal })
+      ? chat.watchDeviceStall(events, session, { signal: ctx.readSignal })
       : events;
-    for await (const event of watchedEvents) {
+    for await (const event of readWithKeepalive(ctx, watchedEvents)) {
       if (run.signal?.aborted)
         throw new DOMException("Aborted", "AbortError");
       if (event.type === "usage") {
@@ -585,7 +632,7 @@ async function* consumeRealtime(ctx, events) {
     }
   } catch (error) {
     nativeTools.clearFallbackTimers();
-    if (isAbort(error) || transition)
+    if (isAbort(error) || transition || isAdsBlocked(error))
       throw error;
     // 首批工具可能早于正文。提交一旦开始，失败也不能再从公开流补发答复。
     if (turn.finalized || emitted || reused || nativeTools.count || error instanceof CapyError || isEmptyReplyError(error)) {
@@ -608,7 +655,8 @@ async function* consumePublic(ctx) {
     return;
   }
   const normalizer = new PublicSseNormalizer();
-  for await (const frame of options.publicApi.streamThread(session.accessToken, thread.id, run.signal)) {
+  const frames = options.publicApi.streamThread(session.accessToken, thread.id, ctx.readSignal);
+  for await (const frame of readWithKeepalive(ctx, frames)) {
     for (const event of normalizer.push(frame))
       yield event;
     if (normalizer.completed)
@@ -665,16 +713,17 @@ async function settleStream(ctx, started) {
 }
 
 async function* consumeStream(ctx) {
-  const realtime = ctx.options.realtime;
+  const realtime = !ctx.publicStream && ctx.options.realtime;
   const jwt = realtime ? await ctx.chat.sessionJwt(ctx.session, ctx.run.signal) : undefined;
   const detailPromise = startDetailCheck(ctx);
   ctx.bridge = openBridge(ctx);
-  const prefetchAbort = detailPromise && realtime && !ctx.toolBridgeActive ? new AbortController() : null;
+  ctx.readAbort = new AbortController();
+  ctx.readSignal = AbortSignal.any([ctx.readAbort.signal, ctx.run.signal].filter(Boolean));
   let iterator, first;
-  let started = false;
+  ctx.streamStarted = false;
   try {
     if (realtime) {
-      iterator = openRealtime(ctx, realtime, prefetchAbort, jwt);
+      iterator = openRealtime(ctx, realtime, jwt);
       if (iterator) {
         // 首帧与详情并行。若无前置检查，同步挂上掉线探测，不能在 next 后额外让出一轮。
         first = iterator.next();
@@ -687,26 +736,25 @@ async function* consumeStream(ctx) {
       const blocked = askError(await detailPromise);
       if (blocked) throw blocked;
     }
-    started = true;
+    ctx.streamStarted = true;
     if (realtime) {
       const events = ctx.bridge.queue ?? prefetchedEvents(iterator, first);
       const result = yield* consumeRealtime(ctx, events);
       if (result !== PUBLIC_FALLBACK) return;
     }
+    ctx.publicStream = true;
     yield* consumePublic(ctx);
   } catch (error) {
-    if (!started) {
-      prefetchAbort?.abort();
+    if (!ctx.streamStarted) {
+      ctx.readAbort.abort();
       await iterator?.return?.();
       throw error;
     }
-    if (isAbort(error)) throw error;
+    if (isAbort(error) || isAdsBlocked(error)) throw error;
     yield {
       type: "error",
       error: error instanceof CapyError ? error : new CapyError("upstream_unavailable", errorMessage(error), { cause: error }),
     };
-  } finally {
-    await settleStream(ctx, started);
   }
 }
 
@@ -752,6 +800,60 @@ function finalize(ctx, keepForTool, keepForError, calls) {
   return result;
 }
 
+function canResumeAds(ctx) {
+  const { thread, reuse, turn, continuation, run } = ctx;
+  const jamId = thread?.id ?? reuse.entry?.jamId;
+  // 工具回填只能结算一次。新建未受理时没有可供续订的线程，也不能另建一个。
+  return Boolean(jamId && (thread || reuse.reused) && !continuation && !turn.finalized
+    && !run.toolCallDetected && !ctx.nativeTools?.count && !reuse.hasPending(jamId) && !reuse.hasReservation(jamId));
+}
+
+async function* attemptTurn(ctx) {
+  if (!ctx.thread) {
+    // 只有投递本身被拒才再次发消息。保留同一份提示、附件和 clientKey。
+    await dispatchThread(ctx);
+  } else {
+    // 已受理的消息只重开原订阅，不能重复建线程、投递、回填或释放租约。
+    ctx.bridge?.detachAbort();
+    ctx.bridge?.finishBridge();
+    registerTools(ctx, ctx.thread.id, ctx.reuse.historyRecovery || ctx.reuse.interruptedRecovery);
+  }
+  ctx.upstreamEnded = false;
+  yield* consumeStream(ctx);
+}
+
+async function* resumeTurn(ctx) {
+  const { chat, session, withJwt, run, options, reuse } = ctx;
+  const jamId = () => ctx.thread?.id ?? ctx.requestJamId ?? reuse.entry?.jamId;
+  try {
+    yield* runWithAdsResume({
+      attempt: () => attemptTurn(ctx),
+      jamId, config: ctx.adsResume, signal: run.signal, logger: options.logger, onOpenUrl: ctx.openUrl,
+      isAdsBlocked(error) {
+        if (!isAdsBlocked(error)) return false;
+        // 广告拒绝已经是终态。等待、取消和报错收尾均不能中断此后接手的运行。
+        ctx.upstreamEnded = true;
+        return true;
+      },
+      canRetry: () => canResumeAds(ctx),
+      async onBeforeRetry(id, signal) {
+        await chat.sessionJwt(session, signal, { forceRefresh: true });
+        signal.throwIfAborted();
+        await chat.preflightThreadAd(session, withJwt, id, signal);
+        signal.throwIfAborted();
+        if (reuse.acquired) reuse.checks.assertCurrent(reuse.acquired.entry);
+        if (jamId() !== id) throw threadUnavailable("missing");
+        ctx.retryingAds = true;
+      },
+    });
+  } catch (error) {
+    if (!ctx.streamStarted || !isAdsBlocked(error)) throw error;
+    yield await failureEvent(ctx, error);
+  } finally {
+    if (ctx.bridge) await settleStream(ctx, ctx.streamStarted);
+  }
+}
+
 export async function* streamThreadTurn(ctx) {
   Object.assign(ctx, {
     replyText: "", upstreamEnded: false, emittedText: false,
@@ -759,8 +861,7 @@ export async function* streamThreadTurn(ctx) {
   });
   ctx.finalizeThread = (keepForTool, keepForError, calls) => finalize(ctx, keepForTool, keepForError, calls);
   try {
-    await dispatchThread(ctx);
-    yield* consumeStream(ctx);
+    yield* resumeTurn(ctx);
   } catch (error) {
     failTurn(ctx);
     throw error;

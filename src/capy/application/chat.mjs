@@ -15,6 +15,7 @@ import { buildTurnPrompt, filterSuppliedFiles, selectAttachmentScope } from "./t
 import { watchDeviceStall } from "./tool-session.mjs";
 import { bridgeContextBlockReason, resolveToolTrackStrategy } from "./legacy-tool-envelope.mjs";
 import { streamThreadTurn, withTurnLease } from "./turn-stream.mjs";
+import { resolveAdsResumeConfig } from "./ads-resume.mjs";
 
 export { latestToolReturn, recoverStaleHeldTool };
 
@@ -163,6 +164,12 @@ export class ChatUseCase {
     this.invalidate = cache.invalidate;
     this.withFreshJwt = withFreshJwt.bind(null, this);
   }
+  // 每回合读取一次热开关，等待中的回合沿用自己的窗口和打开策略。
+  adsResumeConfig() {
+    const { adsResume } = this.options;
+    const config = typeof adsResume === "function" ? adsResume() : adsResume;
+    return resolveAdsResumeConfig(typeof config === "boolean" ? { waitOnAds: config } : config ?? {});
+  }
   async resolveTarget(session, run) {
     if (this.options.projectId || this.options.workspace || this.options.deviceId) {
       return {
@@ -271,6 +278,7 @@ export class ChatUseCase {
     const ctx = {
       chat: this, options: this.options, session, request, run, withJwt, account, modelId, adsModel, compaction,
       release, track, reuse, continuation, attachmentTypes: new Map(),
+      adsResume: this.adsResumeConfig(), openUrl: this.options.openUrl,
       ...track.delivery(reuse.toolBridgeActive, continuation),
     };
     ctx.transition = await prepareTransition(ctx);

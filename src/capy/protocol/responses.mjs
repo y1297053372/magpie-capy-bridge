@@ -1,4 +1,5 @@
 import { CapyError, missingFinalReply, toOpenAiError } from "../domain/errors.mjs";
+import { encodeSseKeepalive } from "./sse.mjs";
 import { completeText, createDeltaReader, normalizeUsage, outputCalls, streamEvent, stringifyToolValue } from "./openai.mjs";
 
 function isRecord(value) {
@@ -475,6 +476,10 @@ export function encodeResponsesStream(events, meta, usage, onCancel) {
           event = streamEvent(step, meta.id, nextIndex);
         } catch (error) {
           return fail(error);
+        }
+        if (event.type === "keepalive") {
+          controller.enqueue(encoder.encode(encodeSseKeepalive()));
+          return;
         }
         if (event.type === "reasoning") {
           const part = readReasoning(event.text);

@@ -1,4 +1,5 @@
 import { CapyError, missingFinalReply, retryAfterSeconds, toOpenAiError } from "../domain/errors.mjs";
+import { encodeSseKeepalive } from "./sse.mjs";
 export function parseChatRequest(body) {
   if (!isRecord(body))
     throw invalid("请求体必须是 JSON 对象");
@@ -419,6 +420,10 @@ export function encodeChatStream(events, meta, usage, onCancel) {
           event = streamEvent(step, meta.id);
         } catch (error) {
           return fail(error);
+        }
+        if (event.type === "keepalive") {
+          push(encodeSseKeepalive());
+          return;
         }
         if (event.type === "reasoning") {
           const part = readReasoning(event.text);
