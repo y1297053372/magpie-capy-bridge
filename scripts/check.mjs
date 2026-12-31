@@ -32,12 +32,13 @@ ok(!existsSync(join(ROOT, "src/context.mjs")), "模板遗留 src/context.mjs 已
 console.log("语义测试")
 const testDir = join(ROOT, "tests")
 const files = readdirSync(testDir).filter((name) => name.endsWith(".test.mjs")).sort().map((name) => join(testDir, name))
-const run = spawnSync(process.execPath, ["--test", ...files], { cwd: ROOT, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })
+const run = spawnSync(process.execPath, ["--test", "--test-reporter=tap", ...files], { cwd: ROOT, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })
 const output = `${run.stdout ?? ""}\n${run.stderr ?? ""}`
 const pass = Number(/# pass (\d+)/.exec(output)?.[1] ?? 0)
 const fail = Number(/# fail (\d+)/.exec(output)?.[1] ?? 0)
 if (run.status !== 0 || fail > 0) {
-  console.error(output.split(/\r?\n/).filter((line) => /^not ok|error:|AssertionError|# fail/.test(line)).slice(0, 30).join("\n"))
+  const matched = output.split(/\r?\n/).filter((line) => /^not ok|error:|AssertionError|# fail/.test(line)).slice(0, 30)
+  console.error((matched.length ? matched : output.split(/\r?\n/).filter(Boolean).slice(-30)).join("\n"))
   failed += 1
   console.error(`  ✗ 语义测试失败：pass ${pass} / fail ${fail}`)
 } else {

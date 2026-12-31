@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { CompactionBridge, startCompactionBridgeServer } from "../src/capy/application/compaction-bridge.mjs";
@@ -11,8 +12,7 @@ import { createToolBridgeLifecycle, watchDeviceStall } from "../src/capy/applica
 import { beginThreadTransition } from "../src/capy/application/thread-transition.mjs";
 import { MAX_READ_BYTES, ToolOutputCache } from "../src/capy/application/tool-outputs.mjs";
 
-const cwd = "D:/Development/magpie-capy-plus";
-const workDir = () => mkdtempSync(join(cwd, `.stage15-19-audit-${randomUUID()}-`));
+const workDir = () => mkdtempSync(join(tmpdir(), `.stage15-19-audit-${randomUUID()}-`));
 
 test("压缩桥接接受大小写混合的 Bearer 认证方案", async t => {
   const stateDir = workDir();
