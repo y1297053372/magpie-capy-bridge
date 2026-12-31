@@ -257,9 +257,23 @@ export class InvocationLedger {
   }
 }
 
-function deliver(respond, envelope) {
+// 终态与其缓存共享交付状态。隧道有流控时，只有异步写入成功才算送达响应方。
+function deliver(respond, envelope, result) {
+  if (!respond) return;
+  const written = success => {
+    if (success === false || !result || result.delivered || envelope === unavailable) return;
+    result.delivered = true;
+    for (const listener of result.listeners ?? []) listener();
+    result.listeners?.clear();
+  };
   try {
-    respond?.(envelope);
+    const sent = respond(envelope);
+    // 流控返回的 Promise 表示响应方已接手，写入最终仍可能失败。
+    if (sent !== false && envelope !== unavailable) result.accepted = true;
+    if (typeof sent?.then === "function")
+      Promise.resolve(sent).then(written, () => {});
+    else
+      written(sent);
   } catch {
     // 单条响应链路失败不能阻止其他等待者拿到结果。
   }
@@ -382,10 +396,13 @@ export class InvocationRegistry {
   wait(entry, respond, target) {
     if (target && entry.deliveryId) target.deliveryId = entry.deliveryId;
     if (entry.settled) {
-      deliver(respond, entry.envelope);
+      deliver(respond, entry.envelope, entry);
       return { held: true, cached: true };
     }
-    const waiter = (result) => respond?.(result);
+    const waiter = (result) => {
+      if (target && entry.deliveryId) target.deliveryId = entry.deliveryId;
+      return respond ? respond(result) : false;
+    };
     entry.waiters.push(waiter);
     return {
       held: true,
@@ -432,16 +449,18 @@ export class InvocationRegistry {
     if (entry.settled || (entry.key && this.pending.get(entry.key) !== entry))
       return false;
     entry.settled = true;
+    const result = entry.completion = { accepted: false, delivered: false };
     if (entry.key) {
       if (this.pending.get(entry.key) === entry)
         this.pending.delete(entry.key);
       const { scope, jamId, invocationId, signature, key, ledgerKey } = entry;
       const bytes = Buffer.byteLength(JSON.stringify(envelope));
-      this.results.set(key, {
+      Object.assign(result, {
         scope, jamId, invocationId, signature, settled: true, at: this.now(), bytes, envelope, ledgerKey,
         deliveryId: entry.deliveryId, callId: entry.callId, generation: entry.generation,
         timedOutAfterMs: entry.timedOutAfterMs,
       });
+      this.results.set(key, result);
       this.bytes += bytes;
       const completion = ledgerKey && entry.outputKey ? { ...ledgerKey, outputKey: entry.outputKey } : ledgerKey;
       this.ledger?.complete(completion, () => {
@@ -454,9 +473,11 @@ export class InvocationRegistry {
       this.prune();
     }
     // 回调可能同步触发下一次查询，必须先发布终态。
-    deliver(entry.respond, envelope);
+    const respond = entry.respond;
+    entry.respond = undefined;
+    deliver(respond, envelope, result);
     for (const waiter of entry.waiters.splice(0))
-      deliver(waiter, envelope);
+      deliver(waiter, envelope, result);
     return true;
   }
 }

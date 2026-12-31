@@ -17,6 +17,47 @@ const card = { ...answer(""), toolCalls: [{ id: "a", name: "demo", arguments: "{
 const result = { role: "tool", toolCallId: "a", content: "工具输出" };
 const root = "F:/project/demo";
 
+test("工具超时中断使用有界信号，底层请求不响应时仍清除 timeoutInterrupts", async () => {
+  const signals = [];
+  let onTimeout;
+  const abortObserved = new Promise(resolve => {
+    signals.resolve = resolve;
+  });
+  const options = {
+    timeoutInterruptMs: 10,
+    clock: { now: () => 0 },
+    app: {
+      async sessionJwt(_session, signal) {
+        signals.push(signal);
+        return ["j", "w", "t"].join("");
+      },
+      interruptJam(_jwt, _org, _jam, signal) {
+        signals.push(signal);
+        signal.addEventListener("abort", signals.resolve, { once: true });
+        return new Promise(() => {});
+      },
+    },
+    toolBridge: {
+      register(_jamId, context) {
+        onTimeout = context.onTimeout;
+        return context;
+      },
+    },
+  };
+  const chat = new ChatUseCase(options);
+  chat.registerBridgeContext("jam", {
+    orgId: "org", clientId: "client", clerk: { sessionId: "session", clientJwt: "client-jwt" },
+  }, { tools: [] }, [], "");
+  const keepAlive = new Promise(resolve => setTimeout(resolve, 50));
+  onTimeout();
+  await abortObserved;
+  await keepAlive;
+  assert.equal(signals.length, 2);
+  assert.equal(signals[0], signals[1]);
+  assert.equal(signals[0].aborted, true);
+  assert.equal(chat.timeoutInterrupts.size, 0);
+});
+
 function fixture(messages = [question, echo, next], sent = [question]) {
   const events = [], steps = [], deliveries = [];
   const controller = new AbortController();
@@ -285,8 +326,8 @@ test("探测返回前丢锁、映射被替换或取消，不采纳旧结果", as
   }
 });
 
-test("只在持锁且无待办时自愈，仍在运行与新增待办都不拆桥", async () => {
-  for (const mode of ["running", "pending", "stale-held"]) {
+test("只在持锁且无待办或预留时自愈，仍在运行与新增工具都不拆桥", async () => {
+  for (const mode of ["running", "pending", "reserved", "stale-held"]) {
     const f = fixture();
     Object.assign(f.entry, { needsProbe: true, heldTool: true, busy: true });
     f.hub.failAll = () => f.steps.push("fail");
@@ -294,6 +335,7 @@ test("只在持锁且无待办时自愈，仍在运行与新增待办都不拆�
     f.duringProbe = () => {
       if (mode === "running") f.probe.probe.running = true;
       if (mode === "pending") f.pending = [{ callId: "late" }];
+      if (mode === "reserved") f.reserved = true;
     };
     if (mode === "stale-held") {
       const prepared = await f.prepare();

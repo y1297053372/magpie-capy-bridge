@@ -439,17 +439,22 @@ export class HeadlessDevice {
     if (!frame)
       return;
     const stream = this.streams.get(frame.streamId);
-    if (!stream)
+    if (!stream && !this.resetStreams.has(frame.streamId))
       return;
+    this.window.received += frame.body.length;
+    const batch = this.window.received >= TUNNEL_CONNECTION_WINDOW / 2;
+    if (!stream) {
+      // reset 后在途分片仍占用连接窗口，只累计连接额度，不再给已关闭的流补窗。
+      if (batch) this.returnConnectionCredit(null);
+      return;
+    }
     stream.chunks.push(frame.body);
     stream.bytes += frame.body.length;
     stream.received += frame.body.length;
     stream.connectionBytes += frame.body.length;
-    this.window.received += frame.body.length;
     // 两级窗口独立记账。连接批量补窗后，其他流仍保留自己的补窗进度。
     const refill = stream.received >= TUNNEL_STREAM_WINDOW / 2 ? stream.received : 0;
     stream.received -= refill;
-    const batch = this.window.received >= TUNNEL_CONNECTION_WINDOW / 2;
     if ((batch || refill) && !this.returnConnectionCredit(batch ? null : stream)) return;
     if (this.streams.get(frame.streamId) !== stream) return;
     if (refill && !this.sendCredit(frame.streamId, refill)) return;

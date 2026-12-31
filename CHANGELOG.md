@@ -5,6 +5,15 @@
 
 ## 未发布
 
+## 1.1.3 — 2026-12-31
+
+- 对齐 Capy 官方 `/v1/invocations` 长轮询协议，支持 `POST`/`GET` 的 `wait` 与 `hold` 查询参数：工具在窗口内未完成时按时返回 `HTTP 200 { status: "running" }`，彻底消除长耗时客户端工具（超过约 3 分钟）每 35 秒触发一次 `device_response_dropped` 并在 5 次后被云端放弃的问题。
+- 新增无活跃响应流兜底看门狗：工具回填结算时若已无存活轮询流，在宽限期（默认 30 秒）内既未被云端新 `GET` 取走也无实时流推进事件时，主动以明确错误结束，不再靠 15 秒 SSE 保活无限挂起。
+- 修复 `RealtimeClient` 收到 `turn-end/settled` 后若紧跟缺省/未知 `status` 的 `run-end` 误清结束计时器导致流挂起的问题；`provider-error` 优先识别官方结构化 `classification: "ad-required"`（含嵌套 `error.classification`）。
+- 修复 `mcp_sync` 忽略 `params.jamId` 导致无外层头时误退回全局工具清单的问题（外层与参数冲突时直接拒绝）；修复设备隧道流 `reset` 后迟到二进制分片未归还连接级 `streamId: 0` credit 的窗口泄漏问题。
+- 修复多项应用编排与网关可靠性边界：工具超时中断增加有界 `AbortSignal` 超时（默认 5 秒）防止永久锁死 jam；`recoverStaleHeldTool` 自愈补齐隧道预留核对；网关 POST 请求体读取响应 `AbortSignal` 取消，鉴权加载失败纳入统一错误响应编码；复用线程二次订阅普通等待接入 `untilAbort`。
+- 新增 42 项离线回归测试，file 与 SQLite 双后端全量语义测试均为 2,763 项通过。
+
 ## 1.1.2 — 2026-12-31
 
 - 浏览器登录在未设置 `MAGPIE_CAPY_BROWSER` 时优先探测并使用系统默认 Chromium 系浏览器（如 Windows 默认 Edge / Chrome / Brave / Vivaldi 等），非 Chromium 默认浏览器时安全回退到候选列表。

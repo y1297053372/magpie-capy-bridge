@@ -97,6 +97,40 @@ test("mcp_sync isolates jam context, permits same-jam cache, and forwards server
   assert.equal(deps.marks[1].serverKey, "server_missing");
 });
 
+test("mcp_sync uses params.jamId for discovery, reporting and invocation identity", async () => {
+  const deps = makeDeps(os.tmpdir(), new Map([
+    ["jam_a", { toolsInfo: { tools: [{ name: "client_a" }], source: "context", ageMs: 0 } }],
+    ["jam_b", { toolsInfo: { tools: [{ name: "client_b" }], source: "cache", ageMs: 1 } }]
+  ]));
+  const servers = [{ serverKey: "demo" }];
+  const names = envelope => envelope.result.servers[0].tools.map(tool => tool.name);
+  // 同一个 invocationId 在不同 jam 中各自查重。
+  for (const [jamId, tool] of [["jam_a", "client_a"], ["jam_b", "client_b"]]) {
+    const { replies } = await invoke(deps, 501, "", "mcp_sync", { jamId: " " + jamId + " ", servers });
+    assert.deepEqual(names(replies[0].payload), [tool, "capy_bridge_call"]);
+    assert.deepEqual(deps.marks.at(-1), { jamId, names: [tool, "capy_bridge_call"], serverKey: "demo" });
+  }
+  assert.deepEqual(names(routeMcpSync(deps, "", { jamId: "missing", servers })), ["capy_bridge_call"]);
+  assert.deepEqual(names(routeMcpSync(deps, " ", { jamId: " ", servers })), ["global_tool", "capy_bridge_call"]);
+  assert.deepEqual(deps.marks.map(mark => mark.jamId), ["jam_a", "jam_b", "missing"]);
+});
+
+test("mcp_sync refuses conflicting jam IDs before discovery or caching", async () => {
+  const deps = makeDeps(os.tmpdir());
+  const params = { jamId: "jam_b", servers: [{ serverKey: "demo" }] };
+  const { replies } = await invoke(deps, 502, "jam_a", "mcp_sync", params);
+  for (const envelope of [replies[0].payload, routeMcpSync(deps, "jam_a", params)]) {
+    assert.equal(envelope.status, "failed");
+    assert.equal(envelope.error.code, "MachineServer.Refused");
+    assert.match(envelope.error.message, /jamId/);
+    assert.equal(envelope.result, undefined);
+  }
+  assert.deepEqual(deps.marks, []);
+  const retry = await invoke(deps, 502, "jam_a", "mcp_sync", { ...params, jamId: " jam_a " });
+  assert.equal(retry.replies[0].payload.status, "succeeded");
+  assert.equal(deps.marks[0].jamId, "jam_a");
+});
+
 test("routeInvocation accepts a parsed invocation without a WebSocket transport", async () => {
   const deps = makeDeps(os.tmpdir(), new Map([["jam_direct", { toolsInfo: { tools: [], source: "context", ageMs: 0 } }]]));
   const response = await routeInvocation(deps, {

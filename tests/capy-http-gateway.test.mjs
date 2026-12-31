@@ -46,6 +46,17 @@ test("ReadableStream 跨片解码多字节字符，支持 Request 自带 body", 
   assert.deepEqual(await readJsonBody(input, {}, exact), { x: "甲" })
 })
 
+test("请求体读取监听 signal，取消停滞流时取消 reader 并抛出 AbortError", async () => {
+  const controller = new AbortController()
+  let cancelled = 0
+  const body = new ReadableStream({ cancel() { cancelled++ } })
+  const pending = readBodyText(url, { body }, { signal: controller.signal })
+  await new Promise(resolve => setImmediate(resolve))
+  controller.abort()
+  await assert.rejects(pending, { name: "AbortError" })
+  assert.equal(cancelled, 1)
+})
+
 for (const read of [readBodyText, readJsonBody]) {
   test(`${read.name} 流累计超限立即取消，取消失败也保留 413`, async () => {
     let pulls = 0
@@ -397,6 +408,21 @@ function gateway(overrides = {}) {
   })
 }
 
+test("网关 POST 体读取取消保留 AbortError 语义并返回 499，而不是普通 400", async () => {
+  const controller = new AbortController()
+  let cancelled = 0
+  const body = new ReadableStream({ cancel() { cancelled++ } })
+  const pending = gateway()(url, { method: "POST", body, signal: controller.signal })
+  await new Promise(resolve => setImmediate(resolve))
+  controller.abort()
+  const response = await pending
+  assert.equal(response.status, 499)
+  const { error } = await response.json()
+  assert.equal(error.status, 499)
+  assert.equal(error.code, "upstream_error")
+  assert.equal(cancelled, 1)
+})
+
 test("GET /models 接受 URL 及查询串，每次请求重新获取登录态", async () => {
   let count = 0
   const fetch = gateway({
@@ -411,6 +437,15 @@ test("GET /models 接受 URL 及查询串，每次请求重新获取登录态", 
   const expired = await fetch(input)
   assert.equal(expired.status, 401)
   assert.equal(expired.headers.get("x-magpie-sign-in"), "expired")
+})
+
+test("鉴权加载失败也编码成统一的 401 JSON 响应", async () => {
+  const fetch = gateway({ getAuth: async () => { throw new CapyError("session_expired", "fixture expired") } })
+  const response = await fetch(url)
+  assert.equal(response.status, 401)
+  const { error } = await response.json()
+  assert.equal(error.code, "session_expired")
+  assert.equal(error.status, 401)
 })
 
 for (const [route, method, body, status, code, message] of [

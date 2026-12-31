@@ -345,7 +345,7 @@ async function* streamAfterSend(ctx, realtime, params) {
   try {
     for (;;) {
       const waiting = ctx.cloudCompactionWait && !hasText;
-      const step = await (waiting ? untilAbort(iterator.next(), signal) : iterator.next());
+      const step = await untilAbort(iterator.next(), signal);
       signal.throwIfAborted();
       const event = step.value;
       if (event?.type === "compact") {
@@ -425,6 +425,7 @@ function settleReturn(ctx) {
   return bridge.settleToolReturn({
     recheckReturn, returnBatch, deltaMessages, deliveredCallIds, entry, bridgeClientRoot: track.bridgeClientRoot,
     nativeBridgeEvents, declaredScope, incremental, clock: options.clock, logger: options.logger,
+    unwrittenResultGraceMs: options.unwrittenResultGraceMs,
   });
 }
 
@@ -545,6 +546,12 @@ async function* consumeRealtime(ctx, events) {
     for await (const event of readWithKeepalive(ctx, watchedEvents)) {
       if (run.signal?.aborted)
         throw new DOMException("Aborted", "AbortError");
+      const deliveryError = bridge.observeProgress(event.type);
+      if (event.type === "unwritten_result_timeout") {
+        if (!deliveryError) continue;
+        yield await failureEvent(ctx, deliveryError);
+        return;
+      }
       if (event.type === "usage") {
         recordUsage(run.realUsage, event.usage);
         continue;
@@ -643,6 +650,7 @@ async function* consumeRealtime(ctx, events) {
       return;
     }
   } finally {
+    bridge.stopWatching();
     nativeTools.clearFallbackTimers();
   }
   return PUBLIC_FALLBACK;

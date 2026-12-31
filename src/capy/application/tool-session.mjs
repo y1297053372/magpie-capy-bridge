@@ -4,6 +4,8 @@ import { isToolImageEcho, toolImagesByCall } from "./attachments.mjs";
 import { forcedToolName, isBridgeableHandler, nativeToolCode, rewriteCapyTools } from "./tool-bridge.mjs";
 import { matchesSettledBatch, subscriptionFailureReason } from "./tool-recovery.mjs";
 
+const RESULT_PROGRESS = new Set(["delta", "final", "reasoning", "held_tool", "native_tool", "done", "failed", "error", "compact"]);
+
 // 一次请求只持有一条订阅。锁、磁盘复核和线程提交仍由调用方负责。
 export function createToolBridgeLifecycle({
   hub, jamId, toolBridgeActive, nativeToolGuard, requestNo, continuation,
@@ -15,8 +17,54 @@ export function createToolBridgeLifecycle({
   let batchSettled = false;
   let heldToolEmitted = false;
   let finished = false;
-  const closeOnAbort = () => session?.close();
+  let watching = [];
+  let resultTimer;
+  let expiredResults;
+  const closeOnAbort = () => {
+    stopWatching();
+    session?.close();
+  };
   const detachAbort = () => run.signal?.removeEventListener("abort", closeOnAbort);
+
+  function stopWatching() {
+    clearTimeout(resultTimer);
+    resultTimer = undefined;
+    for (const result of watching) result.listeners.delete(delivered);
+    watching = [];
+    expiredResults = undefined;
+  }
+
+  function delivered() {
+    if (watching.every(result => result.delivered)) stopWatching();
+  }
+
+  function watchUnwritten(unwritten, graceMs) {
+    watching = unwritten.filter(result => !result.delivered);
+    if (!watching.length) return;
+    for (const result of watching)
+      (result.listeners ??= new Set()).add(delivered);
+    // 让超时与真实事件按同一队列的顺序消费。客户端暂停在心跳上时，先到的进展仍优先。
+    resultTimer = setTimeout(() => {
+      stopWatching();
+      // 保留同一批结果的引用，出队前仍可能有 GET 完成写回。
+      expiredResults = unwritten;
+      session?.push({ type: "unwritten_result_timeout" });
+    }, Number.isFinite(graceMs) && graceMs >= 0 ? graceMs : 30_000);
+    resultTimer.unref?.();
+  }
+
+  function observeProgress(type) {
+    if (!watching.length && !expiredResults) return;
+    if (type === "unwritten_result_timeout" && expiredResults) {
+      const stillUnwritten = expiredResults.some(result => !result.delivered);
+      stopWatching();
+      if (!stillUnwritten) return;
+      return new CapyError("upstream_unavailable",
+        "工具结果暂未能送达 Capy 云端，云端可能已放弃等待。工具可能已执行，请检查文件或进程状态后再重试，避免盲目重复执行。",
+        { hint: "" });
+    }
+    if (RESULT_PROGRESS.has(type)) stopWatching();
+  }
 
   function openSession(options) {
     if (session || heldToolEmitted || finished) throw unconfirmedToolResult();
@@ -28,7 +76,7 @@ export function createToolBridgeLifecycle({
 
   async function settleToolReturn({
     recheckReturn, returnBatch, deltaMessages, deliveredCallIds, entry, bridgeClientRoot,
-    nativeBridgeEvents, declaredScope, incremental, clock, logger,
+    nativeBridgeEvents, declaredScope, incremental, clock, logger, unwrittenResultGraceMs,
   }) {
     if (!session || !preservePending || returnStarted || finished) throw unconfirmedToolResult();
     returnStarted = true;
@@ -49,16 +97,19 @@ export function createToolBridgeLifecycle({
       throw new CapyError("upstream_unavailable", "实时订阅未确认，工具结果尚未回填。请稍后重试回填，不要重复执行工具。", { cause });
     }
 
-    const settled = settleMatchedResults(hub, jamId, requestNo, matchedToolResults, deltaMessages);
+    const { settled, unwritten } = settleMatchedResults(hub, jamId, requestNo, matchedToolResults, deltaMessages);
     preservePending = false;
     batchSettled = Boolean(nativeBridgeEvents && declaredScope && !incremental && !returnBatch.userTail
       && matchesSettledBatch(entry, settled, deliveredCallIds, () => hub.contextOf(jamId)?.clientRoot ?? bridgeClientRoot));
 
     // 只清理上轮已交付却未回传的调用。迟到的并行调用仍要留给下一次交付。
     for (const pending of hub.pendingFor(jamId)) {
-      if (!settled.has(pending.callId) && deliveredCallIds.has(pending.callId))
+      if (!settled.has(pending.callId) && deliveredCallIds.has(pending.callId)) {
         hub.fail(jamId, pending.callId, "客户端返回了同批其他工具的结果，但缺少本次调用的结果。工具可能已执行，请先检查文件或进程状态，避免重复操作。");
+        if (pending.completion?.delivered === false) unwritten.push(pending.completion);
+      }
     }
+    watchUnwritten(unwritten, unwrittenResultGraceMs);
   }
 
   function* emitHeldCalls(calls, nativeTools) {
@@ -97,6 +148,7 @@ export function createToolBridgeLifecycle({
   // done 或错误可能先于生成器退出交给客户端。锁内完成一次清理，旧流退出时不再拆桥。
   function finishBridge() {
     if (finished) return;
+    stopWatching();
     finished = true;
     if (!jamId) return;
     if (batchSettled && (hasPending(jamId) || hasReservation(jamId)))
@@ -110,7 +162,7 @@ export function createToolBridgeLifecycle({
   }
 
   return {
-    openSession, settleToolReturn, emitHeldCalls, interruptThread, detachAbort, finishBridge,
+    openSession, settleToolReturn, observeProgress, stopWatching, emitHeldCalls, interruptThread, detachAbort, finishBridge,
     get queue() { return session?.queue; },
     get context() { return hub?.contextOf?.(jamId); },
     push(event) { session?.push(event); },
@@ -129,6 +181,7 @@ function settleMatchedResults(hub, jamId, requestNo, matchedToolResults, deltaMe
     .join("\n\n");
   const pendingImages = toolImagesByCall(deltaMessages);
   const settled = new Set();
+  const unwritten = [];
   matchedToolResults.forEach((message, index) => {
     const content = textOfContent(message.content);
     const suffix = index === matchedToolResults.length - 1 && newUserText
@@ -143,9 +196,10 @@ function settleMatchedResults(hub, jamId, requestNo, matchedToolResults, deltaMe
       ...images.length > 0 ? { images } : {},
     });
     if (!accepted) throw unconfirmedToolResult();
+    if (pending?.completion?.delivered === false) unwritten.push(pending.completion);
     settled.add(message.toolCallId);
   });
-  return settled;
+  return { settled, unwritten };
 }
 
 export const NATIVE_TOOL_LIMIT = 5;

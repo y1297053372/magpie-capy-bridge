@@ -99,6 +99,27 @@ test("mapProviderError：兜底文案、非字符串字段和严格布尔 retrya
   assert.equal(mapProviderError({ code: "other", retryable: true }).retryable, true)
 })
 
+test("mapProviderError：ad-required 分类不依赖广告文案，优先于状态、代码和 retryable", () => {
+  for (const event of [
+    { classification: "ad-required" },
+    { classification: "  Ad-ReQuIrEd\t", message: "Action needed", status: 429, code: "rate_limit", retryable: true },
+  ]) {
+    const error = mapProviderError(event)
+    assert.deepEqual([error.kind, error.status, error.detail, error.retryable],
+      ["ads_not_loaded", 403, "ads_not_loaded", false])
+  }
+  for (const classification of [undefined, "ad-required-later", "context-overflow", ["ad-required"]])
+    assert.equal(mapProviderError({ classification, code: "ad-required" }).kind, "upstream_error")
+})
+
+test("mapProviderError：仅在顶层分类为空时读取嵌套分类，错误码和非对象不触发广告", () => {
+  const nested = { classification: " Ad-Required " }
+  assert.equal(mapProviderError({ classification: "  ", error: nested }).kind, "ads_not_loaded")
+  assert.equal(mapProviderError({ classification: "context-overflow", error: nested }).kind, "upstream_error")
+  for (const error of [null, "ad-required", [nested], { code: "ad-required" }, { classification: ["ad-required"] }])
+    assert.equal(mapProviderError({ error }).kind, "upstream_error")
+})
+
 test("mapProviderError：广告提示优先于状态、代码和 retryable，单独的代码不触发拦截", () => {
   for (const message of ["Ads pay for this free model.", "The client has not loaded them for your recent messages."]) {
     const error = mapProviderError({ message, code: "rate_limit", status: 429, retryable: true })
@@ -280,6 +301,19 @@ function openRealtime(t) {
   ws.listeners.open()
   t.after(() => ws.delta({ type: "run-end", status: "done" }))
   return { ws, first, stream }
+}
+
+for (const type of ["provider-error", "error"]) {
+  test("RealtimeClient：" + type + " 从嵌套 error.classification 识别广告拦截", async t => {
+    const { ws, first, stream } = openRealtime(t)
+    const event = { type, error: { classification: " AD-REQUIRED " }, message: "Action needed", status: 429 }
+    if (type === "provider-error") ws.delta({ type: "llm-event", event })
+    else ws.listeners.message({ data: JSON.stringify(event) })
+    const { value } = await first
+    assert.equal(value.type, "error")
+    assert.equal(value.error.kind, "ads_not_loaded")
+    assert.equal((await stream.next()).done, true)
+  })
 }
 
 for (const [label, event] of [["null", null], ["数组", []], ["缺失", undefined], ["字符串", "bad"]]) {

@@ -351,7 +351,7 @@ async function reusePrevious(ctx, candidate) {
   reuse.workspace = target?.workspace;
   if (!reuse.returnBatch && needsProbe()) {
     const state = await reuse.probeReuse(candidate, early);
-    if (state === "busy" && reuse.acquired && recoverStaleHeldTool(options, key, candidate)) {
+    if (state === "busy" && reuse.acquired && recoverStaleHeldTool(options, key, candidate, reuse.hasReservation)) {
       releaseForRebuild(ctx);
       reuse.selfHealed = true;
       return;
@@ -653,7 +653,7 @@ async function applyConversationPlan(ctx, candidate, plan, sameScope, prepareDev
     }
   } else if (state === "missing") {
     return dropForRebuild(ctx, candidate, plan, deltaConversation);
-  } else if (!invalid && state === "busy" && recoverStaleHeldTool(options, key, candidate)) {
+  } else if (!invalid && state === "busy" && recoverStaleHeldTool(options, key, candidate, reuse.hasReservation)) {
     reuse.selfHealed = true;
     return dropForRebuild(ctx, candidate, plan, deltaConversation);
   } else {

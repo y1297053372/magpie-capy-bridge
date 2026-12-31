@@ -139,7 +139,7 @@
 |---|---|
 | `device-tunnel.mjs` | `HeadlessDevice` 管理握手、心跳、重连、收包、窗口和响应目标。`handleStream` 拼合正文并解析 JSON，将请求、目标和 `respond` 回调交给 `routeInvocation`。回调经 `finishResponse` 校验目标并向原连接发送。 |
 | `device-tunnel-frame.mjs` | `decodeTunnelControl` 校验 JSON 控制帧，序列化上限为 65536 字节。`encodeDataFrame` / `decodeDataFrame` 用 4 字节无符号大端流号标识二进制帧。流号为 0、空正文、超长分片和截断帧均解码为 `null`。`writeTunnelResponse` 按 `response`、正文分帧、`close` 的顺序发送，返回 `null` 表示等待额度，`false` 表示写入失败。 |
-| `invocation-router.mjs` | `routeInvocation` 统一处理隧道请求与已解析的调用。`/v1/git/capture` 返回空仓库列表。调用查询与取消先按作用域和 jam 查找，POST 执行请求由 `invocations.begin` 登记，仅新认领的调用进入 `dispatchInvocation`。可用回调独立测试，无需连接 WebSocket。 |
+| `invocation-router.mjs` | `routeInvocation` 统一处理隧道请求与已解析的调用。`/v1/git/capture` 返回空仓库列表。调用查询与取消先按作用域和 jam 查找，POST 执行请求由 `invocations.begin` 登记，仅新认领的调用进入 `dispatchInvocation`；携带 `wait`/`hold` 参数时到期仍未完成则返回 `200 { status: "running" }`（不取消调用，不携带参数时保持原等待契约）；`mcp_sync` 合并核对 `params.jamId` 并在外层与参数冲突时拒绝。可用回调独立测试，无需连接 WebSocket。 |
 
 `dispatchInvocation` 先检查恢复限制。恢复首轮仅允许 `RECOVERY_ALLOWED_HANDLERS` 中的 `worktree_ensure`、`worktree_list`、`mcp_sync`。随后依次处理框架文件读取、开场探测、`routeMcpSync`、工具桥 `hold`、机器能力拒绝、内部长输出和机器工具执行。已匹配的探测未返回结果且原响应目标已失效时停止执行。已挂起的调用等待桥接结果，其他分支由调用登记表完成响应。查询和取消的防重边界见 §5.9。
 
@@ -157,7 +157,7 @@
 - 仅已握手且 4003 原因完整匹配 `Response on unknown stream: <数字>` 才归为 `unknown_stream`。独立预算 `UNKNOWN_STREAM_RETRY_LIMIT = 3`，默认退避 2、4、8 秒加抖动，包含本次恢复期间的握手重试。短暂握手成功不重置预算，下一次断开时若本次在线至少 `STABLE_CONNECTION_MS = 60000` 才重置。耗尽后仍可由新请求显式建连。
 - 4401、4403 和明确的鉴权拒绝归为 `rejected`，账号暂停文本优先归为 `suspended`。其余无法分类的 4003 为 `unclassified_4003`。这三类都停止自动重连，仅握手阶段的 `rejected` 会产生 `device_token_rejected`。运行时先探测一次账号状态，排除暂停后才可能重新配对。4000 和 4001 跳过该探测。
 - 关闭日志 `capy device tunnel closed` 记录进程内 `connectionId`、`code`、原因类别 `reason` 和 `willReconnect`，4000 和 4001 另记 `retryAfterMs`。成功自动重连记录 `device_tunnel_reconnected`。
-- 每次 `open` 由 `openResponse` 绑定原 WebSocket 和独立响应目标。同一连接上未结束的流号不能重复打开。`streams` 只管理收包，收到足够的 `content-length` 字节或入站 `close` 即取消接收计时器并释放槽位。`responses` 在执行调用和等待补窗期间保留目标，直到写完、失败、收到 `reset` 或连接退役。重连后同号流拥有独立目标。
+- 每次 `open` 由 `openResponse` 绑定原 WebSocket 和独立响应目标。同一连接上未结束的流号不能重复打开。`streams` 只管理收包，收到足够的 `content-length` 字节或入站 `close` 即取消接收计时器并释放槽位。`responses` 在执行调用和等待补窗期间保留目标，直到写完、失败、收到 `reset` 或连接退役。已记录在 `resetStreams` 中的流收到迟到二进制分片时，仍累计到连接级接收窗口并在达到半窗时通过 `streamId: 0` 归还额度。重连后同号流拥有独立目标。
 - 响应头、数据和结束帧通过 `writeFrame` 逐帧核对原连接。按字节切分正文，每帧 1 到 `TUNNEL_DATA_CHUNK_MAX = 65536` 字节，另有 4 字节流号。发送失败立刻停止并记录 `device_response_send_failed`。连接结束时尚未回包的目标记录 `device_response_dropped`。两者都只记录连接序号和流号。本地写入成功不能证明上游已收到。
 - 双向流控按正文的字节数记账。每流初始窗口为 `TUNNEL_STREAM_WINDOW = 262144`（256 KiB），同一连接共享 `TUNNEL_CONNECTION_WINDOW = 2097152`（2 MiB）。`{"type":"credit","streamId":0,"bytes":n}` 只补连接窗，正流号只补对应流。忽略非正整数、累计超窗和已失效流的授权。
 - 发送时 `flushResponse` 取剩余正文、单帧上限和两级可用额度的最小值，任一窗口为零就暂停。补窗后从同一缓冲区的原偏移续写，响应头只发一次。连续 30 秒无进展则发送 `reset`（`reason: "credit timeout"`）并按写入失败结算。

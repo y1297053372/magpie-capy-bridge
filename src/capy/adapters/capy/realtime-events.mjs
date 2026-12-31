@@ -14,13 +14,19 @@ export function jwtExpMs(token) {
   }
 }
 
+function providerClassification(record) {
+  if (!record || typeof record !== "object" || Array.isArray(record)) return "";
+  return typeof record.classification === "string" ? record.classification.trim().toLowerCase() : "";
+}
+
 export function mapProviderError(event) {
   const record = event && typeof event === "object" ? event : {};
+  const classification = providerClassification(record) || providerClassification(record.error);
   const code = typeof record.code === "string" ? record.code : "";
   const message = typeof record.message === "string" && record.message.trim()
     ? record.message.trim()
     : "Capy 实时流返回错误";
-  if (isAdsNotLoadedMessage(message))
+  if (classification === "ad-required" || isAdsNotLoadedMessage(message))
     return adsNotLoadedError();
   let status;
   try {

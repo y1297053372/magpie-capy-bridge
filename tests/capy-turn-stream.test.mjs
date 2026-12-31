@@ -2,6 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { CapyError } from "../src/capy/domain/errors.mjs";
+import { routeInvocation } from "../src/capy/adapters/capy/invocation-router.mjs";
+import { EventQueue } from "../src/capy/application/jam-session.mjs";
+import { ToolBridgeHub } from "../src/capy/application/tool-bridge.mjs";
 import { hashDigests, hashMessages, messageDigestsOf } from "../src/capy/application/conversation.mjs";
 import { bridgeContextBlockReason, resolveToolTrackStrategy } from "../src/capy/application/legacy-tool-envelope.mjs";
 import { streamThreadTurn, withTurnLease } from "../src/capy/application/turn-stream.mjs";
@@ -283,6 +286,47 @@ test("复用线程无首帧时只报错，不走公开流", async () => {
   assert.deepEqual(log, ["send", "interrupt", "commit", "unlock"]);
 });
 
+test("复用线程普通订阅在客户端取消时唤醒未响应的 next 并非阻塞清理", async () => {
+  const f = fixture([], { reused: true });
+  const controller = new AbortController();
+  let nextStarted;
+  const started = new Promise(resolve => { nextStarted = resolve; });
+  let returned = 0;
+  let observedSignal;
+  const iterator = {
+    [Symbol.asyncIterator]() { return this; },
+    next() {
+      nextStarted();
+      return new Promise(() => {});
+    },
+    return() {
+      returned++;
+      return Promise.resolve({ done: true });
+    },
+  };
+  f.ctx.run.signal = controller.signal;
+  f.ctx.options.app.sendMessage = async () => ({ id: "receipt" });
+  f.ctx.options.streamKeepaliveMs = 0;
+  f.ctx.options.realtime = { stream({ signal }) { observedSignal = signal; return iterator; } };
+  const pending = f.stream.next();
+  let startedTimer;
+  const startedResult = await Promise.race([
+    started,
+    new Promise(resolve => { startedTimer = setTimeout(() => resolve("timeout"), 100); }),
+  ]);
+  clearTimeout(startedTimer);
+  assert.notEqual(startedResult, "timeout");
+  controller.abort();
+  const result = await Promise.race([
+    pending.then(() => "resolved", error => error),
+    new Promise(resolve => setTimeout(() => resolve("timeout"), 100)),
+  ]);
+  assert.notEqual(result, "timeout");
+  assert.equal(result?.name, "AbortError");
+  assert.equal(observedSignal.aborted, true);
+  assert.equal(returned, 1);
+});
+
 for (const direct of [true, false]) {
   test((direct ? "held 事件" : "done 前补交") + "先退订并提交工具检查点，再解锁交付", async () => {
     const calls = [{ id: "local-call", name: "opaque_probe", arguments: "{}" }];
@@ -336,6 +380,173 @@ test("整批工具回填后流报错，交付错误前已在原锁内保存中�
   assert.deepEqual(log, ["register", "recheck", "settle", "interrupt", "close", "unregister", "commit", "unlock"]);
   await stream.return();
   assert.equal(log.length, 8);
+});
+
+// 真正走一遍 POST 结束、重订阅、工具结算、缓存 GET 和原锁内的回合收尾。
+async function bufferedTurn(t, { count = 1, graceMs = 50, keepaliveMs = 0 } = {}) {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  const { stream, ctx, entry, log } = fixture([], { bridge: true, reused: true });
+  const hub = new ToolBridgeHub();
+  const source = new EventQueue();
+  const abort = new AbortController();
+  const { jamId } = entry;
+  ctx.run.signal = abort.signal;
+  t.after(() => { abort.abort(); source.close(); hub.cancel(jamId); });
+  ctx.options.realtime = { stream({ onSubscribed }) { onSubscribed(); return source; } };
+  ctx.options.streamKeepaliveMs = keepaliveMs;
+  if (graceMs !== null) ctx.options.unwrittenResultGraceMs = graceMs;
+  ctx.options.toolBridge = ctx.track.toolBridgeHub = hub;
+  hub.register(jamId, { clientTools: [tools[0].function] });
+  const deps = { invocations: hub.invocations, toolBridge: hub };
+  for (let i = 0; i < count; i++) {
+    const { response } = await routeInvocation(deps, {
+      method: "POST", path: "/v1/invocations?wait=0", headers: { "x-capy-thread": jamId }, root: ".",
+      record: { invocationId: "inv-" + i, handler: "mcp_call", params: { name: "opaque_probe" } },
+    });
+    assert.deepEqual(response.payload, { status: "running" });
+  }
+  const calls = hub.flushHeld(jamId);
+  assert.equal(calls.length, count);
+  const ids = calls.map(call => call.id);
+  const results = ids.map(toolCallId => ({ role: "tool", toolCallId, content: "ok" }));
+  const prefixHash = hashDigests(ctx.reuse.inputDigests());
+  Object.assign(entry, {
+    heldTool: true, sentCount: 1, prefixHash,
+    toolRecovery: { count, sentCount: 1, prefixHash, batchHash: hashDigests(ids.slice().sort()), rootHash: hashDigests([""]) },
+  });
+  ctx.request.messages.push({ role: "assistant", toolCalls: calls }, ...results);
+  Object.assign(ctx.reuse, {
+    declaredScope: "key", deltaMessages: results, deliveredCallIds: new Set(ids), returnBatch: { results },
+  });
+  ctx.continuation = true;
+  ctx.recheckReturn = () => log.push("recheck");
+  const get = async (index, respond) => {
+    const { response } = await routeInvocation(deps, { method: "GET", path: "/v1/invocations/inv-" + index + "?wait=0", respond });
+    assert.equal(response.payload.status, "succeeded");
+  };
+  const advance = async ms => {
+    t.mock.timers.tick(ms);
+    await new Promise(setImmediate);
+  };
+  const first = stream.next();
+  await new Promise(setImmediate);
+  const cached = [...hub.invocations.results.values()];
+  assert.equal(cached.length, count);
+  assert.ok(cached.every(result => !result.delivered && result.listeners.size === 1));
+  return { stream, entry, log, hub, source, cached, get, first, advance, abort };
+}
+
+test("全部缓存结果写回后立即解除看门狗，失败的 GET 和重复读取同一项不抵消其他项", async t => {
+  const { stream, log, source, cached, get, first, advance } = await bufferedTurn(t, { count: 2 });
+  await get(0, () => false);
+  assert.equal(cached[0].delivered, false);
+  await get(0);
+  await get(0);
+  assert.equal(cached[1].listeners.size, 1);
+  await advance(49);
+  await get(1);
+  assert.ok(cached.every(result => result.delivered && result.listeners.size === 0));
+  await advance(500);
+  source.push(text);
+  source.push(done);
+  assert.deepEqual((await first).value, text);
+  assert.deepEqual(await Array.fromAsync(stream), [done]);
+  assert.deepEqual(log, ["register", "recheck", "commit", "unlock"]);
+});
+
+test("默认 30 秒内只有心跳和 usage 且剩余一项未写回，错误帧前完成中断、提交和解锁", async t => {
+  const { stream, entry, log, hub, source, cached, get, first, advance } =
+    await bufferedTurn(t, { count: 2, graceMs: null, keepaliveMs: 15_000 });
+  await get(0);
+  source.push({ type: "usage", usage: { inputTokens: 2 } });
+  await advance(15_000);
+  assert.equal((await first).value.type, "keepalive");
+  const next = stream.next();
+  await advance(14_999);
+  assert.equal(cached[1].listeners.size, 1);
+  await advance(1);
+  const event = (await next).value;
+  assert.equal(event.type, "error");
+  assert.ok(event.error instanceof CapyError);
+  assert.equal(event.error.kind, "upstream_unavailable");
+  assert.match(event.error.message, /工具结果.*Capy 云端.*放弃等待.*文件或进程状态.*避免盲目重复执行/u);
+  assert.equal(entry.heldTool, false);
+  assert.equal(entry.toolRecovery.interrupted.attempted, false);
+  assert.equal(cached[1].listeners.size, 0);
+  assert.equal(hub.sessionOf(entry.jamId), null);
+  assert.deepEqual(log, ["register", "recheck", "interrupt", "commit", "unlock"]);
+  assert.equal((await stream.next()).done, true);
+  await get(1);
+  assert.equal(log.length, 5);
+});
+
+test("自定义宽限期到期时即使未启用心跳也能唤醒静默队列", async t => {
+  const { stream, cached, first, advance } = await bufferedTurn(t, { graceMs: 25 });
+  await advance(24);
+  assert.equal(cached[0].listeners.size, 1);
+  await advance(1);
+  assert.equal(cached[0].listeners.size, 0);
+  assert.equal((await first).value.error.kind, "upstream_unavailable");
+  assert.equal((await stream.next()).done, true);
+});
+
+for (const progress of [
+  text, { type: "final", text: "ok" }, { type: "reasoning", text: "thinking" },
+  { type: "held_tool", calls: [] }, { type: "native_tool", name: "read" }, { type: "compact" },
+]) {
+  test("缓存未取走时 " + progress.type + " 解除看门狗，继续正常消费", async t => {
+    const { stream, source, log, cached, first, advance } = await bufferedTurn(t);
+    source.push(progress);
+    await advance(1);
+    assert.equal(cached[0].listeners.size, 0);
+    await advance(100);
+    source.push(text);
+    source.push(done);
+    const output = [(await first).value, ...await Array.fromAsync(stream)];
+    assert.deepEqual(output, ["delta", "final", "reasoning"].includes(progress.type) ? [progress, text, done] : [text, done]);
+    assert.equal(log.includes("interrupt"), false);
+  });
+}
+
+test("超时事件入队后、消费前 GET 取走全部结果，忽略过期事件并正常完成", async t => {
+  const { stream, entry, hub, source, get, first, advance, log } =
+    await bufferedTurn(t, { count: 2, keepaliveMs: 10 });
+  const push = t.mock.method(hub.sessionOf(entry.jamId), "push");
+  await advance(10);
+  assert.equal((await first).value.type, "keepalive");
+  await get(0);
+  await advance(40);
+  assert.equal(push.mock.calls[0].arguments[0].type, "unwritten_result_timeout");
+  await get(1);
+  source.push(text);
+  source.push(done);
+  const output = await Array.fromAsync(stream);
+  assert.deepEqual(output.filter(e => e.type !== "keepalive"), [text, done]);
+  assert.deepEqual(log, ["register", "recheck", "commit", "unlock"]);
+});
+
+test("心跳处暂停消费时，先入队的进展优先于宽限期到期事件", async t => {
+  const { stream, source, first, advance } = await bufferedTurn(t, { keepaliveMs: 10 });
+  await advance(10);
+  assert.equal((await first).value.type, "keepalive");
+  source.push(text);
+  await advance(1);
+  await advance(50);
+  source.push(done);
+  const output = await Array.fromAsync(stream);
+  assert.deepEqual(output.filter(e => e.type !== "keepalive"), [text, done]);
+});
+
+test("宽限期内主动取消解除监听并仅清理一次", async t => {
+  const { stream, log, hub, cached, first, advance, abort } = await bufferedTurn(t);
+  const stopped = assert.rejects(first, { name: "AbortError" });
+  abort.abort();
+  await stopped;
+  assert.equal(cached[0].listeners.size, 0);
+  await advance(200);
+  assert.equal(hub.sessions.size, 0);
+  assert.equal((await stream.next()).done, true);
+  assert.deepEqual(log, ["register", "recheck", "interrupt", "commit", "unlock"]);
 });
 
 test("主轨桥接通知不计数，其他通知第六次熔断且只中断一次", async () => {

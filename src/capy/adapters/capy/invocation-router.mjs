@@ -33,16 +33,72 @@ export function recoveryDecision(deps, jamId, handler) {
   return null;
 }
 
-function responseEmitter(deps, req) {
-  let emitted;
-  const responder = req.respond ?? deps.respond;
-  const emit = (status, payload) => {
-    emitted = { status, payload };
-    if (typeof responder === "function")
-      responder(status, payload);
-    return emitted;
+function invocationWaitMs(path, method) {
+  const queryAt = path.indexOf("?");
+  if (queryAt < 0) return;
+  const query = new URLSearchParams(path.slice(queryAt + 1));
+  if (!query.has("wait") && !query.has("hold")) return;
+  const parseParam = name => {
+    const value = Number(query.get(name));
+    return Number.isFinite(value) && value >= 0 ? Math.min(value, 60_000) : 0;
   };
-  return { emit, get emitted() { return emitted; } };
+  const wait = parseParam("wait");
+  if (method === "GET" && query.has("wait")) return wait;
+  return wait || parseParam("hold");
+}
+
+// 每条流只拥有自己的响应挂载。轮询到期既不取消调用，也不释放防重占位。
+function responseEmitter(deps, req, target) {
+  let emitted, timer, detach, release;
+  let closed = false;
+  let deferred = false;
+  const responder = req.respond ?? deps.respond;
+  const close = () => {
+    closed = true;
+    clearTimeout(timer);
+    target.detach = null;
+    release?.();
+  };
+  const emit = (status, payload) => {
+    if (closed) return false;
+    close();
+    emitted = { status, payload };
+    // 无回调的直接调用只能取到路由返回前的同步响应。
+    return typeof responder === "function" ? responder(status, payload) : !deferred;
+  };
+  const attach = claim => {
+    if (closed || !claim.detach) return;
+    detach = claim.detach;
+    target.detach = () => {
+      if (closed) return;
+      close();
+      detach();
+    };
+  };
+  const poll = (waitMs, dispatch) => {
+    if (closed || !detach || waitMs === undefined) return dispatch;
+    const running = () => {
+      if (closed) return;
+      detach();
+      // written 仅追踪最终信封。后续 GET 会从调用记录重新取得同一编号。
+      target.deliveryId = undefined;
+      target.pollExpired = true;
+      try {
+        const sent = emit(200, { status: "running" });
+        sent?.catch?.(() => {});
+      } catch {} // 响应流失败不影响仍在执行的调用。
+    };
+    if (waitMs === 0) return running();
+    timer = setTimeout(running, waitMs);
+    timer.unref?.();
+    // 机器工具可以比这条流活得更久。到期或断线后不再阻塞路由，原调用仍负责缓存终态。
+    if (dispatch) return Promise.race([dispatch, new Promise(resolve => { release = resolve; })]);
+  };
+  const outcome = () => {
+    deferred = !emitted;
+    return { handled: true, deferred, response: emitted };
+  };
+  return { emit, attach, poll, outcome, get emitted() { return emitted; } };
 }
 
 function decodeInvocationId(pathname, method) {
@@ -119,7 +175,7 @@ export async function dispatchInvocation(deps, invocation, claim, target, emit) 
       });
       return;
     }
-    if (!isResponseOpen(deps, target)) {
+    if (!target?.pollExpired && !isResponseOpen(deps, target)) {
       complete(fail("MachineServer.Unavailable", "探测期间连接已断开，未启动后续操作。"));
       return;
     }
@@ -133,7 +189,7 @@ export async function dispatchInvocation(deps, invocation, claim, target, emit) 
   if (deps.toolBridge && jamId) {
     const outcome = deps.toolBridge.hold(jamId, invocation, claim);
     if (outcome?.held) {
-      if (target)
+      if (target && !target.pollExpired)
         target.deliveryId = claim.entry.deliveryId;
       return;
     }
@@ -158,7 +214,17 @@ export async function dispatchInvocation(deps, invocation, claim, target, emit) 
   complete(result);
 }
 
-export function routeMcpSync(deps, jamId, params = {}) {
+function mcpSyncScope(outerJamId, params) {
+  const jamId = String(outerJamId ?? "").trim();
+  const paramsJamId = String(params?.jamId ?? "").trim();
+  if (jamId && paramsJamId && jamId !== paramsJamId)
+    return { refusal: fail("MachineServer.Refused", "mcp_sync 的外层 jamId 与 params.jamId 不一致。") };
+  return { jamId: jamId || paramsJamId };
+}
+
+export function routeMcpSync(deps, outerJamId, params = {}) {
+  const { jamId, refusal } = mcpSyncScope(outerJamId, params);
+  if (refusal) return refusal;
   deps.toolBridge?.markMcpSyncObserved?.();
   const requested = Array.isArray(params.servers) ? params.servers : [];
   const toolInfo = jamId
@@ -195,7 +261,7 @@ export async function routeInvocation(deps, req = {}) {
   const pathname = directInvocation ? "/v1/invocations" : String(req.path ?? "");
   const method = directInvocation ? "POST" : String(req.method ?? "POST").toUpperCase();
   const target = req.target ?? {};
-  const emitter = responseEmitter(deps, req);
+  const emitter = responseEmitter(deps, req, target);
   const { emit } = emitter;
   const reply = (envelope) => emit(200, envelope);
 
@@ -209,22 +275,24 @@ export async function routeInvocation(deps, req = {}) {
   }
 
   const { invocationId, cancel } = decodeInvocationId(pathname, method);
-  const jamId = String(req.jamId ?? jamIdOf(req.headers ?? {})).trim();
+  const waitMs = invocationWaitMs(String(req.path ?? ""), method);
+  const outerJamId = String(req.jamId ?? jamIdOf(req.headers ?? {})).trim();
   const scope = deps.invocationScope ?? "";
   if (invocationId && (method === "GET" || cancel)) {
-    const found = deps.invocations.lookup(invocationId, { scope, jamId });
+    const found = deps.invocations.lookup(invocationId, { scope, jamId: outerJamId });
     if (found.conflict)
       emit(409, { error: "ambiguous invocation" });
     else if (!found.entry)
       emit(404, { error: "invocation not found" });
-    else if (!cancel)
-      target.detach = deps.invocations.wait(found.entry, reply, target).detach;
-    else if (found.entry.callId && deps.toolBridge?.fail?.(found.entry.jamId, found.entry.callId,
+    else if (!cancel) {
+      emitter.attach(deps.invocations.wait(found.entry, reply, target));
+      emitter.poll(waitMs);
+    } else if (found.entry.callId && deps.toolBridge?.fail?.(found.entry.jamId, found.entry.callId,
       "调用已取消，客户端可能仍在执行。请检查文件或进程状态，不要盲目原样重试。"))
       reply({ status: "cancelled" });
     else
       emit(409, { error: "invocation is already complete or cannot be cancelled" });
-    return { handled: true, deferred: !emitter.emitted, response: emitter.emitted };
+    return emitter.outcome();
   }
 
   if (method !== "POST") {
@@ -235,6 +303,12 @@ export async function routeInvocation(deps, req = {}) {
   const record = directInvocation ? req : paramsOf(req.record);
   const handler = String(record.handler ?? "");
   const params = paramsOf(record.params);
+  // 在查重前确定发现范围，避免不同 jam 的同名调用共用缓存。
+  const { jamId, refusal } = handler === "mcp_sync" ? mcpSyncScope(outerJamId, params) : { jamId: outerJamId };
+  if (refusal) {
+    reply(refusal);
+    return emitter.outcome();
+  }
   const invocation = {
     scope,
     jamId,
@@ -250,16 +324,18 @@ export async function routeInvocation(deps, req = {}) {
     emit(409, { error: "invocation identity conflict" });
     return { handled: true, response: emitter.emitted };
   }
-  target.detach = claim.detach;
-  if (!claim.entry)
-    return { handled: true, deferred: !emitter.emitted, response: emitter.emitted };
-  claim.entry.outputOwnerKnown = deps.outputOwnerKnown;
-  try {
-    await dispatchInvocation(deps, invocation, claim, target, emit);
-  } catch (error) {
-    deps.invocations.complete(claim.entry, fail("MachineServer.Internal", error?.message ?? String(error)));
+  emitter.attach(claim);
+  let dispatch;
+  if (claim.entry) {
+    claim.entry.outputOwnerKnown = deps.outputOwnerKnown;
+    dispatch = dispatchInvocation(deps, invocation, claim, target, emit).catch(error => {
+      deps.invocations.complete(claim.entry, fail("MachineServer.Internal", error?.message ?? String(error)));
+    });
   }
-  return { handled: true, deferred: !emitter.emitted, response: emitter.emitted };
+  // 先执行同步短路，再开始本流的等待。异步探针和机器工具运行期间同样可以返回 running。
+  const pending = emitter.poll(waitMs, dispatch);
+  if (pending) await pending;
+  return emitter.outcome();
 }
 
 export { RECOVERY_REFUSAL };

@@ -40,7 +40,7 @@ import {
 import { machineResult } from "../src/capy/adapters/capy/device-tunnel.mjs"
 import { NativeToolGuard } from "../src/capy/application/native-tool-guard.mjs"
 import { UA } from "../src/capy/adapters/capy/client-version.mjs"
-import { dataFrameChunks, encodeDataFrame } from "../src/capy/adapters/capy/device-tunnel-frame.mjs"
+import { dataFrameChunks, encodeDataFrame, TUNNEL_CONNECTION_WINDOW } from "../src/capy/adapters/capy/device-tunnel-frame.mjs"
 import { InvocationRegistry } from "../src/capy/application/invocations.mjs"
 
 class FakeWebSocket {
@@ -490,13 +490,70 @@ test("16 条并发半包合并补连接窗，各流独立累计，重复 reset �
   resetStream(ws, 2)
   resetStream(ws, 2)
   send(2, 50)
-  assert.equal(device.window.received, 7)
+  // 流 2 的迟到分片和流 3 的未确认字节一起等连接半窗，不单独发 credit。
+  assert.equal(device.window.received, 7 + 50)
   assert.equal(device.streams.has(2), false)
   assert.deepEqual(responseFrames(ws), [
     { type: "credit", streamId: 0, bytes: 1048576 },
     { type: "credit", streamId: 0, bytes: 65536 },
     { type: "credit", streamId: 1, bytes: 131072 },
     { type: "credit", streamId: 0, bytes: 19 },
+  ])
+})
+
+test("reset 后迟到的分片累计至半窗只补连接 credit，活跃流不会重复归还", async t => {
+  const { device, connect } = tunnelReplay(t)
+  const ws = await connect()
+  const half = TUNNEL_CONNECTION_WINDOW / 2
+  ws.message('{"type":"open","streamId":1}')
+  ws.message(encodeDataFrame(1, Buffer.alloc(7)))
+  for (const [i, chunk] of dataFrameChunks(Buffer.alloc(half - 7 - 1)).entries()) {
+    const id = i + 2
+    ws.message(JSON.stringify({ type: "open", streamId: id }))
+    resetStream(ws, id)
+    ws.message(encodeDataFrame(id, chunk))
+  }
+  ws.message(encodeDataFrame(999, Buffer.alloc(1))) // 未知流不计入窗口。
+  ws.message(encodeDataFrame(2, Buffer.alloc(0)))
+  assert.equal(device.window.received, half - 1)
+  assert.equal(ws.sent.length, 0)
+  ws.message(encodeDataFrame(2, Buffer.alloc(1)))
+  assert.equal(device.window.received, 0)
+  assert.equal(device.streams.size, 1)
+  assert.equal(device.streams.get(1).received, 7)
+  resetStream(ws, 1)
+  assert.equal(device.window.received, 0)
+  assert.deepEqual(responseFrames(ws), [{ type: "credit", streamId: 0, bytes: half }])
+})
+
+test("reset 后空帧不补窗，小分片跨过连接半窗后活跃流只归还新增的连接额度", async t => {
+  const { device, connect } = tunnelReplay(t)
+  const ws = await connect()
+  const send = (id, bytes) => ws.message(encodeDataFrame(id, Buffer.alloc(bytes)))
+  const half = TUNNEL_CONNECTION_WINDOW / 2
+  for (let id = 1; id <= 16; id++) {
+    ws.message(JSON.stringify({ type: "open", streamId: id }))
+    if (id < 16) send(id, 65536)
+  }
+  resetStream(ws, 16)
+  send(16, 0)
+  send(16, 3)
+  for (let i = 0; i < 15; i++) send(16, 4096)
+  assert.equal(device.window.received, half - 4096 + 3)
+  assert.equal(ws.sent.length, 0)
+  send(16, 4096)
+  send(16, 0)
+  assert.equal(ws.readyState, 1)
+  assert.equal(device.window.received, 0)
+  assert.deepEqual(responseFrames(ws), [{ type: "credit", streamId: 0, bytes: half + 3 }])
+
+  // 流 1 的前 65536 字节已随连接批次归还，流 16 的新尾包应留给下一批。
+  send(16, 7)
+  send(1, 65536)
+  assert.equal(device.window.received, 7)
+  assert.deepEqual(responseFrames(ws).slice(1), [
+    { type: "credit", streamId: 0, bytes: 65536 },
+    { type: "credit", streamId: 1, bytes: 131072 },
   ])
 })
 

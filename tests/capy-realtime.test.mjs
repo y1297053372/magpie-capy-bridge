@@ -193,6 +193,44 @@ test("RealtimeClient：message_user final 补齐文本且不与 text-delta 重�
   assert.equal((await dedup.next()).done, true)
 })
 
+for (const [status, nativeTool] of [[undefined, false], ["", false], [null, false], ["running", false], [undefined, true]]) {
+  const label = status === undefined ? "缺少状态" : "status=" + JSON.stringify(status)
+  test("RealtimeClient：settled 后 run-end " + label + " 保留原定" + (nativeTool ? "工具" : "") + "结算时间", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] })
+    const client = new RealtimeClient({ WebSocketImpl: FakeWebSocket, settleMs: 20, nativeToolSettleMs: 50 })
+    const stream = client.stream({ jamId: "settle" })
+    const first = stream.next()
+    const ws = FakeWebSocket.instances.at(-1)
+    ws.open()
+    if (nativeTool)
+      ws.message(delta("settle", { type: "llm-event", event: { type: "tool-input-start", name: "execute" } }))
+    ws.message(delta("settle", { type: "turn-end", outcome: "settled" }))
+    t.mock.timers.tick(7)
+    ws.message(delta("settle", { type: "run-end", status }))
+    t.mock.timers.tick((nativeTool ? 50 : 20) - 8)
+    assert.equal(ws.readyState, 1)
+    t.mock.timers.tick(1)
+    assert.equal(ws.readyState, 3)
+    assert.deepEqual(await first, { value: { type: "done" }, done: false })
+    assert.equal((await stream.next()).done, true)
+  })
+}
+
+test("RealtimeClient：run-end completed 和 error 立即结束已排定结算的流", async () => {
+  for (const [status, type] of [["completed", "done"], ["error", "failed"]]) {
+    const client = new RealtimeClient({ WebSocketImpl: FakeWebSocket })
+    const stream = client.stream({ jamId: "terminal" })
+    const first = stream.next()
+    const ws = FakeWebSocket.instances.at(-1)
+    ws.open()
+    ws.message(delta("terminal", { type: "turn-end", outcome: "settled" }))
+    ws.message(delta("terminal", { type: "run-end", status }))
+    assert.equal(ws.readyState, 3)
+    assert.deepEqual(await first, { value: { type }, done: false })
+    assert.equal((await stream.next()).done, true)
+  }
+})
+
 test("RealtimeClient：settled 后新一轮已开始，断开不能沿用前一轮的完成状态", async () => {
   FakeWebSocket.instances = []
   const client = new RealtimeClient({ WebSocketImpl: FakeWebSocket })

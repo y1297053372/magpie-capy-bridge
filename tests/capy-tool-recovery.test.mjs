@@ -467,6 +467,24 @@ test("recoverStaleHeldTool 非挂起、仍有待办或映射已被替换时不�
   assert.equal(entry.dropped, undefined);
 });
 
+test("recoverStaleHeldTool 发现隧道预留时不拆桥，支持调用方核对和桥内回退", () => {
+  const entry = { jamId: "jam", heldTool: true };
+  const dropped = [];
+  const options = {
+    conversations: { dropIfCurrent: () => { dropped.push(true); return true; } },
+    toolBridge: {
+      hasPending: () => false,
+      invocations: { hasPendingForJam: jamId => jamId === "jam" },
+      failAll() {}, closeSession() {}, unregister() {},
+    },
+  };
+  assert.equal(recoverStaleHeldTool(options, "key", entry), false);
+  assert.equal(recoverStaleHeldTool(options, "key", entry, () => true), false);
+  assert.deepEqual(dropped, []);
+  assert.equal(recoverStaleHeldTool(options, "key", entry, () => false), true);
+  assert.deepEqual(dropped, [true]);
+});
+
 test("recoveryInput 宿主换代模式接受未超时核对点与记忆换位，但拒绝纯上下文提醒尾", () => {
   const { prefix, messages, point, entry } = conflict();
   entry.toolRecovery = { ...point, timedOut: false };

@@ -398,16 +398,15 @@ export class RealtimeClient {
         return;
       }
       if (type === "run-end") {
-        clearSettle();
-        const status = typeof delta.status === "string" ? delta.status : "";
-        if (status === "failed") {
+        // status 可省略，只有明确终态才能取消 turn-end 已排定的结算。
+        const status = delta.status;
+        if (status === "failed" || status === "error") {
+          clearSettle();
           push({ type: "failed" });
           finish();
-          return;
-        }
-        if (status === "done" || status === "idle") {
+        } else if (status === "done" || status === "idle" || status === "completed") {
+          clearSettle();
           finishRun();
-          return;
         }
         return;
       }

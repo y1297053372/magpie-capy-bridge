@@ -33,14 +33,22 @@ const REQUEST_BODY_LIMIT_TEXT = `${REQUEST_BODY_LIMIT_MB}MB`
 export async function readBodyText(input, init = {}, {
   maxBodyBytes = MAX_REQUEST_BODY_BYTES,
   limitText = maxBodyBytes === MAX_REQUEST_BODY_BYTES ? REQUEST_BODY_LIMIT_TEXT : maxBodyBytes + " 字节",
+  signal = init.signal ?? (input instanceof Request ? input.signal : undefined),
 } = {}) {
+  const abortError = () => new DOMException("Aborted", "AbortError")
+  const throwIfAborted = () => {
+    if (signal?.aborted) throw abortError()
+  }
   const tooLarge = () => new CapyError("invalid_request", `请求体超过 ${limitText} 上限`, { status: 413 })
+  throwIfAborted()
   if (typeof init.body === "string") {
     if (Buffer.byteLength(init.body) > maxBodyBytes) throw tooLarge()
+    throwIfAborted()
     return init.body
   }
   if (init.body instanceof Uint8Array) {
     if (init.body.byteLength > maxBodyBytes) throw tooLarge()
+    throwIfAborted()
     return new TextDecoder("utf-8", { fatal: true }).decode(init.body)
   }
   const stream = init.body
@@ -52,24 +60,47 @@ export async function readBodyText(input, init = {}, {
   const reader = stream.getReader()
   const chunks = []
   let total = 0
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    if (!value) continue
-    total += value.byteLength
-    if (total > maxBodyBytes) {
-      await reader.cancel().catch(() => undefined)
-      throw tooLarge()
+  let cancelPromise
+  const cancelReader = () => {
+    cancelPromise ??= reader.cancel().catch(() => undefined)
+    return cancelPromise
+  }
+  let rejectAbort
+  const aborted = signal ? new Promise((_, reject) => { rejectAbort = reject }) : null
+  const onAbort = () => {
+    void cancelReader()
+    rejectAbort?.(abortError())
+  }
+  signal?.addEventListener("abort", onAbort, { once: true })
+  try {
+    throwIfAborted()
+    for (;;) {
+      const next = reader.read()
+      if (aborted) next.catch(() => undefined)
+      const { done, value } = await (aborted ? Promise.race([next, aborted]) : next)
+      if (done) break
+      if (!value) continue
+      total += value.byteLength
+      if (total > maxBodyBytes) {
+        await cancelReader()
+        throw tooLarge()
+      }
+      chunks.push(value)
     }
-    chunks.push(value)
+    throwIfAborted()
+    const merged = new Uint8Array(total)
+    let offset = 0
+    for (const chunk of chunks) {
+      merged.set(chunk, offset)
+      offset += chunk.byteLength
+    }
+    throwIfAborted()
+    return new TextDecoder("utf-8", { fatal: true }).decode(merged)
+  } finally {
+    signal?.removeEventListener("abort", onAbort)
+    void cancelPromise
+    try { reader.releaseLock() } catch {}
   }
-  const merged = new Uint8Array(total)
-  let offset = 0
-  for (const chunk of chunks) {
-    merged.set(chunk, offset)
-    offset += chunk.byteLength
-  }
-  return new TextDecoder("utf-8", { fatal: true }).decode(merged)
 }
 
 export async function readJsonBody(input, init, limits) {
@@ -438,8 +469,8 @@ async function handleCompletion(deps, { session, input, init, route, signal, isR
 export function createGatewayFetch(deps) {
   const { getAuth, modelsFor, providerId, maxBodyBytes, limitText } = deps
   return async function fetch(input, init = {}) {
-    const fresh = await getAuth()
     try {
+      const fresh = await getAuth()
       const session = sessionOfAuth(fresh)
       const request = input instanceof Request ? input : null
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : request?.url ?? ""
@@ -459,8 +490,9 @@ export function createGatewayFetch(deps) {
 
       let body
       try {
-        body = await readJsonBody(input, init, { maxBodyBytes, limitText })
+        body = await readJsonBody(input, init, { maxBodyBytes, limitText, signal })
       } catch (error) {
+        if (error?.name === "AbortError") throw error
         if (error instanceof CapyError) throw error
         throw new CapyError("invalid_request", "请求体不是合法 JSON")
       }

@@ -20,6 +20,32 @@ import { resolveAdsResumeConfig } from "./ads-resume.mjs";
 export { latestToolReturn, recoverStaleHeldTool };
 
 const ATTACHMENTS_READY = Symbol("attachments-ready");
+const DEFAULT_TIMEOUT_INTERRUPT_MS = 5000;
+
+function timeoutSignal(timeoutMs) {
+  if (typeof AbortSignal.timeout === "function")
+    return { signal: AbortSignal.timeout(timeoutMs), dispose() {} };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new DOMException("Timed out", "TimeoutError")), timeoutMs);
+  timer.unref?.();
+  return { signal: controller.signal, dispose: () => clearTimeout(timer) };
+}
+
+function untilAbort(pending, signal) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (callback, value) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", onAbort);
+      callback(value);
+    };
+    const onAbort = () => finish(reject, new DOMException("Aborted", "AbortError"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) onAbort();
+    Promise.resolve(pending).then(value => finish(resolve, value), error => finish(reject, error));
+  });
+}
 
 async function prepareTransition({ options, session, request, run, withJwt, release, track, reuse }) {
   const { bridgeClientRoot, promptInstruction } = track;
@@ -217,10 +243,17 @@ export class ChatUseCase {
     return context;
   }
   async interruptJamForTimeout(session, jamId) {
+    const configured = Number(this.options.timeoutInterruptMs);
+    const timeoutMs = Number.isFinite(configured) && configured > 0
+      ? Math.floor(configured) : DEFAULT_TIMEOUT_INTERRUPT_MS;
+    const timeout = timeoutSignal(timeoutMs);
     try {
-      await this.withFreshJwt(session, undefined, jwt =>
-        this.options.app.interruptJam(jwt, session.orgId, jamId, undefined, session.clientId));
+      await untilAbort(this.withFreshJwt(session, timeout.signal, jwt =>
+        this.options.app.interruptJam(jwt, session.orgId, jamId, timeout.signal, session.clientId)), timeout.signal);
     } catch {}
+    finally {
+      timeout.dispose();
+    }
   }
   // 入口先等首次上传确认再返回 SSE 响应。只在这里消费准备标记，不等首个模型事件。
   async openAttachmentStream(session, request, run) {

@@ -571,7 +571,8 @@ export class ToolBridgeHub {
     }
     this.pendingByCall.delete(pending.callId);
     this.delivery("settled", { call: pending.deliveryId, elapsedMs: Math.max(0, this.now() - pending.createdAt) });
-    this.invocations.complete(pending, ok(result));
+    if (this.invocations.complete(pending, ok(result)) && !pending.completion.accepted)
+      this.delivery("buffered", { call: pending.deliveryId });
   }
   waitForInvocation(invocationId, respond, owner) {
     const { entry, conflict } = this.invocations.lookup(invocationId, owner);
