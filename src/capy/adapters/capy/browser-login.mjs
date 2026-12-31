@@ -166,7 +166,7 @@ export function resolveDefaultChromiumBrowser(deps = {}) {
         continue;
       for (const name of binaries) {
         for (const dir of pathDirs) {
-          const file = path.join(dir, name);
+          const file = path.posix.join(dir, name);
           if (existsFn(file))
             return file;
         }
@@ -196,7 +196,7 @@ export function findBrowser(deps = {}) {
     ].filter((value) => Boolean(value));
     for (const root of roots) {
       for (const parts of WIN_BROWSERS)
-        candidates.push(path.join(root, ...parts));
+        candidates.push(path.win32.join(root, ...parts));
     }
   } else if (platform === "darwin") {
     candidates.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge", "/Applications/Chromium.app/Contents/MacOS/Chromium", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser", "/Applications/Vivaldi.app/Contents/MacOS/Vivaldi");
@@ -204,7 +204,7 @@ export function findBrowser(deps = {}) {
     const pathDirs = String(env.PATH ?? "").split(":");
     for (const name of ["google-chrome", "chromium", "chromium-browser", "microsoft-edge", "brave-browser", "vivaldi"]) {
       for (const dir of pathDirs) {
-        const file = path.join(dir, name);
+        const file = path.posix.join(dir, name);
         if (existsFn(file))
           candidates.push(file);
       }
