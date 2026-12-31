@@ -127,14 +127,15 @@ test("Token 旧版文案兼容，传入目录后单位只显示一次，设备�
   assert.deepEqual(withDeviceWindow(error, { connected: false }), error);
 });
 
-test("市场卡片前 60 字同时说明 Agent、免费模型工具桥接和 bridge 配置", () => {
+test("市场卡片前 60 字同时说明原生隧道占位 MCP 工具桥、跨端压缩、Agent 与配置提醒", () => {
   const packageJson = JSON.parse(fs.readFileSync(fileURLToPath(new URL("../package.json", import.meta.url)), "utf8"));
   const registry = JSON.parse(fs.readFileSync(fileURLToPath(new URL("../registry-entry.json", import.meta.url)), "utf8"));
   for (const text of [packageJson.description, registry.summary.zh]) {
     const head = text.slice(0, 58);
-    for (const phrase of ["CapyBridge", "Magpie", "Agent", "免费模型", "工具", "MCP", "bridge", "压缩阈值"])
+    for (const phrase of ["CapyBridge", "原生隧道", "占位MCP", "工具", "跨端压缩", "Agent", "免费模型", "bridge", "压缩阈值"])
       assert.ok(head.includes(phrase), `${phrase}: ${head}`);
-    assert.match(head, /登录需配bridge MCP.*压缩阈值/u);
+    assert.match(head, /配bridge MCP.*压缩阈值/u);
+    assert.ok(text.includes("Magpie") && text.includes("SQLite"));
   }
 });
 

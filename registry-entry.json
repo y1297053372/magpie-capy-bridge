@@ -5,7 +5,7 @@
     "capy"
   ],
   "summary": {
-    "en": "CapyBridge: Magpie bridge for any Agent, with free models and tools. After login, add placeholder MCP (bridge) and raise Compact at. Supports cross-client compaction and SQLite.",
-    "zh": "CapyBridge：Magpie接入免费模型和工具，适配各Agent。登录需配bridge MCP，调高压缩阈值。支持跨端压缩与SQLite持久化。"
+    "en": "CapyBridge: Native device tunnel + placeholder MCP tool bridge & cross-client compaction for any Agent on Magpie. Add bridge MCP and raise Compact at. Supports SQLite.",
+    "zh": "CapyBridge：原生隧道+占位MCP工具桥，跨端压缩通配Agent免费模型。配bridge MCP调高压缩阈值，适配Magpie与SQLite。"
   }
 }
