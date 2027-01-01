@@ -129,7 +129,7 @@ export function transferCase(relay, id = "one", trial) {
       if (trial?.reload) {
         // 独立实例从同一份版本 1 快照取得原支，不重新绑定或刷新引用。
         const registry = new ConversationRegistry({ store: trial.store });
-        const entry = registry.getResponse("old");
+        const entry = registry.getResponse(trial.sourceResponseId ?? "old");
         assert.ok(entry);
         return { input: { registry, scope, source: { ...entry } }, entry };
       }

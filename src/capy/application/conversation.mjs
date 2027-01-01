@@ -1,4 +1,5 @@
 import { isDeepStrictEqual as same } from "node:util";
+import { advanceHead, matchesHead, responseRecord, storedHead } from "./response-lineage.mjs";
 import { textOfContent } from "../domain/chat.mjs";
 import {
   advanceRewindPoints, ambiguousHistoryChange, clean, digest, findPrefixMismatch, hashDigests,
@@ -31,7 +32,7 @@ export function derivedSeed(messages) {
 }
 
 export function hasConversationId(conversation = {}) {
-  return Boolean(clean(conversation.sessionId) || clean(conversation.subagentId) || clean(conversation.conversationId));
+  return Boolean(clean(conversation.sessionId) || clean(conversation.subagentId) || clean(conversation.parentSubagentId) || clean(conversation.conversationId));
 }
 
 export function conversationKeyOf({ accountKey, orgId, modelId, targetKey, conversation = {}, messages = [], allowShort = false, clientWorkDir }) {
@@ -59,7 +60,8 @@ export function conversationKeyOf({ accountKey, orgId, modelId, targetKey, conve
     parts.push(`parent:${parentSubagentId}`);
   if (conversationId)
     parts.push(`conv:${conversationId}`);
-  if (!sessionId && !subagentId && !conversationId) {
+  if (conversation.identityHash) parts.push(`identity:${conversation.identityHash}`);
+  if (!sessionId && !subagentId && !parentSubagentId && !conversationId) {
     const seed = derivedSeed(messages);
     if (!seed)
       return "";
@@ -91,7 +93,7 @@ export function derivedHistory(scope, messages, messageDigests = messageDigestsO
     if (prior.count === count) return messages.length;
     const start = positions[prior.count];
     // held 工具的归属由挂起 call ID 校验，客户端可合法改写工具卡片。
-    if (!entry.heldTool && (!entry.replyHash || replyDigest(messages[start]) !== entry.replyHash)) return -1;
+    if (!entry.heldTool && !entry.toolRecovery?.interrupted && (!entry.replyHash || replyDigest(messages[start]) !== entry.replyHash)) return -1;
     return start;
   }
   return { snapshot: { scope, count, hash }, offset };
@@ -159,6 +161,7 @@ function normalizeEntry(raw, accountKey, now, ttlMs) {
     key,
     jamId,
     accountKey: owner,
+    ...storedHead(raw),
     orgId,
     modelId: clean(raw.modelId),
     targetKey: clean(raw.targetKey),
@@ -171,6 +174,8 @@ function normalizeEntry(raw, accountKey, now, ttlMs) {
     ...raw.toolRecovery ? { toolRecovery: toolRecovery ?? { invalid: true } } : {},
     ...raw.recoveryAttempt ? { recoveryAttempt: validDigest(raw.recoveryAttempt) ? raw.recoveryAttempt : true } : {},
     ...raw.recoveryRootHash ? { recoveryRootHash: validDigest(raw.recoveryRootHash) ? raw.recoveryRootHash : "invalid" } : {},
+    ...validDigest(raw.isolationScope) ? { isolationScope: raw.isolationScope } : {},
+    ...validDigest(raw.lastBatchRoot) ? { lastBatchRoot: raw.lastBatchRoot } : {},
     ...validDigest(raw.forkOf) ? { forkOf: raw.forkOf } : {},
     ...validDigest(raw.previousPrefixHash) ? { previousPrefixHash: raw.previousPrefixHash } : {},
     ...validDigest(raw.replyHash) ? { replyHash: raw.replyHash } : {},
@@ -194,6 +199,7 @@ function normalizeEntry(raw, accountKey, now, ttlMs) {
 function storedEntry(entry) {
   return {
     key: entry.key,
+    ...storedHead(entry),
     jamId: entry.jamId,
     accountKey: entry.accountKey,
     orgId: entry.orgId,
@@ -208,6 +214,8 @@ function storedEntry(entry) {
     ...entry.toolRecovery ? { toolRecovery: entry.toolRecovery } : {},
     ...entry.recoveryAttempt ? { recoveryAttempt: entry.recoveryAttempt } : {},
     ...entry.recoveryRootHash ? { recoveryRootHash: entry.recoveryRootHash } : {},
+    ...entry.isolationScope ? { isolationScope: entry.isolationScope } : {},
+    ...entry.lastBatchRoot ? { lastBatchRoot: entry.lastBatchRoot } : {},
     ...entry.forkOf ? { forkOf: entry.forkOf } : {},
     ...validDigest(entry.previousPrefixHash) ? { previousPrefixHash: entry.previousPrefixHash } : {},
     ...validDigest(entry.replyHash) ? { replyHash: entry.replyHash } : {},
@@ -233,6 +241,7 @@ export class ConversationRegistry {
   loadedRows = new WeakMap();
   persistedHeld = new WeakSet();
   offerBridges = new WeakMap();
+  isolatedJams = new Map();
   responses = new Map;
   ttlMs;
   max;
@@ -320,7 +329,7 @@ export class ConversationRegistry {
           dirtyAccounts.add(accountKey);
           continue;
         }
-        this.responses.set(responseId, { entry, lastUsed });
+        this.responses.set(responseId, responseRecord(entry, lastUsed, raw.node ?? {}));
       }
     }
     for (const entry of this.entries.values()) {
@@ -354,7 +363,7 @@ export class ConversationRegistry {
       const entry = record?.entry;
       if (!entry || entry.dropped || entry.accountKey !== owner)
         continue;
-      responses.push({ responseId, entryKey: entry.key, lastUsed: record.lastUsed });
+      responses.push({ responseId, entryKey: entry.key, lastUsed: record.lastUsed, ...record.node ? { node: record.node } : {} });
     }
     try {
       if (this.store.commit) {
@@ -542,6 +551,7 @@ export class ConversationRegistry {
         return false;
       if (old) {
         if (old.jamId !== next.jamId || old.forkOf !== next.forkOf || next.generation < (old.generation ?? 0)
+          || (next.revision ?? 0) < (old.revision ?? 0)
           || old.recoveryAttempt || old.toolRecovery?.interrupted || old.toolRecovery?.timedOut) return false;
       } else {
         if (this.hasJam(next.jamId) || added.has(next.jamId) || base.entries.some(row => row.key === raw.key)) return false;
@@ -557,7 +567,7 @@ export class ConversationRegistry {
     for (const [id, record] of this.responses) {
       if (!member(record.entry)) continue;
       const ref = refs.get(id);
-      if (!ref || ref.entryKey !== record.entry.key || ref.lastUsed !== record.lastUsed) return false;
+      if (!ref || ref.entryKey !== record.entry.key || ref.lastUsed !== record.lastUsed || !same(ref.node, record.node)) return false;
     }
     const additions = [];
     const ids = new Set();
@@ -593,7 +603,7 @@ export class ConversationRegistry {
       if (replacement) record.entry = replacement.next;
     }
     for (const ref of additions)
-      this.responses.set(ref.responseId, { entry: changed.get(ref.entryKey).next, lastUsed: ref.lastUsed });
+      this.responses.set(ref.responseId, responseRecord(changed.get(ref.entryKey).next, ref.lastUsed, ref.node ?? {}));
     this.savedAccounts.set(owner, saved);
     return true;
   }
@@ -625,10 +635,20 @@ export class ConversationRegistry {
   }
 
   // 与会话共用锁内比较和原子替换。只改当前批次的标记，不释放持锁者或刷新 TTL。
+  markBatchState(entry, point, state) {
+    if (this.entries.get(entry.key) !== entry || entry.dropped || !entry.heldTool
+      || entry.toolRecovery !== point || !point?.batchId || entry.recoveryAttempt || point.state !== "offered") return false;
+    point.state = state;
+    if (this.persistAccount(entry.accountKey, entry.key) !== false) return true;
+    point.state = "offered";
+    return false;
+  }
+
   markToolTimeout(entry, checkpoint) {
     if (this.entries.get(entry.key) !== entry || entry.dropped || !entry.heldTool
-      || entry.toolRecovery !== checkpoint || entry.recoveryAttempt) return;
-    entry.toolRecovery = { ...checkpoint, timedOut: true };
+      || entry.toolRecovery !== checkpoint || entry.recoveryAttempt
+      || (checkpoint?.batchId && checkpoint.state !== "offered")) return;
+    entry.toolRecovery = { ...checkpoint, timedOut: true, ...checkpoint.batchId ? { state: "timed_out" } : {} };
     if (this.persistAccount(entry.accountKey, entry.key) === false) entry.toolRecovery = checkpoint;
     else this.persistedHeld.delete(entry);
   }
@@ -647,9 +667,9 @@ export class ConversationRegistry {
   commitInterruptedTurn(entry, patch, responseId) {
     if (this.entries.get(entry.key) !== entry || entry.dropped || !entry.toolRecovery?.interrupted?.attempted
       || (responseId && (this.responses.has(responseId) || this.responses.size >= this.max))) return false;
-    const next = { ...entry, ...patch, lastUsed: this.now() };
+    const next = advanceHead({ ...entry, ...patch, lastUsed: this.now() }, entry.revision);
     this.entries.set(entry.key, next);
-    if (responseId) this.responses.set(responseId, { entry, lastUsed: next.lastUsed });
+    if (responseId) this.responses.set(responseId, responseRecord(entry, next.lastUsed, next));
     let saved = false;
     try {
       saved = this.persistAccount(entry.accountKey, entry.key) !== false;
@@ -681,10 +701,17 @@ export class ConversationRegistry {
     return false;
   }
 
+  // 首轮在提交前即可能注销桥。未能绑定的候选也按本实例的 TTL 和容量保留保护。
+  protectIsolatedJam(jamId) {
+    this.isolatedJams.set(digest(jamId), this.now());
+    while (this.isolatedJams.size > this.max) this.isolatedJams.delete(this.isolatedJams.keys().next().value);
+  }
+
   // 候选创建或收尾结果不明时，迟到的设备调用不能因桥上下文已释放而落到本机执行。
   isRecoveryJam(jamId) {
     if (!jamId) return false;
     const id = digest(jamId);
+    if (this.isolatedJams.has(id) && this.now() - this.isolatedJams.get(id) <= this.ttlMs) return true;
     for (const entry of this.entries.values())
       if (entry.recoveryAttempt === id
         || ((entry.recoveryRootHash || entry.toolRecovery?.interrupted) && entry.jamId === jamId)) return true;
@@ -756,7 +783,7 @@ export class ConversationRegistry {
 
   claim(key, entry) {
     // bindIfCurrent 会在调用者收尾之前清除 busy，同一个 entry 可能已被下一轮重新取得。
-    const { jamId, generation } = entry;
+    const { jamId, generation, revision } = entry;
     const release = () => {
       if (this.holders.get(entry) !== release)
         return;
@@ -766,7 +793,7 @@ export class ConversationRegistry {
     this.holders.set(entry, release);
     const isCurrent = () => this.holders.get(entry) === release
       && this.entries.get(key) === entry && entry.busy && !entry.dropped
-      && entry.jamId === jamId && entry.generation === generation;
+      && entry.jamId === jamId && entry.generation === generation && entry.revision === revision;
     return { entry, busy: false, isCurrent, release };
   }
 
@@ -779,7 +806,7 @@ export class ConversationRegistry {
     }
   }
 
-  bind(key, patch) {
+  bind(key, patch, advance = true) {
     const previous = this.entries.get(key);
     const affected = new Set();
     if (previous) {
@@ -797,6 +824,7 @@ export class ConversationRegistry {
       ...patch,
       ...patch?.heldTool === true ? { ownerPid: this.pid, hostClosed: undefined } : { ownerPid: undefined, hostClosed: undefined },
     };
+    if (advance) advanceHead(entry, previous?.revision);
     this.entries.set(key, entry);
     for (const accountKey of this.trim())
       affected.add(accountKey);
@@ -806,18 +834,19 @@ export class ConversationRegistry {
     return entry;
   }
 
-  bindIfCurrent(key, entry, patch) {
+  bindIfCurrent(key, entry, patch, advance = true) {
     if (!entry || this.entries.get(key) !== entry)
       return false;
     const previousAccountKey = entry.accountKey;
     if (!this.matchesDisk(previousAccountKey || patch.accountKey, key, undefined, null)) return false;
-    Object.assign(entry, patch, {
+    const next = { ...entry, ...patch,
       busy: false, dropped: false, lastUsed: this.now(),
       ...patch?.heldTool === true ? { ownerPid: this.pid, hostClosed: undefined } : { ownerPid: undefined, hostClosed: undefined },
-    });
+    };
+    if (!next.generation) next.generation = this.nextGeneration++;
+    if (advance) advanceHead(next, entry.revision);
+    Object.assign(entry, next);
     this.persistedHeld.delete(entry);
-    if (!entry.generation)
-      entry.generation = this.nextGeneration++;
     const affected = new Set();
     if (previousAccountKey)
       affected.add(previousAccountKey);
@@ -832,19 +861,19 @@ export class ConversationRegistry {
       return false;
     // 响应引用是单向归属。候选提交不能覆盖其他线程已经持有的引用，
     // 也不能把同一引用从父线程静默改指新分支。
-    if (responseId && this.responses.has(responseId)
-      && (fork || this.responses.get(responseId)?.entry !== entry))
+    if (responseId && this.responses.has(responseId))
       return false;
     if (this.hasJam(jamId))
       return false;
     // 轮换替换旧映射，用户回退则保留两支及各自的引用。两种提交都只写一次快照。
-    const nextKey = fork ? digest(`${key}\0fork\0${patch.sentHistory.hash}`) : key;
+    const nextKey = fork ? digest(`${key}\0fork\0${patch.sentHistory?.hash ?? patch.prefixHash}`) : key;
     if (fork && this.entries.has(nextKey)) return false;
     const current = {
       ...entry, ...patch, jamId, busy: false, dropped: false, lastUsed: this.now(), generation: this.nextGeneration++,
       ...patch?.heldTool === true ? { ownerPid: this.pid, hostClosed: undefined } : { ownerPid: undefined, hostClosed: undefined },
       ...fork ? { key: nextKey, forkOf: entry.forkOf ?? digest(key) } : {},
     };
+    advanceHead(current, entry.revision);
     const previousResponses = this.responses;
     const responses = new Map();
     for (const [id, record] of previousResponses) {
@@ -852,7 +881,7 @@ export class ConversationRegistry {
         responses.set(id, record);
     }
     if (responseId)
-      responses.set(responseId, { entry: current, lastUsed: current.lastUsed });
+      responses.set(responseId, responseRecord(current, current.lastUsed));
     this.entries.set(nextKey, current);
     this.responses = responses;
     let saved = false;
@@ -913,14 +942,19 @@ export class ConversationRegistry {
   bindResponse(responseId, entry) {
     if (!responseId || !entry || entry.dropped || !this.matchesDisk(entry.accountKey, entry.key, undefined, null))
       return;
-    this.responses.delete(responseId);
-    this.responses.set(responseId, { entry, lastUsed: this.now() });
+    if (this.responses.has(responseId) || this.entries.get(entry.key) !== entry) return;
+    this.responses.set(responseId, responseRecord(entry, this.now()));
     const affected = this.trim();
     if (entry.accountKey)
       affected.add(entry.accountKey);
     this.persistAccounts(affected);
   }
 
+  isCurrentResponse(responseId, entry, conversation) {
+    return Boolean(entry && this.entries.get(entry.key) === entry) && matchesHead(this.responses.get(responseId), entry, responseId, conversation);
+  }
+
+  // 只读查询也用于查看祖先所属线程。续聊和回填必须另外核对不可变节点。
   getResponse(responseId, scope) {
     this.sweep();
     const record = this.responses.get(responseId);

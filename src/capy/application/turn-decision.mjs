@@ -1,6 +1,6 @@
 import { phaseOfEntry, THREAD_PHASE } from "../domain/thread-fsm.mjs";
 import { findPrefixMismatch, hashDigests, replyDigest, shiftedHistoryOffset } from "./conversation.mjs";
-import { isSnapshotOnly, isSystemRole, isTurnUpdate } from "./turn-projection.mjs";
+import { isPassiveUser, isSnapshotOnly, isSystemRole, isTurnUpdate } from "./turn-projection.mjs";
 
 const STALE_PROBE_MS = 300_000;
 
@@ -93,7 +93,8 @@ export function decideTurn(entry, input) {
   if (state.phase === THREAD_PHASE.RETIRED) return reject("retired");
   if (!entry?.jamId) {
     if (toolReturn) return reject("unconfirmed_tool");
-    if (history && isContextOnly(messages, 0, isTurnUpdate)) return reject("snapshot_only");
+    if ((history && isContextOnly(messages, 0, isTurnUpdate)) || isContextOnly(messages, 0, isPassiveUser))
+      return reject("snapshot_only");
     return { action: "create", start: 0, probe: "none" };
   }
   const prefix = prefixOf(entry, state, input);

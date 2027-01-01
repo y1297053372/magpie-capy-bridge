@@ -36,11 +36,12 @@ export function beginThreadTransition({
     if (kind === "recovered" && (result.heldTool || source.recoveryAttempt !== hashDigests([jamId]))) return;
     const patch = {
       ...result,
+      ...source.lastBatchRoot ? { lastBatchRoot: undefined } : {},
       lastRotationAt: fork ? undefined : options.clock.now(), rotationAwaitingLow: !fork,
       ...kind === "recovered" ? { recoveryRootHash: hashDigests([clientRoot]), recoveryAttempt: undefined } : {},
       derived, previousPrefixHash: derived || fork ? undefined : source.prefixHash,
       sentCount: messages.length, prefixHash: hashDigests(digests), msgDigests: digests,
-      sentHistory: derived ? undefined : sentHistoryOf(messages, digests, clientRoot),
+      sentHistory: derived && !result.toolRecovery?.batchId ? undefined : sentHistoryOf(messages, digests, clientRoot),
       rewindPoints: kind === "rewind" ? [
         ...verifiedPoints(source).filter(p => p.count < rewind.point.count),
         { ...rewind.point, question: rewind.question },

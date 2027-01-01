@@ -1,18 +1,19 @@
+import { digest } from "./history-digest.mjs";
+import { ownsBatch } from "./response-lineage.mjs";
 import { textOfContent } from "../domain/chat.mjs";
 import { CapyError, unconfirmedToolResult } from "../domain/errors.mjs";
 import { hashDigests, memoryPrefix, replyDigest, shiftedHistoryOffset } from "./conversation.mjs";
-import { classifyMessage, isSnapshotOnly, isSystemRole, isToolImageEcho, isTurnUpdate, standaloneClock } from "./turn-projection.mjs";
+import { classifyMessage, inspectMessage, isBackgroundNotice, isPassiveUser, isSnapshotOnly, isSystemRole, isToolContext, isToolImageEcho, standaloneClock } from "./turn-projection.mjs";
 import { isQuestion, isSyntheticToolResult } from "./sidechat-fork.mjs";
 export { standaloneClock } from "./turn-projection.mjs";
 
 // 只取末批连续的工具结果。Responses 的并行 function_call 各占一条 assistant，
 // DSH 的工具图片和上下文提示可能夹在结果之间。额外用户消息允许随本轮回填一起送达。
-export function latestToolReturn(messages) {
+export function latestToolReturn(messages, entry) {
   let i = messages.length - 1;
   let userTail = false;
   let historyOnly = false;
-  const context = m => isSystemRole(m.role)
-    || (m.role === "user" && isSnapshotOnly(m));
+  const context = m => isSystemRole(m.role) || isToolContext(m);
   while (i >= 0) {
     const message = messages[i];
     if (!context(message)) {
@@ -32,13 +33,27 @@ export function latestToolReturn(messages) {
     else if (!context(message)) break;
   }
   const calls = [];
+  const end = i + 1;
   for (; i >= 0; i--) {
     const message = messages[i];
     if (context(message)) continue;
     if (message.role !== "assistant" || !message.toolCalls?.length) break;
     for (const call of message.toolCalls) calls.push(call.id);
   }
-  return { results: results.reverse(), calls, userTail, historyOnly, start: i + 1 };
+  let start = i + 1;
+  let echoStart;
+  // 只合并紧邻调用的一个正文项。用交付时的整条答复核对，绝不删除原消息或移动附件下标。
+  const body = messages[i];
+  if (calls.length && entry?.replyHash && body?.role === "assistant" && !body.name && !body.toolCallId
+    && !body.toolCalls?.length && (!Array.isArray(body.content) || body.content.every(p => p.type === "text"))) {
+    const groups = messages.slice(start, end).filter(m => m.toolCalls?.length);
+    const echo = { role: "assistant", content: body.content, toolCalls: groups.flatMap(m => m.toolCalls) };
+    if (groups.every(m => !textOfContent(m.content ?? "") && !m.toolCallId) && replyDigest(echo) === entry.replyHash) {
+      echoStart = start = i;
+      while (start && context(messages[start - 1])) start--;
+    }
+  }
+  return { results: results.reverse(), calls, userTail, historyOnly, start, ...echoStart !== undefined ? { echoStart } : {} };
 }
 
 // 已发前缀完全相同的回填只作诊断。不能凭排队中的调用推断客户端已收到下一批。
@@ -53,7 +68,7 @@ export function repeatedToolReturn(hub, entry, batch) {
 }
 
 // 本地交付尝试只在原桥的上下文中有效。快照、同名工具和排队中的调用都不能替代它。
-export function verifyToolReturn(hub, entry, batch, incremental) {
+export function verifyToolReturn(hub, entry, batch, incremental, delivery) {
   const context = hub.contextOf?.(entry.jamId);
   const offered = context?.offeredCallIds;
   const echoed = new Set(batch.calls);
@@ -70,6 +85,10 @@ export function verifyToolReturn(hub, entry, batch, incremental) {
     return unconfirmedToolResult(reason, waitMs);
   };
   if (!entry.heldTool || !offered) throw rejection();
+  if (entry.toolRecovery?.batchId || context.delivery) {
+    const point = entry.toolRecovery ?? delivery?.offer?.proof?.checkpoint;
+    if (point?.state !== "offered" || !deliveryMatches(entry, context, delivery)) throw rejection();
+  }
   if (batch.calls.some(id => !offered.has(id)))
     throw rejection("助手消息中的调用编号与本轮交付的工具不匹配。");
   const seen = new Set();
@@ -80,9 +99,45 @@ export function verifyToolReturn(hub, entry, batch, incremental) {
       throw rejection("返回结果的调用编号与本轮工具调用不匹配。");
     if (!context.pending.has(id) || context.pending.get(id)?.settled || hub.findByCallId(id) !== context.pending.get(id))
       throw rejection("当前工具桥已找不到对应的待处理调用，可能已结算或已取消。");
+    if (!pendingBelongsTo(context.pending.get(id), context, delivery)) throw rejection();
     seen.add(id);
   }
   return echoed;
+}
+
+function matchesProof(entry, proof, point) {
+  return Boolean(proof && ownsBatch(entry, point)
+    && proof.ownerHash === entry.ownerHash && proof.ownerRevision === entry.revision && proof.nodeId === entry.nodeId
+    && proof.batchId === point.batchId && proof.bridgeEpoch === point.bridgeEpoch
+    && point.rootHash === hashDigests([proof.clientRoot]) && digest(proof.ownerResponseId) === point.ownerResponseHash);
+}
+
+export function deliveryMatches(entry, context, delivery) {
+  const proof = delivery?.offer?.proof;
+  const point = entry.toolRecovery ?? proof?.checkpoint;
+  return Boolean(matchesProof(entry, proof, point) && context.delivery === proof && !context.closed
+    && context.ownerHash === delivery.ownerHash && proof.ownerHash === delivery.ownerHash
+    && proof.bridgeEpoch === context.bridgeEpoch
+    && (proof.clientRoot === context.clientRoot || delivery.nextRoot === context.clientRoot)
+    && (!delivery.clientRoot || delivery.clientRoot === proof.clientRoot || delivery.nextRoot === delivery.clientRoot)
+    && (!delivery.previousResponseId || proof.ownerResponseId === delivery.previousResponseId)
+    && context.offeredCallIds?.size === point.count && hashDigests([...context.offeredCallIds].sort()) === point.batchHash);
+}
+
+// 订阅确认后的同步回调也可能取消或更换同号待办，逐项重查交付对象和桥代次。
+export function pendingBelongsTo(pending, context, delivery) {
+  if (!context?.delivery && !delivery?.offer?.proof) return true;
+  const proof = delivery?.offer?.proof;
+  const offered = delivery?.offer?.deliveries.get(pending?.callId);
+  const entry = context?.recoveryOffer?.entry;
+  return Boolean(proof && pending && offered && proof.members.has(pending)
+    && entry && !entry.dropped && entry.heldTool && matchesProof(entry, proof, proof.checkpoint)
+    && context.ownerHash === proof.ownerHash && !context.closed
+    && (entry.toolRecovery ?? proof.checkpoint) === proof.checkpoint
+    && context.delivery === proof && pending.delivery === proof
+    && pending.bridgeEpoch === proof.bridgeEpoch && context.bridgeEpoch === proof.bridgeEpoch
+    && (context.clientRoot === proof.clientRoot || context.clientRoot === delivery.nextRoot) && pending.clientRoot === proof.clientRoot
+    && offered.generation === pending.generation && offered.deliveryId === pending.deliveryId);
 }
 
 // 交付证据只属于当前实例。持久化核对点供独立恢复使用，不能用于接管原桥。
@@ -91,15 +146,29 @@ export function rememberOffer(offersByEntry, hub, entry, calls, responseId, conv
   const ids = new Set(calls.map(call => call.id));
   const context = hub.contextOf(entry.jamId);
   const deliveries = new Map();
+  const point = entry.toolRecovery;
+  const proof = point?.batchId && Object.freeze({
+    members: new WeakSet(), checkpoint: point, batchId: point.batchId, ownerResponseId: responseId || "", ownerRevision: entry.revision,
+    nodeId: entry.nodeId, ownerHash: entry.ownerHash, clientRoot: context?.clientRoot, bridgeEpoch: point.bridgeEpoch,
+  });
+  if (context && proof) context.delivery = proof;
   for (const id of ids) {
     const pending = context?.pending?.get(id);
+    if (pending && proof) {
+      pending.delivery = proof;
+      proof.members.add(pending);
+    }
     if (pending?.generation && pending.deliveryId)
       deliveries.set(id, { generation: pending.generation, deliveryId: pending.deliveryId });
   }
   if (context && entry.toolRecovery)
-    context.recoveryOffer = { entry, checkpoint: entry.toolRecovery, ids };
+    context.recoveryOffer = { entry, checkpoint: point, ids,
+      ...proof ? { markCancelled: () => conversations.markBatchState(entry, point, "cancelled") } : {},
+    };
   offersByEntry.set(entry, {
     hub, ids, deliveries, clientRoot: context?.clientRoot,
+    ...proof ? { proof, beginSettlement: count => !entry.toolRecovery || conversations.markBatchState(entry, point,
+      count === point.count ? "settling" : "partial") } : {},
     jamId: entry.jamId, generation: entry.generation, prefixHash: entry.prefixHash,
     sentCount: entry.sentCount, responseId,
   });
@@ -120,6 +189,8 @@ export function canResumeCancelledOffer(entry, offer, { hub, offersByEntry, clie
     || offer !== offersByEntry.get(entry) || offer.jamId !== entry.jamId || offer.generation !== entry.generation
     || offer.sentCount !== entry.sentCount || offer.prefixHash !== entry.prefixHash || !entry.sentHistory
     || !context || context.closed || context.clientRoot !== clientRoot || offer.clientRoot !== clientRoot
+    || (point?.batchId && (point.state !== "cancelled"
+      || !deliveryMatches(entry, context, { offer, ownerHash: entry.ownerHash, clientRoot })))
     || !proof?.cancelled || proof.entry !== entry || proof.ids !== offer.ids || proof.checkpoint !== point
     || !point || point.invalid || point.timedOut || point.interrupted
     || !matchesSettledBatch(entry, offer.ids, context.offeredCallIds ?? new Set(), () => clientRoot)
@@ -130,18 +201,15 @@ export function canResumeCancelledOffer(entry, offer, { hub, offersByEntry, clie
   return hub.invocations.cancelledBatch(entry.jamId, offer.deliveries, { markLate });
 }
 
-function backgroundNotice(message) {
-  return message.source?.kind === "tool-jobs"
-    || /^(?:<system-reminder>\s*)?(?:<task[-_]notification\b|<background[-_]task\b|background (?:job|task)\b|job_list$)/iu
-      .test(textOfContent(message.content).trim());
-}
-
 // 从已核对的非系统前缀向后读，兼容 Responses 分开的 assistant 文本与并行调用。
 // 本地确认可以随下一次通知一起出现。除此之外的答复、占位、乱序和混批均拒收。
 export function classifyLateToolReturn(entry, offer, messages, digests) {
   const start = shiftedHistoryOffset(digests, entry.sentHistory);
-  if (start <= 0 || !entry.replyHash || !messages.slice(0, start).some(isQuestion)
-    || messages.some(isSyntheticToolResult)) return;
+  if (start <= 0 || !entry.replyHash || messages.some(isSyntheticToolResult)) return;
+  const prefix = messages.slice(0, start);
+  // 连续工具轮的上一份增量输入可能只有结果。仍需匹配整份输入、当前批次和完整答复。
+  if (!prefix.some(isQuestion) && !(entry.toolRecovery?.scope === "incremental" && ownsBatch(entry)
+    && prefix.some(m => m.role === "tool") && prefix.every(m => isSystemRole(m.role) || m.role === "tool"))) return;
   const calls = [], text = [], remaining = new Set(offer.ids), indexes = new Set();
   let results = false, notification = false;
   for (let i = start; i < messages.length; i++) {
@@ -161,10 +229,10 @@ export function classifyLateToolReturn(entry, offer, messages, digests) {
       continue;
     }
     if (m.toolCalls?.length) return;
+    if (isBackgroundNotice(m)) { notification = true; continue; }
     if (classifyMessage(m) !== "core") continue;
     if (m.role !== "user" || remaining.size) return;
-    if (backgroundNotice(m)) notification = true;
-    else if (isQuestion(m) && indexes.size < 16) indexes.add(i);
+    if (isQuestion(m) && indexes.size < 16) indexes.add(i);
     else return;
   }
   if (remaining.size || calls.length !== offer.ids.size || new Set(calls.map(c => c.id)).size !== calls.length
@@ -177,6 +245,8 @@ export function classifyLateToolReturn(entry, offer, messages, digests) {
 export function canResumeOffer(entry, offer, { offersByEntry, hub, clientRoot, previousResponseId, hasPending }) {
   return Boolean(entry.heldTool && !entry.recoveryAttempt && offer
     && offer === offersByEntry.get(entry) && offer.hub === hub
+    && (!offer.proof || (matchesProof(entry, offer.proof, entry.toolRecovery)
+      && offer.proof.ownerResponseId === offer.responseId && offer.proof.clientRoot === clientRoot))
     && offer.jamId === entry.jamId && offer.generation === entry.generation
     && offer.prefixHash === entry.prefixHash && offer.sentCount === entry.sentCount
     && offer.clientRoot === clientRoot
@@ -184,6 +254,12 @@ export function canResumeOffer(entry, offer, { offersByEntry, hub, clientRoot, p
     && !hasPending(entry.jamId) && !hub.contextOf?.(entry.jamId)
     && !hub.sessionOf?.(entry.jamId)
     && hub.invocations?.allTimedOut?.(entry.jamId, offer.ids));
+}
+
+function isRecoveryQuestion(message) {
+  if (message.role !== "user" || message.toolCallId || message.toolCalls?.length) return false;
+  const view = inspectMessage(message);
+  return view.kind === "core" && !view.snapshotOnly;
 }
 
 // 结果只用于核对整批编号。仅允许原线程接收结果之后的新问题，保留其原始附件下标。
@@ -197,9 +273,10 @@ export function recoveryQuestions(offer, batch, messages, incremental, fullHisto
   const indexes = new Set();
   const last = messages.lastIndexOf(batch.results.at(-1));
   for (let i = last + 1; i < messages.length; i++) {
-    if (messages[i].role === "user" && !isSnapshotOnly(messages[i])) indexes.add(i);
+    if (isRecoveryQuestion(messages[i])) indexes.add(i);
   }
-  if (indexes.size) return indexes;
+  // 完整历史还要区分批次不完整和仅有更新，原桥超时续聊则必须有具体问题。
+  if (fullHistory || indexes.size) return indexes;
 }
 
 // 只接受独立的时间提醒。移去它必须精确还原原非系统历史，不能用相近条数或正文关键词猜测。
@@ -218,7 +295,7 @@ export function insertedClockIndex(messages, digests, first, prior) {
 // 只有本次确实结算了核对点中的整批调用，才可能在异常结束时记录中断。
 export function matchesSettledBatch(entry, settled, deliveredCallIds, currentRoot) {
   const point = entry.toolRecovery;
-  return Boolean(point && !point.invalid && !point.timedOut && point.sentCount === entry.sentCount
+  return Boolean(point && !point.invalid && !point.timedOut && (!point.batchId || ownsBatch(entry)) && point.sentCount === entry.sentCount
     && point.prefixHash === entry.prefixHash && point.count === settled.size
     && deliveredCallIds.size === settled.size && point.batchHash === hashDigests([...settled].sort())
     && point.rootHash === hashDigests([currentRoot()]));
@@ -253,8 +330,9 @@ export function interruptedQuestions(prior, messages, digests, reject) {
     if (digests[i] === "system" || standaloneClock(m)) continue;
     if (m.role !== "user" || m.toolCalls?.length || m.toolCallId || isToolImageEcho(m) || indexes.size >= 16)
       reject("unexpected_tail");
+    if (isBackgroundNotice(m) || (isPassiveUser(m) && !isSnapshotOnly(m))) continue;
     indexes.add(i);
-    if (!isSnapshotOnly(m)) question = true;
+    if (!isPassiveUser(m) && !isSnapshotOnly(m)) question = true;
   }
   if (!question) reject("no_question");
   return indexes;
@@ -263,7 +341,7 @@ export function interruptedQuestions(prior, messages, digests, reject) {
 // reject 必须抛出错误。先核对原记录及请求范围，再读取本轮完整历史。
 export function interruptedInput(entry, { isCompatible, clientRoot, messages, inputDigests }, reject) {
   const point = entry.toolRecovery;
-  if (!point?.interrupted || point.prefixHash !== entry.prefixHash || point.sentCount !== entry.sentCount)
+  if (!point?.interrupted || (point.batchId && (!ownsBatch(entry) || point.state !== "interrupted")) || point.prefixHash !== entry.prefixHash || point.sentCount !== entry.sentCount)
     reject("missing_checkpoint");
   if (point.interrupted.attempted) reject("already_attempted");
   if (!isCompatible()) reject("incompatible_request");
@@ -280,10 +358,10 @@ export function recoveryInput(entry, batch, messages, digests, root, verifiedRoo
   const ids = new Set(batch.calls);
   const indexes = recoveryQuestions({ ids }, batch, messages, false, true);
   if (!indexes) reject("incomplete_batch");
-  if (allowHostRestart && ![...indexes].some(i => !isTurnUpdate(messages[i]))) reject("no_question");
-  const first = messages.findIndex((m, i) => i >= batch.start && m.role === "assistant" && m.toolCalls?.length);
+  if (!indexes.size) reject("no_question");
+  const first = batch.echoStart ?? messages.findIndex((m, i) => i >= batch.start && m.role === "assistant" && m.toolCalls?.length);
   const prior = entry.sentHistory;
-  if (first <= 0 || !messages.slice(0, first).some(m => m.role === "user" && !isSnapshotOnly(m))) reject("missing_goal");
+  if (first <= 0 || !messages.slice(0, first).some(isRecoveryQuestion)) reject("missing_goal");
   const prefixCount = digests.slice(0, first).filter(d => d !== "system").length;
   const inserted = prefixCount === prior.count + 1 ? insertedClockIndex(messages, digests, first, prior) : -1;
   const memoryShifted = allowHostRestart && prefixCount === prior.count - 1
@@ -291,7 +369,8 @@ export function recoveryInput(entry, batch, messages, digests, root, verifiedRoo
   if (prefixCount !== prior.count && inserted < 0 && !memoryShifted) reject("history_count", { priorCount: prior.count, prefixCount });
   const point = entry.toolRecovery;
   if (point) {
-    if (point.invalid || point.sentCount !== entry.sentCount || point.prefixHash !== entry.prefixHash) reject("invalid_checkpoint");
+    if (point.invalid || (point.batchId && (!ownsBatch(entry) || !["offered", "timed_out"].includes(point.state)))
+      || point.sentCount !== entry.sentCount || point.prefixHash !== entry.prefixHash) reject("invalid_checkpoint");
     if (!point.timedOut && !allowHostRestart) reject("timeout_unconfirmed");
     if (point.rootHash !== hashDigests([root])) reject("root_mismatch");
     if (point.count !== ids.size || point.batchHash !== hashDigests([...ids].sort())) reject("batch_mismatch");

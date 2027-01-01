@@ -1,7 +1,8 @@
-import { CapyError } from "../domain/errors.mjs";
+import { randomUUID } from "node:crypto";
+import { CapyError, unconfirmedToolResult } from "../domain/errors.mjs";
 import { phaseOfEntry, planNewPatch, planReusedPatch, THREAD_PHASE, turnEventOf } from "../domain/thread-fsm.mjs";
 import { advanceRewindPoints, hashDigests, replyDigest, sentHistoryOf } from "./conversation.mjs";
-import { shiftedRewindPoints } from "./history-digest.mjs";
+import { digest, shiftedRewindPoints } from "./history-digest.mjs";
 import { rememberOffer, settledHistory } from "./tool-recovery.mjs";
 import { stripMessageUserEnvelopes } from "./tool-sniff.mjs";
 
@@ -17,12 +18,24 @@ function rewindPointsOf({
 }
 
 function toolCheckpoint({
-  calls, declaredScope, incremental, toolBridgeHub, thread, bridgeClientRoot, messages, inputDigests,
+  calls, declaredScope, incremental, toolBridgeHub, thread, bridgeClientRoot, messages, inputDigests, run, ownerHash,
 }) {
-  if (!calls?.length || calls.length > 128 || !declaredScope || incremental) return;
+  if (!calls?.length) return;
+  const context = toolBridgeHub.contextOf(thread.id);
+  if (context?.bridgeEpoch && (context.ownerHash !== ownerHash || calls.some(({ id }) => {
+    const pending = context.pending.get(id);
+    return !pending || pending.settled || pending.bridgeEpoch !== context.bridgeEpoch || pending.clientRoot !== context.clientRoot;
+  }))) throw unconfirmedToolResult();
+  const scope = incremental ? "incremental" : !declaredScope ? "derived" : "declared";
+  // 无原桥代次时只支持旧式完整历史核对点。新批次无论大小只保存固定长度摘要。
+  if (!context?.bridgeEpoch && (calls.length > 128 || scope !== "declared")) return;
   return {
+    ...context?.bridgeEpoch ? {
+      scope, batchId: digest(randomUUID()), bridgeEpoch: context.bridgeEpoch, state: "offered",
+      ownerResponseHash: digest(run.outputId || run.responseId || ""),
+    } : {},
     batchHash: hashDigests(calls.map(call => call.id).sort()),
-    rootHash: hashDigests([toolBridgeHub.contextOf(thread.id)?.clientRoot ?? bridgeClientRoot]),
+    rootHash: hashDigests([context?.clientRoot ?? bridgeClientRoot]),
     timedOut: false, count: calls.length, sentCount: messages.length, prefixHash: hashDigests(inputDigests()),
   };
 }
@@ -33,6 +46,9 @@ function bindReused(ctx, event, patch) {
     messages, inputDigests, incremental, derived, bridgeClientRoot, memoryTurn,
   } = ctx;
   if (!event.failed) {
+    const lastBatchRoot = event.type === "complete" && ctx.bridge?.batchSettled && !incremental
+      ? entry.toolRecovery?.rootHash : undefined;
+    if (lastBatchRoot || entry.lastBatchRoot) patch.lastBatchRoot = lastBatchRoot;
     // 显式引用只传增量时，旧的无标识前缀已不能代表最新历史。
     if (incremental) patch.derived = undefined;
     else if (derived) patch.derived = derived.snapshot;
@@ -52,13 +68,15 @@ function bindReused(ctx, event, patch) {
     }
     patch.msgDigests = digests;
   }
+  if (event.type === "deliver" && patch.toolRecovery?.batchId && !patch.sentHistory)
+    patch.sentHistory = sentHistoryOf(messages, patch.msgDigests, bridgeClientRoot);
   if (event.commitInterrupted) {
     if (!acquired?.isCurrent?.() || !conversations.commitInterruptedTurn(entry, patch, run.responseId))
       throw new CapyError("upstream_unavailable", "恢复问题已发送，但未能保存答复记录。请核对原会话和工具状态，避免重复提交。", { hint: "" });
     return entry;
   }
   if (!key) return Object.assign(entry, patch);
-  if (conversations?.bindIfCurrent(key, entry, patch)) return entry;
+  if (conversations?.bindIfCurrent(key, entry, patch, !event.failed)) return entry;
 }
 
 function bindNew(ctx, event, patch) {
@@ -77,18 +95,21 @@ function bindNew(ctx, event, patch) {
   const initial = {
     ...patch, jamId: thread.id, accountKey: account, orgId, targetKey, target, useHeadless,
     sentCount, msgDigests, prefixHash: hashDigests(msgDigests),
-    sentHistory: derived || incremental ? undefined : sentHistoryOf(messages, msgDigests, bridgeClientRoot),
+    sentHistory: (derived || incremental) && !patch.toolRecovery?.batchId ? undefined : sentHistoryOf(messages, msgDigests, bridgeClientRoot),
     derived: derived?.snapshot,
   };
   if (ctx.sidechat) {
     if (event.failed) return;
+    initial.recoveryRootHash = hashDigests([bridgeClientRoot]);
+    initial.isolationScope = ctx.sidechat.scope;
     const child = conversations.bindSidechat(acquired, initial, run.responseId);
     if (!child) throw new CapyError("upstream_unavailable", "未能保存独立的侧边对话，已保留原会话");
+    try { ctx.logger?.event?.("branch_isolated", { decision: ctx.sidechat.kind, count: 1 }); } catch {}
     return child;
   }
   if (current && acquired && !acquired.busy && current === acquired.entry)
-    return conversations.bindIfCurrent(bindKey, current, initial) ? current : undefined;
-  return conversations.bind(bindKey, initial);
+    return conversations.bindIfCurrent(bindKey, current, initial, !event.failed) ? current : undefined;
+  return conversations.bind(bindKey, initial, !event.failed);
 }
 
 function commitTurn(ctx, event, result) {
@@ -117,7 +138,7 @@ function commitTurn(ctx, event, result) {
   if (event.type === "deliver" && reuseAllowed && key && !bound)
     throw new CapyError("invalid_request", "会话已被其他请求更新，未交付本轮工具。请先核对执行状态");
   if (!bound) return;
-  if (event.type === "deliver") rememberOffer(offersByEntry, toolBridgeHub, bound, calls, run.responseId, conversations);
+  if (event.type === "deliver") rememberOffer(offersByEntry, toolBridgeHub, bound, calls, run.outputId || run.responseId, conversations);
   else offersByEntry.delete(bound);
   if (event.bindResponse && run.responseId && !ctx.sidechat?.opening)
     conversations?.bindResponse(run.responseId, bound);
@@ -143,7 +164,11 @@ function threadPatch(ctx, event) {
       : undefined,
   };
   const patch = reused && !transition ? planReusedPatch(entry, evidence) : planNewPatch(evidence);
-  if (patch) return { modelId, toolHash, ...patch };
+  if (patch) return {
+    modelId, toolHash, ...patch,
+    ...ctx.ownerHash ? { ownerHash: ctx.ownerHash } : {},
+    ...run.conversation?.conversationId ? { conversationHash: digest(run.conversation.conversationId.trim()) } : {},
+  };
 }
 
 // 每次调用都取当前线程、桥和答复。错误帧可能暂停生成器，不能等流关闭再释放锁。
@@ -168,7 +193,7 @@ export function finalizeTurnThread(ctx) {
       return transition.finish(thread?.id, {
         completed: turn.completedNormally, abandoned: event.failed || turn.abandonThread, ...result,
       }, bound => {
-        if (event.type === "deliver") rememberOffer(offersByEntry, toolBridgeHub, bound, calls, run.responseId, ctx.conversations);
+        if (event.type === "deliver") rememberOffer(offersByEntry, toolBridgeHub, bound, calls, run.outputId || run.responseId, ctx.conversations);
         if (attachmentTypes.size) attachmentTypesByEntry.set(bound, attachmentTypes);
       });
     }

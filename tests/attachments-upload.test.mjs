@@ -192,8 +192,11 @@ test("附件续聊：Responses 无效引用不上传，完整前缀和纯增量�
   assert.ok(previous_response_id);
   f.expire();
   assert.equal((await f.send([picture(4)], { previous_response_id: "resp_unknown" })).status, 400);
-  assert.equal((await f.send([picture(1), reply, picture(2, "new.png")], { previous_response_id })).status, 200);
-  assert.equal((await f.send([picture(3, "last.png")], { previous_response_id })).status, 200);
+  const second = await f.send([picture(1), reply, picture(2, "new.png")], { previous_response_id });
+  assert.equal(second.status, 200);
+  assert.equal((await f.send([picture(3, "last.png")], { previous_response_id })).status, 400);
+  assert.deepEqual(f.puts(), [1, 2]);
+  assert.equal((await f.send([picture(3, "last.png")], { previous_response_id: (await second.json()).id })).status, 200);
   assert.deepEqual(f.puts(), [1, 2, 3]);
   assert.deepEqual(f.payloads("/message").map(p => p.files.map(file => file.name)), [["new.png"], ["last.png"]]);
   assert.deepEqual(f.counts(), [3, 1, 2, 1, 0]);

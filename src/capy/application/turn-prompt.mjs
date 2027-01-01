@@ -1,9 +1,9 @@
 import { buildDeltaPrompt, buildPrompt, fitPromptText, textOfContent } from "../domain/chat.mjs";
 import { CapyError } from "../domain/errors.mjs";
 import { sidechatMessages } from "./sidechat-fork.mjs";
-import { classifyMessage } from "./turn-projection.mjs";
+import { classifyMessage, promptMessages } from "./turn-projection.mjs";
 
-const SIDECHAT_INSTRUCTION = "这是独立的侧边对话。继承的工具操作可能已执行，结果未知。请只用文字回答新问题，不要调用工具、重放旧操作或断言操作已经完成。";
+const SIDECHAT_INSTRUCTION = "这是独立的对话分支。历史只供参考，旧工具操作可能已执行，结果未知。请只用文字回答新问题，不要调用工具、重放旧操作或断言操作已经完成。";
 
 export const HISTORY_RECOVERY_INSTRUCTION = "先前的工具操作可能已经生效，结果未确认。不要重复执行，也不要声称已完成。历史只供参考。本轮禁止使用工具，请用文字说明已知进度和不确定之处，回答新增问题。目标不清楚时只询问必要信息。";
 export const HISTORY_RECOVERY_NOTICE = "\n\n（对话已恢复。上次工具操作可能已生效，请先核实结果，避免重复执行。）";
@@ -29,11 +29,14 @@ export function extractUserFollowupText(messages) {
 export function buildTurnPrompt({
   request, run, reused, entry, deltaMessages, continuation, historyKind, transition,
   interruptedRecovery, timedOutRecovery, compactionNotice, nativeBridgePrimary,
-  toolHash, toolInstruction, promptInstruction, turnInstruction, ids, sidechat,
+  toolHash, toolInstruction, promptInstruction, turnInstruction, ids, sidechat, toolBridgeHub,
 }) {
   let prompt = "";
   if (reused && !continuation) {
-    const followup = run.deltaInput ? deltaMessages : stripLeadingAssistantEcho(deltaMessages);
+    const visible = promptMessages(deltaMessages, Boolean(toolBridgeHub), {
+      includeUpdates: historyKind === "memory_shift" && !sidechat,
+    });
+    const followup = run.deltaInput && !sidechat ? visible : stripLeadingAssistantEcho(visible);
     const deltaText = () => extractUserFollowupText(followup) || buildDeltaPrompt(followup, 0);
     if (interruptedRecovery) {
       prompt = [HISTORY_RECOVERY_INSTRUCTION, extractUserFollowupText(followup)].join("\n\n");
@@ -69,7 +72,7 @@ export function buildTurnPrompt({
       });
       if (prompt === null) throw new CapyError("invalid_request", "侧边对话文字历史过长，请另开会话并补充必要背景");
     } else {
-      prompt = transition?.prompt ?? buildPrompt(request.messages, { toolInstruction: promptInstruction, nonce: ids.uuid() });
+      prompt = transition?.prompt ?? buildPrompt(promptMessages(request.messages, Boolean(toolBridgeHub)), { toolInstruction: promptInstruction, nonce: ids.uuid() });
     }
   }
   if (compactionNotice && reused)

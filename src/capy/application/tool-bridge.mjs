@@ -139,6 +139,8 @@ export class ToolBridgeHub {
     // 已启动的批次计时器也引用这个上下文，续轮刷新声明时保留同一个对象。
     const merged = Object.assign(existing ?? {}, {
       jamId,
+      bridgeEpoch: existing?.bridgeEpoch ?? randomUUID().replaceAll("-", ""),
+      ownerHash: existing?.ownerHash ?? context.ownerHash,
       attachmentTypes: context.attachmentTypes ?? existing?.attachmentTypes,
       clientRoot: typeof context.clientRoot === "string" && context.clientRoot.trim()
         ? context.clientRoot.trim()
@@ -551,10 +553,13 @@ export class ToolBridgeHub {
   }
   enqueue(context, pending) {
     const { callId, call } = pending;
+    // 本地调用可没有上游 invocationId，也必须能区分同号待办的两次交付。
+    pending.generation ??= Symbol();
     pending.deliveryId = ++this.callSerial;
     pending.clientState = "queued";
     this.delivery("queued", { call: pending.deliveryId });
     pending.clientRoot = context.clientRoot;
+    pending.bridgeEpoch = context.bridgeEpoch;
     context.pending.set(callId, pending);
     this.pendingByCall.set(callId, pending);
     context.roundCalls.push({ callId, call });
@@ -567,8 +572,10 @@ export class ToolBridgeHub {
       return;
     const context = this.contexts.get(pending.jamId);
     pending.offered = pending.offered === true || context?.offeredCallIds?.has(pending.callId) === true;
-    if (reason === "upstream_cancel" && pending.offered && context?.recoveryOffer?.ids.has(pending.callId))
+    if (reason === "upstream_cancel" && pending.offered && context?.recoveryOffer?.ids.has(pending.callId)) {
       context.recoveryOffer.cancelled = true;
+      context.recoveryOffer.markCancelled?.();
+    }
     context?.pending.delete(pending.callId);
     if (context && !pending.offered) {
       // 未交付就取消的项不应把参数留在待投递队列里。

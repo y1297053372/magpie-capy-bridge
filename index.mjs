@@ -304,6 +304,9 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
     realtime,
     conversations,
     reuseEnabled,
+    get rqAmbiguity() {
+      return process.env.MAGPIE_CAPY_RQ_AMBIGUITY ?? _options?.rqAmbiguity ?? "isolate"
+    },
     reuseOnCompaction: String(process.env.MAGPIE_CAPY_REUSE_ON_COMPACTION ?? "1").trim().toLowerCase() !== "0",
     get compactionSwitchMode() {
       return process.env.MAGPIE_CAPY_COMPACTION_SWITCH ?? _options?.compactionSwitchMode

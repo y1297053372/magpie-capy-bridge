@@ -361,7 +361,8 @@ async function trialCase(t, options = {}) {
     assert.ok(held.held);
   };
   const trial = {
-    hub, responseId: options.responseId ?? "short", tools: options.tool ? readTools : [],
+    hub, responseId: options.responseId ?? "short", sourceResponseId: options.sourceResponseId ?? "old",
+    tools: options.tool ? readTools : [],
     compactionId: options.compactionId,
     summarize(input) {
       seen.summaries.push(input);
@@ -370,7 +371,7 @@ async function trialCase(t, options = {}) {
     async probe(id) { seen.probes++; return client.probe(id); },
     async create(input) {
       const candidate = client.create(input);
-      assert.ok(registry.getResponse("old") === f.entry);
+      assert.ok(registry.getResponse(trial.sourceResponseId) === f.entry);
       assert.ok(f.entry.busy);
       assert.equal(registry.getResponse(trial.responseId), undefined);
       if (options.tool) hold(input.jamId);
@@ -396,7 +397,7 @@ async function trialCase(t, options = {}) {
   t.after(() => { for (const id of hub.contexts.keys()) hub.unregister(id); });
   assert.ok((await f.seed()).seeded);
   function intact() {
-    assert.ok(registry.get(source.key) === f.entry && registry.getResponse("old") === f.entry);
+    assert.ok(registry.get(source.key) === f.entry && registry.getResponse(trial.sourceResponseId) === f.entry);
     assert.equal(registry.getResponse(options.responseId ?? "short"), undefined);
     assert.ok(!f.entry.busy && !f.entry.dropped && f.entry.generation === source.generation
       && f.entry.prefixHash === source.prefixHash && f.entry.sentCount === source.sentCount && f.entry.replyHash === source.replyHash);
@@ -1381,13 +1382,20 @@ test("双端压缩：跨实例同一原支换事务不能抢占，换代后相�
   const b = await freshAttempt(t, a, { compactionId: "other-transaction" });
   assert.equal(b.result.reason, "conflict");
   assert.equal(b.f.seen.creates.length, 0);
+  assert.equal(attempts(a).length, 1);
   const { generation, lastUsed, ...patch } = a.source;
   const current = a.registry.bind(a.source.key, patch);
-  a.registry.bindResponse("old", current);
+  // 同一历史换代后必须使用新引用，原引用不能改指新节点。
+  a.registry.bindResponse("renewed", current);
+  assert.equal(a.registry.getResponse("old"), undefined);
   assert.ok(current.generation > generation);
-  const c = await freshAttempt(t, a);
+  assert.ok(current.revision > a.source.revision);
+  const c = await freshAttempt(t, a, { sourceResponseId: "renewed" });
+  assert.equal(c.f.source.prefixHash, a.source.prefixHash);
+  assert.equal(c.f.source.generation, current.generation);
   assert.equal(c.result.committed, "text");
   assert.equal(c.f.seen.creates.length, 1);
+  assert.equal(c.f.registry.getResponse("renewed"), undefined);
   assert.equal(attempts(a).length, 2);
   assert.deepEqual(diskResult(a), [undefined, undefined, c.f.seen.creates[0].jamId]);
 });

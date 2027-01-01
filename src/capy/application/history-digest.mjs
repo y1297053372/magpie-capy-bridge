@@ -32,7 +32,7 @@ function stableHashContent(content) {
     const text = typeof part.text === "string" ? part.text : "";
     if (IMAGE_PLACEHOLDER_PATTERNS.some((pattern) => pattern.test(text)))
       continue;
-    parts.push({ type: "text", text });
+    parts.push({ type: "text", text, ...part.attachmentDigest ? { attachmentDigest: part.attachmentDigest } : {} });
   }
   return parts;
 }
@@ -198,15 +198,29 @@ export function normalizedPoints(points, count) {
 }
 
 export function normalizedToolRecovery(raw, sentCount) {
+  const modern = raw && ["scope", "batchId", "ownerResponseHash", "ownerRevision", "bridgeEpoch", "state", "ownerHash", "generation"]
+    .some(field => Object.hasOwn(raw, field));
+  if (modern && (!["declared", "derived", "incremental"].includes(raw.scope)
+    || !["offered", "settling", "partial", "cancelled", "timed_out", "interrupted"].includes(raw.state)
+    || ![raw.batchId, raw.ownerResponseHash, raw.ownerHash, raw.bridgeEpoch].every(validDigest)
+    || ![raw.ownerRevision, raw.generation].every(n => Number.isSafeInteger(n) && n > 0))) return;
   if (!raw || !validDigest(raw.batchHash) || !validDigest(raw.prefixHash)
-    || !Number.isSafeInteger(raw.count) || raw.count <= 0 || raw.count > 128
+    || !Number.isSafeInteger(raw.count) || raw.count <= 0 || (!modern && raw.count > 128)
     || !validDigest(raw.rootHash) || !Number.isSafeInteger(raw.sentCount) || raw.sentCount !== sentCount)
     return;
   const interrupted = raw.interrupted;
+  // 首次交付可以是完整历史或派生范围，回填却可通过 previous_response_id 只带结果。
+  // 只有具备批次归属证据的新核对点允许中断摘要恰好覆盖 count 条结果。
   if (interrupted != null && (!validDigest(interrupted.hash) || !Number.isSafeInteger(interrupted.count)
-    || interrupted.count <= raw.count || typeof interrupted.attempted !== "boolean" || raw.timedOut !== false)) return;
+    || interrupted.count < raw.count + (modern ? 0 : 1) || typeof interrupted.attempted !== "boolean" || raw.timedOut !== false)) return;
+  if (modern && ((raw.state === "interrupted") !== Boolean(interrupted)
+    || (raw.state === "timed_out") !== (raw.timedOut === true))) return;
   return { batchHash: raw.batchHash, prefixHash: raw.prefixHash, count: raw.count, sentCount,
     rootHash: raw.rootHash, timedOut: raw.timedOut === true,
+    ...modern ? {
+      scope: raw.scope, batchId: raw.batchId, ownerResponseHash: raw.ownerResponseHash, ownerRevision: raw.ownerRevision,
+      ownerHash: raw.ownerHash, bridgeEpoch: raw.bridgeEpoch, generation: raw.generation, state: raw.state,
+    } : {},
     ...interrupted ? { interrupted: {
       count: interrupted.count, hash: interrupted.hash, attempted: interrupted.attempted,
     } } : {} };

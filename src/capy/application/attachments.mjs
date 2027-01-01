@@ -166,10 +166,14 @@ async function readRemote(fetchImpl, raw, name, signal, limits) {
     bytes
   };
 }
-async function resolvePart(fetchImpl, part, index, signal, limits) {
-  const fallbackType = part.type === "image_url" || part.type === "input_image" || part.type === "image" ? "image/png" : part.mediaType ?? "application/octet-stream";
+function attachmentSource(part) {
   const isImagePart = part.type === "image_url" || part.type === "input_image" || part.type === "image";
   const source = isImagePart ? part.url : "data" in part && typeof part.data === "string" ? part.data : part.url ?? "";
+  const fallbackType = isImagePart ? "image/png" : part.mediaType ?? "application/octet-stream";
+  return { source, fallbackType, isImagePart };
+}
+async function resolvePart(fetchImpl, part, index, signal, limits) {
+  const { source, fallbackType } = attachmentSource(part);
   const name = safeName(part.name, fallbackType, index);
   if (typeof source !== "string" || !source)
     throw new CapyError("invalid_request", "附件缺少内容（data URL / http(s) URL / base64）");
@@ -231,7 +235,23 @@ export async function collectAttachments(messages, options = {}) {
   const directFetch = settings.directFetch ?? settings.fetchImpl;
   const cleaned = [];
   const attachments = [];
-  let totalBytes = 0;
+  let totalBytes = 0, count = 0;
+  // 选择范围前只构造稳定的文字占位。下载、解码以及同一请求补传时的累计限额在这里执行。
+  async function materialize(selected, signal = settings.signal) {
+    if (count + selected.length > limits.maxFiles)
+      throw new CapyError("invalid_request", `附件数量超过上限（最多 ${limits.maxFiles} 个）`);
+    const files = [];
+    for (const { part, index, messageIndex } of selected) {
+      signal?.throwIfAborted();
+      const file = await resolvePart(directFetch, part, index, signal, limits);
+      totalBytes += file.bytes.length;
+      if (totalBytes > limits.maxTotalBytes)
+        throw new CapyError("invalid_request", "附件总大小超过上限（128 MiB）");
+      files.push({ ...file, messageIndex, sha256: sha256OfBytes(file.bytes) });
+    }
+    count += files.length;
+    return files;
+  }
   for (let messageIndex = 0; messageIndex < messages.length; messageIndex += 1) {
     const message = messages[messageIndex];
     if (!message || typeof message !== "object" || Array.isArray(message))
@@ -251,20 +271,18 @@ export async function collectAttachments(messages, options = {}) {
         continue;
       }
       if (part.type === "image_url" || part.type === "input_image" || part.type === "image" || part.type === "file" || part.type === "input_file") {
-        if (attachments.length >= limits.maxFiles) {
-          throw new CapyError("invalid_request", `附件数量超过上限（最多 ${limits.maxFiles} 个）`);
-        }
-        const attachment = await resolvePart(directFetch, part, attachments.length, settings.signal, limits);
-        totalBytes += attachment.bytes.length;
-        if (totalBytes > limits.maxTotalBytes) {
-          throw new CapyError("invalid_request", "附件总大小超过上限（128 MiB）");
-        }
-        attachment.messageIndex = messageIndex;
-        attachment.sha256 = sha256OfBytes(attachment.bytes);
-        attachments.push(attachment);
+        const item = { part, messageIndex, index: attachments.length };
+        const { source, fallbackType, isImagePart } = attachmentSource(part);
+        const type = mediaTypeOf(/^data:([^;,]{1,256})/u.exec(source)?.[1], fallbackType);
+        const attachment = settings.defer ? { name: safeName(part.name, type, item.index), mediaType: type }
+          : (await materialize([item]))[0];
+        attachments.push(settings.defer ? item : attachment);
         const image = /^image\//u.test(attachment.mediaType);
         parts.push({
           type: "text",
+          // DSH 会重编码内联图片。文件及远程地址另附来源摘要，避免同名替换误命中。
+          ...settings.defer && (!isImagePart || /^https?:/iu.test(source))
+            ? { attachmentDigest: sha256OfBytes(source) } : {},
           text: `${image ? "[图片" : "[附件"}: ${attachment.name}]`
         });
         continue;
@@ -272,7 +290,7 @@ export async function collectAttachments(messages, options = {}) {
     }
     cleaned.push({ ...message, content: parts });
   }
-  return { messages: cleaned, attachments };
+  return { messages: cleaned, attachments, ...settings.defer ? { materialize } : {} };
 }
 
 // 仅保存已确认的 fileId。名称、媒体类型和消息下标始终来自当前请求。

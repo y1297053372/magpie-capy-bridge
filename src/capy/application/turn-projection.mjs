@@ -68,7 +68,14 @@ export function isSnapshotOnly(message) {
   return isToolImageEcho(message) || isRuntimeMemory(message) || snapshotText(textOfContent(message.content ?? "").trim());
 }
 
-// 只为新投影视图标记独立的客户端快照。旧工具回填和全历史判据保持原范围。
+export function isBackgroundNotice(message) {
+  if (message?.role !== "user" || message.toolCalls?.length || message.toolCallId) return false;
+  if (message.source?.kind === "tool-jobs") return true;
+  return isSingleUserText(message)
+    && /^(?:<system-reminder>\s*)?(?:<task[-_]notification\b|<background[-_]task\b|background (?:job|task)\b[^\r\n]{0,1024}\b(?:finished|completed|failed|cancelled|canceled)\b|job_list$)/iu
+      .test(textOfContent(message.content).trim());
+}
+
 function clientSnapshot(raw) {
   if (raw.length > 4096) return false;
   if (raw.startsWith("<environment_context>"))
@@ -79,6 +86,11 @@ function clientSnapshot(raw) {
 // 同一条消息可同时是工具路径的旧快照、全历史更新和时间提醒。
 // 类型只描述内容，历史换位还要区分真正的记忆和完整提醒，不能按类型放宽校验。
 export function inspectMessage(message) {
+  if (isBackgroundNotice(message) || (message.role === "user" && !message.toolCalls?.length && !message.toolCallId
+    && ["ptc-mode", "memory-snapshot-retired"].includes(message.source?.kind))) {
+    return { kind: "turn_update", memory: false, reminder: message.source?.kind ?? "tool-jobs",
+      snapshotOnly: true, turnUpdate: true };
+  }
   const image = isToolImageEcho(message);
   const memory = isRuntimeMemory(message);
   if (image || memory) return {
@@ -109,6 +121,29 @@ export function classifyMessage(message) {
   if (isSystemRole(message.role)) return "system";
   if (message.role !== "user") return "core";
   return inspectMessage(message).kind;
+}
+
+// 投递和问题检测共用正文边界。摘要核对仍保留所有原始消息。
+export function isPassiveUser(message) {
+  return message.role === "user" && !message.toolCallId && !message.toolCalls?.length
+    && classifyMessage(message) !== "core";
+}
+
+export function isToolContext(message) {
+  if (message.role !== "user" || message.toolCalls?.length || message.toolCallId) return false;
+  const view = inspectMessage(message);
+  return view.snapshotOnly || view.kind === "snapshot" || view.reminder === "ptc-mode";
+}
+
+export function promptMessages(messages, native = true, { includeUpdates = false } = {}) {
+  return messages.filter(m => {
+    if (m.role !== "user" || m.toolCallId || m.toolCalls?.length) return true;
+    const view = inspectMessage(m);
+    if (["tool-jobs", "memory-snapshot-retired", "ptc-mode"].includes(view.reminder)) return false;
+    // 换位与压缩已核实本轮问题，保留随行的完整记忆和环境更新。通知不能借此进入正文。
+    if (includeUpdates && (view.memory || view.reminder)) return true;
+    return !native || view.kind === "core";
+  });
 }
 
 // 下标始终指向原始消息。三组索引分别对应 core、turn_update 和 clock_reminder，

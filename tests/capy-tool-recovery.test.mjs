@@ -153,6 +153,16 @@ test("recoveryQuestions 需要整批唯一编号、实际交付记录和新问�
   assert.equal(recoveryQuestions(offer, batch, [...messages.slice(0, -1), image], true), undefined);
 });
 
+test("超时恢复不能把完整环境提醒或后台消息当问题，也不把它们选为附件来源", () => {
+  const offer = { ids: new Set(["a"]) };
+  const update = user("<system-reminder>\nCurrent runtime context: none. Earlier runtime-context snapshots no longer apply.\n</system-reminder>");
+  const notice = { ...user("done"), source: { kind: "tool-jobs" } };
+  const input = [calls("a"), result("a"), update, notice];
+  assert.equal(recoveryQuestions(offer, latestToolReturn(input), input, false), undefined);
+  const next = [...input, user("next"), update];
+  assert.deepEqual(recoveryQuestions(offer, latestToolReturn(next), next, false), new Set([4]));
+});
+
 test("原地超时恢复必须复核同一实例、交付、目录、引用和整批终态", () => {
   const entry = { heldTool: true, jamId: "jam", generation: 1, sentCount: 2, prefixHash: "p", toolRecovery: {} };
   const offersByEntry = new WeakMap();

@@ -64,8 +64,7 @@ function plainText(message) {
 
 export function isQuestion(message) {
   if (message.role !== "user" || message.toolCallId || message.toolCalls?.length || message.name
-    || message.source?.kind === "tool-jobs" || message.source?.kind === "memory-snapshot-retired"
-    || isCompactionSummaryMessage(message) || inspectMessage(message).snapshotOnly) return false;
+    || isCompactionSummaryMessage(message) || inspectMessage(message).kind !== "core") return false;
   const text = plainText(message).trim();
   return text && !IMAGE_ECHO.test(text)
     && !/^(?:<system-reminder>|<task[-_]notification\b|<background[-_]task\b|background (?:job|task)\b|job_list$|MNEMON RUNTIME MEMORY SNAPSHOT\b)/iu.test(text);
@@ -111,21 +110,23 @@ export function inspectSidechat(messages) {
 function verifiedPrefix(entry, fork, messages, digests) {
   const prior = entry.sentHistory;
   if (!prior || !entry.replyHash || !entry.sentCount || !entry.prefixHash || prior.count > entry.sentCount) return false;
-  let end = fork.first;
-  // Responses 的正文与并行 function_call 可以分别占用独立的 assistant 项。
-  if (replyDigest(fork.echo) !== entry.replyHash) {
-    const text = messages[--end];
-    if (fork.echo.content || text?.role !== "assistant" || text.toolCalls?.length
-      || replyDigest({ ...fork.echo, content: text.content }) !== entry.replyHash) return false;
+  function matches(end, echo) {
+    if (replyDigest(echo) !== entry.replyHash) return false;
+    const prefix = digests.slice(0, end).filter(d => d !== "system");
+    if (prefix[0] !== prior.first || !messages.slice(0, end).some(m => !auxiliary(m) && isQuestion(m))) return false;
+    return (prefix.length === prior.count && hashDigests(prefix) === prior.hash)
+      || (prefix.length === prior.count - 1 && prior.withoutMemory && memoryPrefix(messages, digests, end) === prior.withoutMemory);
   }
-  const prefix = digests.slice(0, end).filter(d => d !== "system");
-  if (prefix[0] !== prior.first || !messages.slice(0, end).some(m => !auxiliary(m) && isQuestion(m))) return false;
-  return (prefix.length === prior.count && hashDigests(prefix) === prior.hash)
-    || (prefix.length === prior.count - 1 && prior.withoutMemory && memoryPrefix(messages, digests, end) === prior.withoutMemory);
+  if (matches(fork.first, fork.echo)) return fork.first;
+  // Responses 空正文和无正文的调用摘要相同。只有前缀和整批答复同时吻合才移动边界。
+  const end = fork.first - 1;
+  const text = messages[end];
+  if (!fork.echo.content && text?.role === "assistant" && !text.toolCalls?.length && !text.name && !text.toolCallId
+    && matches(end, { ...fork.echo, content: text.content })) return end;
 }
 
 // 同步读取父核对点，跨过这个边界只保留子键和输入证据。父回填可立即推进或释放原桥。
-export function sidechatScope(ctx, scope) {
+export function sidechatScope(ctx, scope, verifyParent) {
   const { options, account, session, modelId, bridgeClientRoot, request, run, reuse, toolBridgeHub } = ctx;
   const { sidechat: fork, targetKey, inputDigests } = reuse;
   const registry = options.conversations;
@@ -151,8 +152,11 @@ export function sidechatScope(ctx, scope) {
       && point.sentCount === entry.sentCount && point.prefixHash === entry.prefixHash
       && point.count === fork.ids.size && point.batchHash === fork.batchHash;
   });
-  if (!parent || !verifiedPrefix(parent, fork, request.messages, digests)
-    || !registry.matchesDisk(account, parent.key, undefined, null)) reject();
+  if (!parent || (verifyParent && !verifyParent(parent)) || !registry.matchesDisk(account, parent.key, undefined, null)) reject();
+  const boundary = verifiedPrefix(parent, fork, request.messages, digests);
+  if (!boundary) reject();
+  fork.first = boundary;
+  if (verifyParent && parent.toolRecovery.batchId) return child;
   const context = toolBridgeHub.contextOf?.(parent.jamId);
   if (!context && (reuse.hasPending(parent.jamId) || reuse.hasReservation(parent.jamId))) reject();
   if (context && (context.closed || context.offeredCallIds?.size !== fork.ids.size
@@ -170,7 +174,8 @@ export function sidechatMessages(messages, fork) {
   const history = [];
   for (let i = 0; i < fork.first; i++) {
     const m = messages[i];
-    if (m.role === "tool" || m.toolCalls?.length || isToolImageEcho(m)) continue;
+    if (m.role === "tool" || m.toolCalls?.length || isToolImageEcho(m)
+      || (m.role === "user" && inspectMessage(m).kind !== "core")) continue;
     const content = plainText(m);
     if (content.trim() && !IMAGE_ECHO.test(content.trim())) history.push({ role: m.role, content });
   }

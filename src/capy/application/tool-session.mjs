@@ -1,8 +1,9 @@
 import { textOfContent } from "../domain/chat.mjs";
 import { CapyError, nativeToolLimitExceeded, unconfirmedToolResult } from "../domain/errors.mjs";
-import { isToolImageEcho, toolImagesByCall } from "./attachments.mjs";
+import { toolImagesByCall } from "./attachments.mjs";
+import { isPassiveUser } from "./turn-projection.mjs";
 import { forcedToolName, isBridgeableHandler, nativeToolCode, rewriteCapyTools } from "./tool-bridge.mjs";
-import { matchesSettledBatch, subscriptionFailureReason } from "./tool-recovery.mjs";
+import { matchesSettledBatch, pendingBelongsTo, subscriptionFailureReason } from "./tool-recovery.mjs";
 
 const RESULT_PROGRESS = new Set(["delta", "final", "reasoning", "held_tool", "native_tool", "done", "failed", "error", "compact"]);
 
@@ -75,7 +76,7 @@ export function createToolBridgeLifecycle({
   }
 
   async function settleToolReturn({
-    recheckReturn, returnBatch, deltaMessages, deliveredCallIds, entry, bridgeClientRoot,
+    recheckReturn, returnBatch, deltaMessages, deliveredCallIds, entry, delivery, bridgeClientRoot,
     nativeBridgeEvents, declaredScope, incremental, clock, logger, unwrittenResultGraceMs,
   }) {
     if (!session || !preservePending || returnStarted || finished) throw unconfirmedToolResult();
@@ -97,14 +98,17 @@ export function createToolBridgeLifecycle({
       throw new CapyError("upstream_unavailable", "实时订阅未确认，工具结果尚未回填。请稍后重试回填，不要重复执行工具。", { cause });
     }
 
-    const { settled, unwritten } = settleMatchedResults(hub, jamId, requestNo, matchedToolResults, deltaMessages);
+    if (delivery?.offer?.proof && !delivery.offer.beginSettlement(matchedToolResults.length)) throw unconfirmedToolResult();
+    const { settled, unwritten } = settleMatchedResults(hub, jamId, requestNo, matchedToolResults, deltaMessages, delivery);
     preservePending = false;
-    batchSettled = Boolean(nativeBridgeEvents && declaredScope && !incremental && !returnBatch.userTail
-      && matchesSettledBatch(entry, settled, deliveredCallIds, () => hub.contextOf(jamId)?.clientRoot ?? bridgeClientRoot));
+    const offered = incremental && delivery?.offer?.proof && !deliveredCallIds.size ? delivery.offer.ids : deliveredCallIds;
+    batchSettled = Boolean(nativeBridgeEvents && ((declaredScope && !incremental) || delivery?.offer?.proof) && !returnBatch.userTail
+      && matchesSettledBatch(entry, settled, offered, () => hub.contextOf(jamId)?.clientRoot ?? bridgeClientRoot));
 
     // 只清理上轮已交付却未回传的调用。迟到的并行调用仍要留给下一次交付。
     for (const pending of hub.pendingFor(jamId)) {
-      if (!settled.has(pending.callId) && deliveredCallIds.has(pending.callId)) {
+      if (!settled.has(pending.callId) && offered.has(pending.callId)
+        && pendingBelongsTo(pending, hub.contextOf(jamId), delivery)) {
         hub.fail(jamId, pending.callId, "客户端返回了同批其他工具的结果，但缺少本次调用的结果。工具可能已执行，请先检查文件或进程状态，避免重复操作。",
           { reason: "missing_result" });
         if (pending.completion?.delivered === false) unwritten.push(pending.completion);
@@ -180,9 +184,9 @@ export function createToolBridgeLifecycle({
   };
 }
 
-function settleMatchedResults(hub, jamId, requestNo, matchedToolResults, deltaMessages) {
+function settleMatchedResults(hub, jamId, requestNo, matchedToolResults, deltaMessages, delivery) {
   const newUserText = deltaMessages
-    .filter((message) => message.role === "user" && !isToolImageEcho(message))
+    .filter((message) => message.role === "user" && !isPassiveUser(message))
     .map((message) => textOfContent(message.content).trim())
     .filter(Boolean)
     .join("\n\n");
@@ -198,7 +202,7 @@ function settleMatchedResults(hub, jamId, requestNo, matchedToolResults, deltaMe
     hub.delivery?.("matched", { request: requestNo, call: pending?.deliveryId });
     // 前一项的同步响应也可能触发下一项取消。每次写回都核实同一个活对象。
     if (!pending || pending.settled || hub.contextOf(jamId)?.pending.get(message.toolCallId) !== pending
-      || hub.findByCallId(message.toolCallId) !== pending) throw unconfirmedToolResult();
+      || hub.findByCallId(message.toolCallId) !== pending || !pendingBelongsTo(pending, hub.contextOf(jamId), delivery)) throw unconfirmedToolResult();
     const images = pending?.image ? pendingImages.get(message.toolCallId) ?? [] : [];
     const accepted = hub.settle(jamId, message.toolCallId, {
       content: `${content}${suffix}`,

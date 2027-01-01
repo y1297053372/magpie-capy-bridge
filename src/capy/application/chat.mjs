@@ -1,5 +1,5 @@
 import { accountKey } from "../domain/account.mjs";
-import { CapyError } from "../domain/errors.mjs";
+import { CapyError, unconfirmedToolResult } from "../domain/errors.mjs";
 import { threadUnavailable } from "./thread-state.mjs";
 import { isSessionExpired, withFreshJwt } from "./session-jwt.mjs";
 import {
@@ -224,12 +224,16 @@ export class ChatUseCase {
       return undefined;
     }
   }
-  registerBridgeContext(jamId, session, request, clientTools, reason, clientRoot = "", attachmentTypes) {
+  registerBridgeContext(jamId, session, request, clientTools, reason, clientRoot = "", attachmentTypes, ownerHash, delivery) {
     const hub = this.options.toolBridge;
     if (!hub || !jamId)
       return null;
+    const active = hub.contextOf?.(jamId);
+    if ((active?.ownerHash && active.ownerHash !== ownerHash)
+      || (delivery?.offer?.proof && active?.delivery !== delivery.offer.proof))
+      throw unconfirmedToolResult();
     const context = hub.register(jamId, {
-      attachmentTypes,
+      attachmentTypes, ownerHash,
       // 只有匹配工具结果的续轮可能省略声明，此时沿用本 jam 仍在等待的上下文。
       clientTools: request.tools === undefined ? undefined : clientTools,
       clientRoot,
@@ -292,6 +296,12 @@ export class ChatUseCase {
   async* stream(session, request, run = {}, preflightFiles = false) {
     const compaction = this.options.compactionBridge && (run.compaction
       ?? this.prepareCompaction(run.conversation, run.modelId ?? request.model, request.messages));
+    if (!compaction?.summary && request.previousResponseId && run.reuseEntry
+      && !this.options.conversations?.isCurrentResponse?.(request.previousResponseId, run.reuseEntry, run.conversation)) {
+      const reason = "previous_response_id 已失效，请去掉引用并重发完整对话历史。";
+      if (latestToolReturn(request.messages)) throw unconfirmedToolResult(reason);
+      throw new CapyError("invalid_request", reason);
+    }
     yield* withTurnLease({ options: this.options, run, compaction }, (acquire, release) =>
       this.streamTurn(session, request, run, acquire, release, preflightFiles, compaction));
   }
@@ -356,7 +366,8 @@ export class ChatUseCase {
     // 在上传、流前暂停和重新订阅后分别复核，不能把失效的回填转成普通消息。
     ctx.recheckReturn = () => {
       reuse.checks.assertCurrent(entry);
-      verifyToolReturn(track.toolBridgeHub, entry, reuse.returnBatch, reuse.incremental);
+      verifyToolReturn(track.toolBridgeHub, entry, reuse.returnBatch, reuse.incremental, reuse.delivery);
+      if (run.currentClientRoot && run.currentClientRoot() !== track.bridgeClientRoot) throw unconfirmedToolResult();
     };
     if (continuation) ctx.recheckReturn();
     if (reuse.historyKind === "memory_shift" || reuse.interruptedRecovery || reuse.timedOutRecovery)

@@ -5,8 +5,11 @@ import { sessionOfAuth } from "./magpie-auth.mjs"
 import { estimateTokens, estimateTokensOfMessages } from "../platform/token-estimate.mjs"
 import { collectAttachments } from "../../application/attachments.mjs"
 import { withFreshJwt } from "../../application/session-jwt.mjs"
+import { sameExecutor } from "../../application/response-lineage.mjs"
+import { digest } from "../../application/history-digest.mjs"
 import { latestToolReturn } from "../../application/tool-recovery.mjs"
 import { isSyntheticToolResult } from "../../application/sidechat-fork.mjs"
+import { isPassiveUser } from "../../application/turn-projection.mjs"
 import { redirectFrameworkReadStream } from "../../application/framework-reads.mjs"
 import { applyResponseOptions, parseResponseOptions, responseFormatDirective } from "../../application/request-options.mjs"
 import { guardRegionRefusalStream } from "../../application/response-guards.mjs"
@@ -132,41 +135,47 @@ export function requestHeader(input, init, name) {
   return ""
 }
 
-export function conversationOf(input, init, route = "") {
-  const clientFingerprint = `${route}|${requestHeader(input, init, "originator").trim()}|${requestHeader(input, init, "user-agent").trim()}`
-  const magpieSession = requestHeader(input, init, "x-magpie-session").trim() || requestHeader(input, init, "x-magpie-session-id").trim()
-  const magpieSubagent = requestHeader(input, init, "x-magpie-subagent").trim() || requestHeader(input, init, "x-magpie-subagent-id").trim()
-  const magpieParent = requestHeader(input, init, "x-magpie-parent-subagent").trim() || requestHeader(input, init, "x-magpie-parent-subagent-id").trim()
-  if (magpieSession || magpieSubagent)
-    return { clientFingerprint, sessionId: magpieSession, subagentId: magpieSubagent, parentSubagentId: magpieParent, declared: true }
-  const opencodeParent = requestHeader(input, init, "x-opencode-parent-session-id").trim()
-  const opencodeSession = requestHeader(input, init, "x-opencode-session-id").trim()
-    || requestHeader(input, init, "x-opencode-session").trim()
-  if (opencodeParent)
-    return { clientFingerprint, sessionId: opencodeParent, subagentId: opencodeSession, parentSubagentId: "", declared: true }
-  if (opencodeSession)
-    return { clientFingerprint, sessionId: opencodeSession, subagentId: "", parentSubagentId: "", declared: true }
-  const claudeSession = requestHeader(input, init, "x-claude-code-session-id").trim()
-  if (claudeSession)
-    return {
-      clientFingerprint,
-      sessionId: claudeSession,
-      subagentId: requestHeader(input, init, "x-claude-code-agent-id").trim(),
-      parentSubagentId: requestHeader(input, init, "x-claude-code-parent-agent-id").trim(),
-      declared: true,
+// 按来源保留所有非空声明。优先级只决定兼容字段，不授予覆盖另一执行者的权限。
+export function resolveConversationIdentity(input, init, route = "") {
+  const header = name => requestHeader(input, init, name).trim()
+  const clientFingerprint = `${route}|${header("originator")}|${header("user-agent")}`
+  const sources = []
+  function collect(trust, role, ...names) {
+    let first = ""
+    for (const source of names) {
+      const value = header(source)
+      if (!value) continue
+      sources.push({ trust, role, source, value })
+      first ||= value
     }
-  const generic = requestHeader(input, init, "x-magpie-conversation").trim()
-    || requestHeader(input, init, "x-capy-session").trim()
-    || requestHeader(input, init, "x-session-id").trim()
-    || requestHeader(input, init, "x-session-affinity").trim()
-    || requestHeader(input, init, "session-id").trim()
-    || requestHeader(input, init, "session_id").trim()
-    || requestHeader(input, init, "x-conversation-id").trim()
-    || requestHeader(input, init, "conversation-id").trim()
-    || requestHeader(input, init, "x-multi-turn-session-id").trim()
-    || requestHeader(input, init, "x-litellm-session-id").trim()
-    || requestHeader(input, init, "x-tfy-conversation-id").trim()
-  return { clientFingerprint, sessionId: generic, subagentId: "", parentSubagentId: "", declared: Boolean(generic) }
+    return first
+  }
+  const session = collect("host", "session", "x-magpie-session", "x-magpie-session-id")
+  const worker = collect("host", "agent", "x-magpie-subagent", "x-magpie-subagent-id")
+  const parent = collect("host", "parent", "x-magpie-parent-subagent", "x-magpie-parent-subagent-id")
+  const ocParent = collect("native", "session", "x-opencode-parent-session-id")
+  const oc = collect("native", ocParent ? "agent" : "session", "x-opencode-session-id", "x-opencode-session")
+  const claude = collect("native", "session", "x-claude-code-session-id")
+  const agent = collect("native", "agent", "x-claude-code-agent-id")
+  const lead = collect("native", "parent", "x-claude-code-parent-agent-id")
+  const generic = collect("fallback", "session", "x-magpie-conversation", "x-capy-session", "x-session-id",
+    "x-session-affinity", "session-id", "session_id", "x-conversation-id", "conversation-id",
+    "x-multi-turn-session-id", "x-litellm-session-id", "x-tfy-conversation-id")
+  const [sessionId, subagentId, parentSubagentId] = session || worker ? [session, worker, parent]
+    : ocParent || oc ? [ocParent || oc, ocParent ? oc : "", ""]
+    : [claude || generic, agent, lead || parent]
+  const selected = { session: sessionId, agent: subagentId, parent: parentSubagentId }
+  const composite = (ocParent && !oc) || sources.some(({ role, value }) => selected[role] !== value)
+  return {
+    conversation: { clientFingerprint, sessionId, subagentId, parentSubagentId, declared: Boolean(sources.length) },
+    sources, identityHash: composite ? digest(JSON.stringify(sources)) : "",
+  }
+}
+
+export function conversationOf(input, init, route = "") {
+  const { conversation, identityHash, sources } = resolveConversationIdentity(input, init, route)
+  // 宿主也使用此接口读取原有五个字段，原始头值不参与展开或序列化。
+  return Object.defineProperties(conversation, { identityHash: { value: identityHash }, sources: { value: sources } })
 }
 
 export function decodeHeaderPath(value) {
@@ -376,19 +385,26 @@ async function encodeOutput(events, meta, usageState, { isResponses, stream, onC
 }
 
 // 复用边界由持锁的会话层决定。按原始消息下标延迟选择，允许发送时才补传前缀。
-function bindUploads(attachments, uploadAttachments, session, signal) {
+function bindUploads(prepared, uploadAttachments, session, signal) {
   return async (start, end = Infinity, indexes) => {
-    const selected = attachments.filter(a => a.messageIndex >= start && a.messageIndex < end
-      && (!indexes || indexes.has(a.messageIndex)))
+    const selected = prepared.attachments.filter(a => a.messageIndex >= start && a.messageIndex < end
+      && (!indexes || indexes.has(a.messageIndex)) && !isPassiveUser(prepared.messages[a.messageIndex]))
     if (!selected.length) return []
-    const entries = await uploadAttachments(session, selected, signal)
+    const entries = await uploadAttachments(session, await prepared.materialize(selected, signal), signal)
     return entries.map(entry => entry.file)
   }
 }
 
-function previousResponse(conversations, responseId, messages, session) {
+function previousResponse(conversations, responseId, messages, session, conversation, stream) {
   const entry = conversations.getResponse(responseId, { accountKey: accountKey(session), orgId: session.orgId })
-  if (entry) return entry
+  if (entry && (!conversations.isCurrentResponse || conversations.isCurrentResponse(responseId, entry, conversation))) return entry
+  // 同一执行者的流式旧回填按已有 SSE 协议交付失败终态，生成器在取锁前拒绝。
+  if (entry && stream && sameExecutor(entry, conversation) && latestToolReturn(messages)) return entry
+  if (entry) {
+    const reason = "previous_response_id 已落后、归属不符或缺少版本证据，请去掉引用并重发完整对话历史。"
+    if (latestToolReturn(messages)) throw unconfirmedToolResult(reason)
+    throw new CapyError("invalid_request", reason)
+  }
   if (latestToolReturn(messages))
     throw unconfirmedToolResult("previous_response_id 不存在或已过期。")
   throw new CapyError("invalid_request", "previous_response_id 不存在或已过期")
@@ -411,16 +427,18 @@ async function handleCompletion(deps, { session, input, init, route, signal, isR
   const model = models.find(item => item.id === modelId)
   const reasoningMode = reasoningModeOf(request, model)
   const prepared = await collectAttachments(messages, {
+    defer: true,
     fetchImpl: deps.fetchImpl,
     directFetch: deps.attachmentFetch,
     ...(signal ? { signal } : {}),
   })
   const conversation = conversationOf(input, init, route)
-  const responseId = isResponses ? `resp_${ids.ulid()}` : ""
+  if (request.conversationId) conversation.conversationId = request.conversationId
+  const responseId = isResponses ? `resp_${ids.ulid()}` : `chatcmpl-${ids.ulid()}`
   // 摘要先认领一次。即使正文恰好是工具 JSON，也不能转成客户端工具，或查找主线程引用。
   const compaction = deps.compactionBridge && chat.prepareCompaction(conversation, modelId, prepared.messages)
   const previousEntry = !compaction?.summary && isResponses && request.previousResponseId
-    ? previousResponse(deps.conversations, request.previousResponseId, messages, session)
+    ? previousResponse(deps.conversations, request.previousResponseId, messages, session, conversation, request.stream)
     : undefined
 
   // SSE 返回后仍可取消。只唤醒当前请求，由持有线程的生成器统一中断。
@@ -433,13 +451,13 @@ async function handleCompletion(deps, { session, input, init, route, signal, isR
     modelId,
     ...(reasoningMode ? { reasoningMode } : {}),
     ...(prepared.attachments.length ? {
-      uploadFiles: bindUploads(prepared.attachments, uploadAttachments, session, runSignal),
+      uploadFiles: bindUploads(prepared, uploadAttachments, session, runSignal),
     } : {}),
     ...(workDir ? { workDir } : {}),
     ...(clientWorkDir ? { clientWorkDir, verifiedRoot: existingMessageRoot } : {}),
     currentClientRoot: () => isExistingDirectory(clientWorkDir) ? clientWorkDir : "",
     ...(model?.ads === true ? { adsModel: true } : {}),
-    conversation: request.conversationId ? { ...conversation, conversationId: request.conversationId } : conversation,
+    conversation, outputId: responseId,
     ...(previousEntry ? { reuseEntry: previousEntry } : {}),
     ...(body.previous_response_id ? { hasPreviousResponseId: true } : {}),
     ...(isResponses && (request.conversationId || request.previousResponseId) ? { deltaInput: true } : {}),
@@ -458,7 +476,7 @@ async function handleCompletion(deps, { session, input, init, route, signal, isR
     ? await chat.openAttachmentStream(session, chatRequest, run)
     : chat.stream(session, chatRequest, run)
   const meta = {
-    id: isResponses ? responseId : `chatcmpl-${ids.ulid()}`,
+    id: responseId,
     model: modelId,
     created: Math.floor(clock.now() / 1000),
   }

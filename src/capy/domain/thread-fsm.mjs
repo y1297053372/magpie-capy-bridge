@@ -44,8 +44,7 @@ export function turnEventOf({
   });
 }
 
-// 每次活跃写入都显式覆盖上一批的交付标记和核对点。增量、无声明范围等请求
-// 没有可持久化的核对点，也要写入 undefined，不能继承上一批的恢复权限。
+// 每次活跃写入都显式覆盖上一批的交付标记和核对点，不能继承上一批的恢复权限。
 function activePatch(entry, event) {
   const patch = {
     replyHash: event.replyHash, needsProbe: event.needsProbe === true,
@@ -77,7 +76,7 @@ function activePatch(entry, event) {
         throw new TypeError("已结算批次中断缺少历史摘要");
       return {
         ...failed, rewindPoints: undefined,
-        toolRecovery: { ...point, interrupted: { count, hash, attempted: false } },
+        toolRecovery: { ...point, ...point.batchId ? { state: "interrupted" } : {}, interrupted: { count, hash, attempted: false } },
       };
     }
     default:

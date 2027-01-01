@@ -3,6 +3,7 @@ import { tokenCount } from "../domain/context-usage.mjs";
 import { CapyError } from "../domain/errors.mjs";
 import { isAbort } from "./thread-ops.mjs";
 import { threadUnavailable } from "./thread-state.mjs";
+import { promptMessages } from "./turn-projection.mjs";
 
 export const DEFAULT_CONTEXT_WARN_RATIO = 0.8;
 export const DEFAULT_CONTEXT_ROTATE_RATIO = 0.95;
@@ -99,7 +100,7 @@ export async function prepareContextRotation({
       && options.clock.now() - entry.lastRotationAt < Number(options.contextRotateCooldownMs ?? DEFAULT_CONTEXT_ROTATE_COOLDOWN_MS))
     return defer("cooldown", fields);
   if (entry.rotationAwaitingLow) return defer("awaiting_low", fields);
-  const prompt = buildPrompt(messages, {
+  const prompt = buildPrompt(promptMessages(messages, Boolean(options.toolBridge)), {
     toolInstruction: promptInstruction, nonce: options.ids.uuid(), allowTruncation: false,
   });
   if (prompt === null)

@@ -3248,7 +3248,8 @@ test("用量边界：高位持续超过冷却及重启不反复轮换，低于�
   f.app.getContextUsage = async () => { f.reads.usage++; return { usedTokens: sequence.shift() }; };
   const next = async (elapsed, expectedJam, expectedReason) => {
     now += elapsed;
-    await collect(f.turn([...history]));
+    const responseId = sequence.length === 1 ? "next-response" : "turn-" + history.length;
+    await collect(f.turn([...history], { responseId }));
     const current = f.chat.options.conversations.get(f.key);
     assert.equal(current.busy, false);
     assert.equal(current.jamId, expectedJam);

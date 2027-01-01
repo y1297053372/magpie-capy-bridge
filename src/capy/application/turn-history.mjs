@@ -136,7 +136,7 @@ export function declaredHistory(messages, digests, canReconcile, hasToolReturn =
       if (projected.memory) {
         if (memory !== undefined) return { reason: "memory_tail" };
         memory = index;
-      } else if (!projected.reminder) {
+      } else if (!projected.reminder && projected.kind !== "snapshot") {
         if (question !== undefined || projected.snapshotOnly) return { reason: "memory_tail" };
         question = index;
         continue;
@@ -173,7 +173,7 @@ export function declaredHistory(messages, digests, canReconcile, hasToolReturn =
     const length = messages.length - start;
     if (length < 1 || length > MAX_TAIL) return { reason: "tail_limit" };
     const tail = messages.slice(start).map(inspectMessage);
-    if (tail.every(item => item.turnUpdate)) return { reason: "snapshot_only" };
+    if (tail.every(item => item.turnUpdate || item.kind === "snapshot")) return { reason: "snapshot_only" };
     if (!ambiguousHistoryChange(entry, messages, digests, start)) return { kind: "reconciled", start, length };
     if (point) {
       if (tail[0].turnUpdate) return { reason: "no_question" };
@@ -192,5 +192,5 @@ export function declaredHistory(messages, digests, canReconcile, hasToolReturn =
     }
     return false;
   }
-  return { canReconcile, offset, select, changed, repeatsMemoryTurn, independentBranch, previousPrefix, firstTurn, onlySnapshots };
+  return { canReconcile, offset, memoryBoundary, select, changed, repeatsMemoryTurn, independentBranch, previousPrefix, firstTurn, onlySnapshots };
 }

@@ -12,6 +12,7 @@ import { finalizeTurnThread } from "./turn-finalize.mjs";
 import { HISTORY_RECOVERY_INSTRUCTION, HISTORY_RECOVERY_NOTICE } from "./turn-prompt.mjs";
 import { missingRecoveryThread } from "./turn-reuse.mjs";
 import { hashDigests } from "./conversation.mjs";
+import { promptMessages } from "./turn-projection.mjs";
 
 function isAdsBlocked(error) {
   return isAdsNotLoadedError(error) || error?.detail === "ads_not_loaded" || error?.code === "ads_not_loaded"
@@ -50,11 +51,11 @@ function registerTools(ctx, jamId, recovery) {
   const { toolBridgeHub, toolBridge, clientTools, nativeToolBlockReason, bridgeClientRoot } = track;
   if (recovery) {
     chat.registerBridgeContext(jamId, session, { tools: [], toolChoice: "none", recoveryTextOnly: true },
-      [], HISTORY_RECOVERY_INSTRUCTION, bridgeClientRoot, attachmentTypes);
+      [], HISTORY_RECOVERY_INSTRUCTION, bridgeClientRoot, attachmentTypes, reuse.ownerHash);
   } else if (toolBridgeActive) {
     if (reuse.reused && !continuation)
       toolBridgeHub.failAll(jamId, "调用方没有回传工具结果，请重新发起。", { reason: "missing_result" });
-    chat.registerBridgeContext(jamId, session, request, clientTools, nativeToolBlockReason, bridgeClientRoot, attachmentTypes);
+    chat.registerBridgeContext(jamId, session, request, clientTools, nativeToolBlockReason, bridgeClientRoot, attachmentTypes, reuse.ownerHash, reuse.delivery);
   } else if (toolBridge) {
     options.nativeToolGuard?.block(jamId, nativeToolBlockReason);
   } else if (reuse.reused) {
@@ -81,7 +82,7 @@ async function replaceMissingThread(ctx) {
   if (dropped === false)
     throw new CapyError("upstream_unavailable", "会话已由其他请求重建，请核对后重试");
   if (key) await reuse.checks.acquireReplacement(true);
-  ctx.prompt = buildPrompt(request.messages, { toolInstruction: track.promptInstruction, nonce: options.ids.uuid() });
+  ctx.prompt = buildPrompt(promptMessages(request.messages, Boolean(track.toolBridgeHub)), { toolInstruction: track.promptInstruction, nonce: options.ids.uuid() });
   await ctx.restoreHistoryFiles();
 }
 
@@ -113,8 +114,15 @@ async function sendToThread(ctx) {
       clientKey: ctx.clientKey,
     };
     // 换票只重试这次投递，沿用已选定的线程和 clientKey。
-    const receipt = await withJwt(run.signal, jwt => options.app.sendMessage(jwt, session.orgId, thread.id, input,
-      run.signal, session.clientId, interruptedRecovery || memoryTurn ? { retry: false } : undefined));
+    const receipt = await withJwt(run.signal, jwt => {
+      // 设备准备、上传或换票期间，另一实例可能已推进该响应节点。
+      if (ctx.request.previousResponseId) {
+        reuse.checks.assertCurrent(entry);
+        reuse.checks.checkDisk();
+      }
+      return options.app.sendMessage(jwt, session.orgId, thread.id, input,
+        run.signal, session.clientId, interruptedRecovery || memoryTurn ? { retry: false } : undefined);
+    });
     if (typeof receipt?.id === "string" && receipt.id.trim())
       ctx.sentReceipt = { id: receipt.id, deduped: receipt.deduped === true };
     ctx.thread = thread;
@@ -143,7 +151,7 @@ function checkTransition(ctx, jamId) {
     checkRecoverySource(entry);
     if (!entry.toolRecovery && !toolBridgeHub.invocations.legacyRecoveryReady()) rejectRecovery(entry, "legacy_ledger");
     if (!device?.id || deviceId !== device.id) throw threadUnavailable("offline");
-    if (reuse.cancelledRecovery && (hasPending(jamId) || reuse.hasReservation(jamId)
+    if ((reuse.cancelledRecovery || reuse.closedBatch) && (hasPending(jamId) || reuse.hasReservation(jamId)
       || toolBridgeHub.contextOf(jamId) || toolBridgeHub.sessionOf(jamId))) throw threadUnavailable("pending");
     if (options.conversations.hasJam(jamId) || !options.conversations.claimRecovery(entry, run.responseId, jamId))
       rejectRecovery(entry, "claim_failed");
@@ -170,6 +178,7 @@ async function createThread(ctx) {
         || ctx.track.toolBridgeHub.contextOf?.(jamId) || ctx.track.toolBridgeHub.sessionOf?.(jamId)
         || (run.currentClientRoot && run.currentClientRoot() !== ctx.track.bridgeClientRoot))
         throw new CapyError("upstream_unavailable", "无法确认独立的侧边线程或工作目录");
+      options.conversations.protectIsolatedJam(jamId);
     }
     registerTools(ctx, jamId, historyRecovery || sidechat);
     if (useHeadless && workspace?.kind === "linked" && workspace.root)
@@ -195,7 +204,7 @@ async function createThread(ctx) {
         ...promptVariant ? { promptVariant } : {}
       };
       const created = await withJwt(run.signal, jwt => {
-        if (reuse.cancelledRecovery) reuse.checks.checkRecoverySource(entry);
+        if (reuse.cancelledRecovery || reuse.closedBatch) reuse.checks.checkRecoverySource(entry);
         return options.app.createJam(jwt, session.orgId, input,
           run.signal, session.clientId, historyRecovery || switchClaim || sidechat ? { retry: false } : undefined);
       });
@@ -216,7 +225,7 @@ async function createThread(ctx) {
       throw error;
     }
     if (isAdsBlocked(error)) throw error;
-    if (!historyRecovery && !switchClaim && run.promptVariant === "minimal" && error instanceof CapyError && error.status === 403) {
+    if (!historyRecovery && !switchClaim && !sidechat && run.promptVariant === "minimal" && error instanceof CapyError && error.status === 403) {
       run.onVariantFallback?.();
       try {
         return await create();
@@ -243,7 +252,7 @@ async function dispatchThread(ctx) {
   if (thread.primaryMachine.kind !== "device") {
     throw new CapyError("upstream_unavailable", "Capy 没有把线程放到设备（返回了云端机器）");
   }
-  run.historyKind = reuse.sidechat?.opening ? "sidechat" : switchClaim ? "compacted"
+  run.historyKind = reuse.sidechat?.opening ? (reuse.sidechat.kind === "sidechat" ? "sidechat" : "branch") : switchClaim ? "compacted"
     : transition?.kind ?? (!reused ? "new" : continuation ? "tool" : historyKind);
   run.onThread?.(thread);
   if (run.signal?.aborted) {
@@ -440,7 +449,7 @@ function settleReturn(ctx) {
   const { options, bridge, track, reuse, recheckReturn, nativeBridgeEvents } = ctx;
   const { entry, returnBatch, deltaMessages, deliveredCallIds, declaredScope, incremental } = reuse;
   return bridge.settleToolReturn({
-    recheckReturn, returnBatch, deltaMessages, deliveredCallIds, entry, bridgeClientRoot: track.bridgeClientRoot,
+    recheckReturn, returnBatch, deltaMessages, deliveredCallIds, entry, delivery: reuse.delivery, bridgeClientRoot: track.bridgeClientRoot,
     nativeBridgeEvents, declaredScope, incremental, clock: options.clock, logger: options.logger,
     unwrittenResultGraceMs: options.unwrittenResultGraceMs,
   });
@@ -816,7 +825,7 @@ function finalize(ctx, keepForTool, keepForError, calls) {
   const continued = ctx.cloudCompactionWait && !turn.finalized && !keepForError;
   const result = finalizeTurnThread({
     ...reuse, turn, run, thread, transition, bridge, release, account, modelId, replyText, attachmentTypes,
-    conversations: options.conversations, clock: options.clock, messages: request.messages, orgId: session.orgId,
+    conversations: options.conversations, clock: options.clock, logger: options.logger, messages: request.messages, orgId: session.orgId,
     toolHash: track.toolHash, toolBridgeHub: track.toolBridgeHub, bridgeClientRoot: track.bridgeClientRoot,
     offersByEntry: chat.offersByEntry, attachmentTypesByEntry: chat.attachmentTypesByEntry,
     keepForTool, keepForError, calls,
