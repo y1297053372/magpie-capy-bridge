@@ -1404,18 +1404,18 @@ test("同号并行代理调用按 jam 使用各自的同名工具参数、根目
   for (const [jam, key] of [["a", "path"], ["b", "file_path"]]) {
     t.after(() => hub.unregister(jam))
     const parameters = { type: "object", properties: { [key]: { type: "string" } }, required: [key] }
-    hub.register(jam, { clientRoot: resolve("demo", jam), clientTools: [{ name: "lookup", parameters }, { name: jam + "_only" }] })
+    hub.register(jam, { clientRoot: resolve("demo", jam), clientTools: [{ name: "read_file", parameters }, { name: jam + "_only" }] })
   }
   for (const [jam, key, other] of [["a", "path", "b"], ["b", "file_path", "a"]]) {
     const proxy = (invocationId, args) => hub.hold(jam, {
       handler: "mcp_call", invocationId, params: { name: PROXY_TOOL_NAME, arguments: args },
       respond: (env) => results.set(jam, env.result),
     })
-    assert.equal(proxy("describe", { name: "lookup", describe: true }).immediate, true)
+    assert.equal(proxy("describe", { name: "read_file", describe: true }).immediate, true)
     assert.deepEqual(JSON.parse(results.get(jam).content[0].text).inputSchema.required, [key])
     assert.equal(proxy("foreign", { name: other + "_only" }).immediate, true)
     assert.equal(results.get(jam).isError, true)
-    assert.ok(proxy("same", { name: "lookup", arguments: { [key]: "test.md" } }).callId)
+    assert.ok(proxy("same", { name: "read_file", arguments: { [key]: "test.md" } }).callId)
     const [call] = hub.flushHeld(jam)
     assert.deepEqual(JSON.parse(call.arguments), { [key]: resolve("demo", jam, "test.md") })
     calls.set(jam, call.id)

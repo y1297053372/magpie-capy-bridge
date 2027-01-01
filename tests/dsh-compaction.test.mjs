@@ -1,16 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { spawnSync } from "node:child_process";
-import { compareBranch, createCommitProbe } from "../scripts/dsh-compaction-evidence.mjs";
-import { readPacket } from "../scripts/dsh-compaction-inbox.mjs";
+import { compareBranch, createCommitProbe } from "../scripts/experiments/dsh-compaction/evidence.mjs";
+import { readPacket } from "../scripts/experiments/dsh-compaction/inbox.mjs";
 import { blocks, branchSource, commandReplay, replay, reply, textPacket, transferCase, user } from "./fixtures/dsh-compaction.mjs";
-import { createCompactionRelay } from "../scripts/dsh-compaction-relay.mjs";
+import { createCompactionRelay } from "../scripts/experiments/dsh-compaction/relay.mjs";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FileConversationStore } from "../src/capy/adapters/capy/conversation-store.mjs";
-import { createReplayClient } from "../scripts/dsh-compaction-trial.mjs";
-import { observeTurn } from "../scripts/dsh-compaction-turns.mjs";
+import { createReplayClient } from "../scripts/experiments/dsh-compaction/trial.mjs";
+import { observeTurn } from "../scripts/experiments/dsh-compaction/turns.mjs";
 import { ToolBridgeHub, parseClientTools } from "../src/capy/application/tool-bridge.mjs";
 import { buildPrompt } from "../src/capy/domain/chat.mjs";
 import { ConversationRegistry, hashMessages, replyDigest } from "../src/capy/application/conversation.mjs";
@@ -1282,8 +1282,8 @@ test("双端压缩：跨实例创建进程直接退出，另一进程重建通�
   // 子进程从原轮独立开始观察，进入模拟创建后直接退出，不执行宿主 finally。
   const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
     import { transferCase } from "./tests/fixtures/dsh-compaction.mjs";
-    import { createCompactionRelay } from "./scripts/dsh-compaction-relay.mjs";
-    import { createReplayClient } from "./scripts/dsh-compaction-trial.mjs";
+    import { createCompactionRelay } from "./scripts/experiments/dsh-compaction/relay.mjs";
+    import { createReplayClient } from "./scripts/experiments/dsh-compaction/trial.mjs";
     import { FileConversationStore } from "./src/capy/adapters/capy/conversation-store.mjs";
     import { ToolBridgeHub } from "./src/capy/application/tool-bridge.mjs";
     const relay = createCompactionRelay();

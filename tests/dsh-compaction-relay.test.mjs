@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createCompactionInbox, readPacket, sdkPacket } from "../scripts/dsh-compaction-inbox.mjs";
-import { createCompactionRelay } from "../scripts/dsh-compaction-relay.mjs";
+import { createCompactionInbox, readPacket, sdkPacket } from "../scripts/experiments/dsh-compaction/inbox.mjs";
+import { createCompactionRelay } from "../scripts/experiments/dsh-compaction/relay.mjs";
 
 const purpose = "x-deepseek-harness-compact";
 const msg = (content, role = "user") => ({ role, content });

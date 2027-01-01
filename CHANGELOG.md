@@ -7,6 +7,25 @@
 
 （暂无）
 
+## 1.2.0 — 2027-01-01
+
+- **M0–M5 根源性架构重构**：新增 `adapters/compat/{client-messages,client-identity}.mjs` 与 `adapters/capy/snapshot-reconciler.mjs`，统一客户端消息方言、Chat/Responses 会话身份与客户端目录提取，并让文件与 SQLite 两个会话后端共享版本 1 快照校验、容量淘汰和三方合并规则；删除各层重复的兼容正则、身份解析、快照合并和工具交付代码。
+- 工具交付统一经 `sealToolCalls` 封存：先限幅工具参数、改写临时 worktree 中的框架文件路径、补齐调用编号并规范参数序列化，再计算 `replyHash` 和提交；Chat/Responses 流式与非流式共用同一封存点，工具结果带新问题的回填沿用同一调用。
+- 主轨不再把模型正文中的工具 JSON 信封转为交付调用；只有显式关闭原生桥或实时的旧信封回退模式才启用嗅探与解析，并在交付前核对 `tool_choice`、声明名称和 `parallel_tool_calls`，旧信封 `toolHash` 按完整工具声明生成。
+- 压缩尾部统一按被动更新判据识别真实问题；摘要本身及紧随其后的 Codex/Claude 独立环境或日期快照不再算新问题，必须另有真实用户问题才允许切换。
+- 压缩与隔离相关实现继续收敛：`turn-projection.mjs` 提供正交的 `TurnInput` 事实与 `isUserPrompt` 判据，合成工具结果严格区分 `none`/`suspect`/`fork` 三态；`turn-reuse.mjs` 用统一的 `activitySnapshot` 在每次等待边界复核六类本机活动与宿主重启恢复条件；`buildProxyCall` 只对本机能力的完整工具别名改写路径，不再按服务前缀、关键词或签名猜测。
+- 会话提交改为原子 `commitTurn`：新建、复用、轮换和分叉都在一次存储提交中同时写入条目与响应引用，拒写或冲突时条目、响应、代次、租约和淘汰通知全部回滚；`bind`、`bindResponse`、`replaceJamIfCurrent` 与 `commitInterruptedTurn` 统一复用该边界。
+- 工具桥清理分为单调用 `finish`、桥上下文 `disposeContext` 与会话订阅 `closeSession` 三层；计时器回调携带上下文身份与定时器句柄守卫，迟到的超时、批量或 `onTimeout` 回调不能影响已换代的新桥或下一批调用。
+- 内部长输出转存遇到多个同内容 ULID 来源时直接阻断写入并返回明确错误，不再任选其一；`unverified_repeat`、路径字段冲突与来源核验失败统一带 `isError: true`，避免被当作普通文件写入或非错误结果。
+- 标准工具结果支持直接图片：Chat `role: "tool"` 与 Responses `function_call_output` 携带的图片按 `tool_call_id`/`call_id` 归属对应图片工具调用，不进入用户附件上传；同步兼容 Magpie 网关拆出的 `[From the result of <tool> (tool call <id>):]` 单条及并行图片回声，以及工具消息后的 DSH 图片回声。
+- 真机联调修复：修复 `read_shell_fallback` 的 `shellQuote` 多余反斜杠导致纯 shell 客户端（如 Codex）在 Windows/POSIX 下 `require('"node:fs"')` 报 `MODULE_NOT_FOUND` 的缺陷（改用无双引号 POSIX `'\''` 转义）；将 DSH 首轮强制指令与初始 `<available_skills>` 提醒识别为被动上下文（同时保留进首轮提示词），修复同首句另开新 DSH 会话无法触发 `fresh_branch` 被 400 拦截的问题。
+- 真机边界修复：普通助手答复后仅携带时钟、后台通知、记忆或快照等被动尾消息的请求，在新建线程、实时连接短暂退避或关闭线程复用路径下此前会静默新建线程；新增 `hasPassiveOnlyTail` 在 `decideTurn` 与 `turn-reuse` 的未命中复用分支统一拦截并返回 400 `snapshot_only`，原会话保持不变。
+- 真机联调修复（OpenCode 原生 2 轮端到端）：`tool-mapping.mjs` 的 `isPowerShellTool` 此前仅匹配 `/powershell/iu`，漏掉描述中声明 Windows 下使用 `pwsh` 的 `shell` 工具（OpenCode），导致 Capy 原生 `bash` 注入的 POSIX 语法直接落入 `pwsh` 报 ParserError；现按平台识别描述中的 `\b(?:powershell|pwsh)\b`（Windows 下包装进 Git Bash，非 Windows 下描述仅限 `on Windows` 时不误包，且不误伤 `bash`/`sh` 工具）。
+- Chat 与 Responses 共用请求体会话身份解析：显式 `conversation`/`session_id` 才授权增量输入，单独的 `prompt_cache_key` 只保留为候选会话标识，不再被 Responses 当作增量续聊依据；客户端工作目录提取同时排除 `tool` 输出，避免工具打印的目录快照污染工作目录。
+- 客户端 HTTP 参数兼容默认放宽：`temperature`、`top_p` 及 Chat 的 `presence_penalty`/`frequency_penalty` 为合法范围内的非默认值时忽略并限频记录 `unsupported_parameter_ignored`，不再返回 400；设置 `MAGPIE_CAPY_STRICT_PARAMS=1` 可恢复严格拒绝，越界值、非法类型及其他不受支持的参数仍返回 400。
+- **M5 脚本卫生**：8 个 DSH 压缩离线实验模块归档至 `scripts/experiments/dsh-compaction/{evidence,history,inbox,loop,relay,resume,trial,turns}.mjs`；`setup-dsh-mcp-on-demand.mjs` 去除本机硬编码路径，支持 `--dsh-dir`、`DSH_APP_DIR` 并保持 BOM/CRLF/无末尾换行往返还原；生成的压缩桥与生产消息摘要及 `message_user` 清洗算法保持一致。
+- 新增 118 项离线回归（含 `m1-delivery-contract`、`m1-tool-safety-and-params`、`m15-commit-contract`、`m2-turn-input-and-compat`、`m3-isolation-and-plan`、`m3-tool-bridge-lifecycle`、`m5-scripts-hygiene` 及真机发现的 5 项回归），file 与 SQLite 双后端全量语义测试均为 3062 项通过。
+
 ## 1.1.6 — 2027-01-01
 
 - Claude Code、Codex、OpenCode、DSH 及无会话头的客户端带着完整工具历史另开对话时，可在独立线程提问。首轮只用文字回答，原会话仍能接收自己的工具结果。

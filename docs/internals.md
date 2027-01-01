@@ -1,6 +1,6 @@
 # 实现细节与协议参考
 
-> 对应 **v1.1.6**。本文记录实际实现，§13 列出与旧版文档的差异。
+> 对应 **v1.2.0**。本文记录实际实现，§13 列出与旧版文档的差异。
 
 ## 1. 范围、基线与代码地图
 
@@ -11,7 +11,7 @@
   - `index.mjs` 装配插件依赖，提供 `config`、`auth`、`provider`、`chat.headers`、`dispose` 等宿主钩子，维护模型目录与快照和额度查询。
   - `src/capy/adapters/host/http-gateway.mjs` 实现宿主 HTTP 路由、请求解析、附件绑定、流处理与响应编码。15 个导出见 §7.1。
   - `src/capy/application/chat.mjs` 的 `ChatUseCase` 编排回合。`legacy-tool-envelope.mjs` 选择工具模式（§5.1、§5.12），`turn-stream.mjs` 负责投递、实时流、公共 SSE 和清理（§6）。`ads-resume.mjs` 解析开关、构造线程链接并控制广告等待与续跑（§6.2）。`thread-ops.mjs` 提供远端状态探测、等待与恢复、错误映射、广告预检、JWT 缓存和压缩摘要流。`session-jwt.mjs` 计算缓存截止时间并处理单次换票重试（§2.4）。
-  - 本地会话由 `conversation.mjs` 的 `ConversationRegistry` 管理。`response-lineage.mjs` 记录执行者、响应节点和工具批次归属。`domain/thread-fsm.mjs` 推导阶段和写入补丁。`turn-projection.mjs` 分类消息，`history-digest.mjs` 计算摘要，`turn-history.mjs` 核对全历史，`turn-decision.mjs` 决定动作，`turn-reuse.mjs` 执行取锁、复核、恢复与压缩接续。`turn-prompt.mjs` 筛选附件并拼装提示词，`context-rotation.mjs` 处理预警与轮换，`turn-finalize.mjs` 与 `thread-transition.mjs` 提交原线程或候选线程（§8）。
+  - 本地会话由 `conversation.mjs` 的 `ConversationRegistry` 管理。`response-lineage.mjs` 记录执行者、响应节点和工具批次归属。`domain/thread-fsm.mjs` 推导阶段和写入补丁。`turn-projection.mjs` 提供正交的 `buildTurnInput` 事实、`isUserPrompt`、`isPassiveUser` 与消息分类，`history-digest.mjs` 计算摘要，`turn-history.mjs` 核对全历史，`turn-decision.mjs` 决定动作，`turn-reuse.mjs` 执行取锁、复核、恢复与压缩接续（含 `activitySnapshot`）。`turn-prompt.mjs` 筛选附件并拼装提示词，`context-rotation.mjs` 处理预警与轮换，`turn-finalize.mjs` 的 `sealToolCalls` 与 `commitTurn` 及 `thread-transition.mjs` 负责工具封存和原线程或候选线程的原子提交（§5.14、§8）。
   - `tool-recovery.mjs` 负责回填归属、恢复输入和失效映射清理。`chat.mjs` 继续导出 `latestToolReturn` 和 `recoverStaleHeldTool`。`tool-session.mjs` 管理本轮订阅、结果结算、工具交付、原生通知和掉线探测。`JamSession` 管理订阅确认与事件队列，`ToolBridgeHub` 持有上下文、挂起调用及响应目标。
   - `tool-mapping.mjs` 负责能力匹配、路径与补丁改写、PowerShell 包装和代理入参构建。`tool-result-shaper.mjs` 负责错误推断、7:3 截断、图片和原生结果信封整形。`invocations.mjs` 管理调用登记、防重与等待方，`tool-outputs.mjs` 管理内存长输出。
   - 其他应用模块包括 `catalog.mjs`、`app-free-models.mjs`、`usage.mjs`、`request-options.mjs`、`attachments.mjs`、`tools.mjs`、`tool-sniff.mjs`、`workspace-target.mjs`、`login.mjs`、`stream.mjs`、`minimal-gate.mjs`、`native-tool-guard.mjs`、`response-guards.mjs`、`tool-limits.mjs`、`framework-reads.mjs`、`bootstrap-probes.mjs`、`thread-state.mjs`、`device.mjs` 和 `key-hash.mjs`。
@@ -23,7 +23,10 @@
   - `src/capy/application/compaction-bridge.mjs` 管理本机压缩桥接的鉴权、发现文件、摘要与提交票据（§8.3）；可选脚本 `scripts/setup-dsh-compaction-bridge.mjs` 在 `DSH_HOME` 安装/卸载独立的 Cordis 发送端插件（§8.3）。
   - `src/capy/application/compaction-detect.mjs` 负责切换模式归一化、摘要头识别和工具配对与末轮问题校验（§8.4）。云端压缩事件与原线程续流见 §6.1。
   - `src/capy/application/branch-isolation.mjs` 选择独立分支并核对带追问的回填。`sidechat-fork.mjs` 识别 DSH 占位结果并为隔离首轮筛选文字历史（§8）。
-  - `src/` 下 99 个 `.mjs` 均可沿静态导入或再导出从 `index.mjs` 到达。含入口共 100 个生产模块。
+  - `src/capy/adapters/compat/client-messages.mjs` 集中客户端兼容方言：合成工具结果三态（`none`/`suspect`/`fork`）、图片占位与回声文本、运行时记忆、提醒分类、日期/环境快照、后台通知和压缩摘要头。`client-identity.mjs` 集中请求头读取、Chat/Responses 共用的请求体会话身份解析，以及排除 `assistant` 与 `tool` 的客户端工作目录提取。
+  - `src/capy/adapters/capy/snapshot-reconciler.mjs` 为文件与 SQLite 两个会话后端共享版本 1 快照校验、索引、容量淘汰计划、三方合并和 `matchesSnapshot`（§8）。
+  - `scripts/check-dsh-compaction.mjs` 是离线回放入口，8 个实验模块归档在 `scripts/experiments/dsh-compaction/{evidence,history,inbox,loop,relay,resume,trial,turns}.mjs`（§8.2）。
+  - `src/` 下 102 个 `.mjs` 均可沿静态导入或再导出从 `index.mjs` 到达。含入口共 103 个生产模块。
   - 源码自检入口 `scripts/doctor.mjs` 用 `detectSqliteRuntime` 和 `resolveStoreBackend` 报告内置驱动能力与预计后端，不打开会话库或试写 WAL。状态目录只统计会话文件与缓存修改时间，仅从普通小文件 `desktop-version.json` 读取版本。默认对比公开清单，`--offline` 跳过网络，`--json` 输出结构化结果。自检和其他开发脚本均不进入 npm 发布清单。
 
 ## 2. HTTP 客户端画像
@@ -128,7 +131,7 @@
 
 ### 3.3 客户端工作目录（`clientWorkDirOf`）
 
-- 优先扫描非 assistant 消息中的 DSH 规范快照行 `Current working directory: "<JSON路径>".` 与 Codex CLI `<environment_context><cwd>...</cwd></environment_context>`（限长 4096 字符、忽略嵌套块，按在消息中最后出现位置取最新一条，忽略 assistant 文本）。
+- 优先扫描非 assistant 且非 tool 消息中的 DSH 规范快照行 `Current working directory: "<JSON路径>".` 与 Codex CLI `<environment_context><cwd>...</cwd></environment_context>`（限长 4096 字符、忽略嵌套块，按在消息中最后出现位置取最新一条）。工具输出里的目录文本不参与提取。
 - 回退请求头 `x-magpie-work-dir`：`decodeURIComponent` + WSL `/mnt/<盘>/` 转换后，剥除外层引号与尾点。
 - 候选必须 `path.isAbsolute` 且 `fs.statSync().isDirectory()` 通过本地存在性校验，才写入 `run.clientWorkDir` 并作为工具桥 `clientRoot`。
 
@@ -184,6 +187,7 @@
 
 - `BRIDGEABLE = { bash, shell, read, write, edit, apply_patch, file_read, file_write, mcp_call }`。
 - `tool-mapping.mjs` 的 `CAPABILITY_SPECS` 描述 `shell`、`read`、`write`、`edit`、`patch`、`glob`、`grep`、`execute`、`image_read` 九种能力。启动时按 `handlers` 和 `kind` 建立 `SPECS_BY_HANDLER`、`SPECS_BY_KIND` 两个索引。能力表不扩大 `BRIDGEABLE` 的设备入口范围，搜索工具仍经 MCP 交付。
+- `normalizeName` 先拆 camelCase 再转小写；关键词和排斥词按完整词元或下划线分隔词组匹配（`load` 不命中 `upload`，`read` 不命中 `thread`），`upload`/`download`/`reload`/`issue` 等非文件操作不能经关键词或纯签名承接本机读写。`parseClientTools` 同时接受扁平 `inputSchema` 与嵌套 `function.parameters`，`parameters` 优先。
 - `matchClientTool` 对普通原生调用排除图片专用、保留代理名及 `mcp__` 工具，按 `acceptsNativeArgs` 核对核心字段及类型。按精确名、依次枚举的规范化别名、名称或描述关键词、参数签名、可用的 `execute` 兜底顺序选择。首个命中层级若有多个候选就拒绝。Shell 别名也包含 `execute`。
 - `matchesSignature` 要求声明的属性和必填项均能绑定，核心字段齐全且类型相容。排斥词、未知字段和易混淆字段会阻止纯签名推断。仅名为 `execute` 的工具可接收桥生成的代码。图片和 MCP 分别走专用匹配。
 - `mcp_call` 的 `namedClientTool` 依次检查精确名、去 `serverKey`/`client.`/`dsh.` 前缀或 `server.tool` 对应的显式别名、规范化名。候选必须唯一，`mcp__<server>__load_tools` 可直接命中 DSH 装载器。
@@ -206,6 +210,7 @@
 - `read`/`write`/`edit`/`file_read`/`file_write` 的相对路径按桥接根解析。已核实的内部转存按 §5.10.1 就地结算。其余交付客户端的路径仍沿用 `sanitizeCapySpoolPath`，Windows 下 `.capy/tool-outputs/` 文件名中的冒号换成下划线。
 - `apply_patch`：补丁内 `*** Add File:` / `*** Update File:` / `*** Delete File:` / `*** Move to:` 的相对路径按桥接根改写为绝对路径，绝对路径原样保留。
 - `mcp_call`：`arguments` 对象原样透传。
+- `mcp_call` 与 `capy_bridge_call` 的 `arguments` 参数最多解码两层 JSON 字符串，总大小上限 1 MiB（`PROXY_ARGUMENTS_MAX_BYTES`）；非法 JSON、非对象或超限都立即结算为失败结果，不入队、不挂起。
 
 ### 5.4 结果整形（`shapeClientResult`）
 
@@ -243,20 +248,20 @@
   - 目标名缺失或等于代理自身 → 失败。
   - 仅在 `context.clientTools` 中精确或唯一规范化匹配目标工具。找不到唯一匹配或目标不符合强制工具名时，查询与执行均拒绝。
   - `describe: true` → 立即返回 `{ kind:"result", content:[{type:"text", text: JSON.stringify({ name, description, inputSchema })}], isError:false }`。
-  - 执行时 `path`/`file_path`/`workdir`/`cwd` 按 `clientRoot` 解析，`patch` 按 `rewritePatchPaths` 改写，校验 `missingRequired`。
+  - 入参先经 `parseProxyArguments` 解码与校验；只有目标名是本机能力的完整别名（`read`/`write`/`edit`/`apply_patch`/`shell`/`image_read`/`glob`/`grep` 及其声明别名，排除 `execute`）时才解析 `path`/`file_path`/`workdir`/`cwd` 与改写 `patch`。带服务前缀的名称、关键词或纯签名推断只原样透传业务参数，不授权本机路径改写。
   - 构造客户端 `tool` 调用挂起（`handler: "mcp_call"`，`params: { name: target.name }`），`settle` 按 `mcp_call` 的 `{kind:"result"}` 整形回传；目标名匹配 `read_image|view_image|image_read` 时按图片结果处理。
 - 它是注册在 MCP 列表里的正式工具，不是提示词 JSON 信封。
 
 ### 5.7 新工具通知（实际行为与限制）
 
-- `settle` 对图片单独结算。其余结果交给 `appendNewToolsNotice`，只处理 `content[0]` 为文本块的 MCP 结果，包括通过 `capy_bridge_call` 调用后回填的文本。`bash`、`read`、写入、编辑和补丁结果保持原形，均不消耗通知。
+- `settle` 对图片单独结算，标准工具直接图片也不会消耗通知。其余结果交给 `appendNewToolsNotice`，只处理 `content[0]` 为文本块的 MCP 结果，包括通过 `capy_bridge_call` 调用后回填的文本。`bash`、`read`、写入、编辑和补丁结果保持原形，均不消耗通知。
 - 当前 jam 有同步记录时，按声明顺序取 `context.clientTools` 中尚未报告的额外工具名并去重。通知列前 40 个名字和总数，附代理调用及参数查询方法。先追加到结果末尾，再将本批名字加入 `reportedToolNames`，同批后续结果不重复附加。
 - 没有合适的文本结果时不会另发消息。下一次同步会以实际列出的工具名更新记录。`describe:true` 直接返回参数说明，不经过 `settle`。
 
 ### 5.8 超时
 
 - `ToolBridgeHub` 构造默认 `waitMs = 300000`；`index.mjs` 传入 `MAGPIE_CAPY_TOOL_WAIT_MS`，默认 `900000`（15 分钟）。
-- `scheduleToolTimer`/`sweepToolTimeouts` 以 `pending.createdAt + waitMs` 计算各项截止时间。部分到期仅对到期项调用 `expireTool`，给设备的失败文案保留工具名和命令或路径摘要。全部到期走 `handleTimeout`，逐项结算、调用 `onTimeout` 尝试中断远端线程并关闭会话桥。显式 `handleTimeout(jamId)` 保持全量语义。两条路径都通过 `toolTimeoutMessage` 提供按秒和毫秒表示的等待上限、迟到风险及 `UNRETURNED_TOOL_CAUTION`。
+- `scheduleToolTimer`/`sweepToolTimeouts` 以 `pending.createdAt + waitMs` 计算各项截止时间。部分到期仅对到期项调用 `expireTool`，给设备的失败文案保留工具名和命令或路径摘要。全部到期走 `handleTimeout`，逐项结算、调用 `onTimeout` 尝试中断远端线程并关闭会话桥。显式 `handleTimeout(jamId)` 保持全量语义。两条路径都通过 `toolTimeoutMessage` 提供按秒和毫秒表示的等待上限、迟到风险及 `UNRETURNED_TOOL_CAUTION`。计时器回调捕获创建时的上下文和定时器句柄，触发前复核 `isActiveContext(context)` 且 `context.toolTimer === timer`（批量计时器同理），已清除或换代后的旧回调直接忽略。
 - `expireTool` 仅给当前 `offeredCallIds` 中的调用标记 `timedOutAfterMs`。`InvocationRegistry.complete` 随原有内存结果保存该值，沿用 §5.9 的容量和有效期，不写入防重表。没有有效 `invocationId` 时没有这项缓存。已释放的工具结果正文不影响尚有效的超时标记。
 - `verifyToolReturn` 在拒绝回填时才用 `timedOutWaitMs` 查本实例的结算记录。同一 jam 下，本批任一客户端调用号命中有效超时记录即可说明至少一项已超时。不能由此推断本地进程是否结束或超时发生在审批、执行还是网络传输阶段。重载、记录被淘汰或到期后不再认定超时。诊断不恢复挂起调用、不读取磁盘、不回显工具参数和结果。
 - `ChatUseCase.offersByEntry` 以当前映射对象为弱键，在交付 held 工具时保存原桥、jam、代次、已发前缀摘要和条数、客户端目录、响应引用与本批全部编号。只在内存中使用。`InvocationRegistry.allTimedOut` 要求每个编号都在同一 jam 的有效超时记录中，且隧道没有尚未结算的预留调用。取消、普通失败、漏项或部分超时均不满足。等待上次中断结束期间由 `timeoutInterrupts` 阻止续聊。
@@ -286,6 +291,7 @@
 - 有效路径上的争锁、读取失败、未知版本、损坏记录或写入失败会阻止未确认登记的新执行，后续请求重新核对。路径类型不符（例如目标是目录）时保留本进程内存防重。每个登记表实例至多告警一次。缺少有效编号、摘要过期或被淘汰后不保证跨进程防重。
 - `failAll(jamId, message)` 只结算仍挂起的调用，追加一次 `UNRETURNED_TOOL_CAUTION`（「工具可能仍在客户端运行，不要盲目原样重试。请先检查目标文件、输出文件或相关进程状态。」）。本轮已交付但缺失结果的并行调用仍按原规则失败结算，提示先核实是否执行。后到且尚未交付的调用继续保留。
 - `unregister(jamId, message)` 先 `failAll`，清理计时器，标记 `closed`，并把非空工具表写入 `jamToolCache`。
+- **ToolBridgeHub 三层清理与计时器代次守卫**：单调用 `finish` 只接受当前活跃上下文和同一挂起对象，先从 `pending`/`roundCalls`/`pendingEvents`/全局索引移除再执行回调，随后按剩余调用重新调度计时器；`finishPendingSet` 在开始时固定本批快照，回调重入或换桥不扩散到新调用。桥上下文 `disposeContext` 只在无 pending 时回收，清除两个计时器、标记 `closed` 与 `closeReason` 并删除上下文，同时把非空工具表写入缓存；`unregister` 先有界 `failAll` 再 `disposeContext`，`cancel` 先 `failAll`/`disposeContext`，成功后才关闭匹配会话；`closeSession(jamId, expected)` 只关闭传入的同一订阅实例，并把未消费且仍属当前 pending 的 held 批次放回队列。`register` 会把 `onTimeout` 包装为活跃上下文守卫，旧的显式回调引用不能在换桥后中断同名 jam；`handleTimeout` 以 `timingOut` 防止重入，`expireTool`/`sweepToolTimeouts`/`scheduleToolTimer` 同样核对上下文身份和 `jamId`，旧桥或已清除批次不能结算下一批。`finish` 在每个终态只记一次 `settled`，`failAll` 只处理快照内的待办，回调新增或已结算的调用不重复处理。
 - **结算原因与有界终态**：`ToolBridgeHub.finish` 为每个终态记录本地枚举 `settlementReason`（`client_result`、`upstream_cancel`、`tool_timeout`、`missing_result`、`declaration_changed`、`unregister`、`caller_abort`、`fail_all` 等，其他值归一化）；`bridge_delivery` 的 `settled` 事件附带 `settlementReason`、`offered`、`pendingCount` 等匿名计数。`InvocationRegistry` 在沿用 30 分钟 TTL、256 条和 32 MiB 正文容量的结果缓存上提供 `terminalOf(jamId, callId)` 与 `cancelledBatch(jamId, deliveries, { markLate })`，仅保存/返回本地状态字段（`deliveryId`、`generation`、`settlementReason`、`offered`、`settledAt`、`invocationState`、`clientState`、`delivered`/`accepted`），不持久化原始工具参数、命令或结果正文。`invocation-router` 对取消与带 `wait`/`hold` 的轮询输出脱敏 `invocation_cancel`、`invocation_poll`；`device_response_dropped` 可附 `cause` 枚举。
 - **上游显式取消后的迟到回填恢复**：`tool-recovery.mjs` 的 `hasCancelledOffer` / `canResumeCancelledOffer` / `classifyLateToolReturn` 与 `turn-reuse.mjs` 的 `recoverCancelled` 处理整批已交付调用被上游 `POST /v1/invocations/\u003cid\u003e/cancel` 或逐项显式取消后的迟到回填。必须逐项核对原桥、generation、clientRoot、完整历史、交付集合与严格一一对应的真实回填（排除占位 `isSyntheticToolResult`），且本批全部处于 `upstream_cancel` 终态、无本批活跃 pending/订阅、后到 pending 保留不 `failAll`，且尚未消耗一次性恢复机会。纯迟到回填与 DSH 后台任务自动通知（`source.kind === "tool-jobs"` 等）只做本地确认（记录 `late_tool_return` 事件，响应 `LATE_RETURN_NOTICE` 与 `done`），不消费一次性提问机会、不续订/不关闭原桥、不重执行或转发结果；真实新追问须先只读探测确认原线程为 `idle` 或 `failed`，再认领独立的文字恢复分支（`recoveryTextOnly`），仅提交新增问题，不重放旧工具结果。显式取消终态不可被迟到结果覆盖，`tool-session` 在订阅确认后复核对象仍为当前有效 pending 才结算。与 `tool_timeout` 的本机超时恢复路径（`allTimedOut`/`canResumeOffer`）严格分离。
 
@@ -301,9 +307,10 @@
 
 - `InvocationRegistry` 持有 `ToolOutputCache`（`src/capy/application/tool-outputs.mjs`），同一注册表跨连接共享。调用必须经过 `begin` 并有有效编号。设备入口要求账号键、组织、设备和 jam 齐全。`ToolBridgeHub.dispatch` 在当前工具映射、选择限制、并行和必填参数检查后调用 `toolOutput`。设备直执行在 `machineRefusal` 检查原生工具保护和机器能力后调用同一方法。命中后同步调用 `complete`，不排队、不新增客户端调用或上游请求。普通文件仍按原路径处理。
 - `outputPath` 识别 `~/.capy/tool-outputs/<jam>:<call>.log`、`<jam>:<call>:<序号>.log`（`form="relative"`）、本次设备临时 worktree 根下的相同路径（`form="worktree"`），以及本机用户主目录（`os.homedir()`）下的 `/.capy/tool-outputs/<jam>[:_]<call>.log` 展开形式（`form="home"`，Windows 盘符与主目录前缀忽略大小写，兼容真机模型回读转存日志时展开 `~`）。兼容正反斜杠。文件名中的 `jam_` 编号必须精确匹配本次 jam，调用部分须为 `call_` 编号。序号为 0 或无前导零的 1 至 9 位十进制数，保留在调用编号和内存索引中。普通文件名仍兼容 jam 后的下划线。带序号形式保留两个冒号，`call_x_1` 和 `call_x:1` 各自独立。不做相对跳转解析；未在当前作用域/jam 中转存的主目录路径与任意项目绝对路径、shell 重定向、补丁及 MCP 代理文件操作仍放行客户端。
-- 首次 `write` 或 `file_write` 用 `checkSource` 核对相同作用域和 jam，要求原调用已成功结算且唯一。原 `invocationId` 为完整调用编号或带 `<jam>:` 前缀的编号，普通编号还允许 `<jam>_<call>`，也可匹配本桥生成的客户端调用编号。真机实测 Capy 设备隧道 `invocationId` 为 26 位 ULID（`ULID_INVOCATION_RE`）而转存文件名采用 LLM 层 `call_<hex>`，因此当原调用为同作用域+同 jam 已成功结算的 ULID 源、正文逐字节吻合（或仅带固定 `SHELL_SUCCESS_FOOTER`）且 `Buffer.byteLength(text) >= 4096`（`MIN_ULID_CONTENT_MATCH_BYTES`）时，在 `unverified_repeat` 保护之后允许按最新已结算的匹配 ULID 源认领（`ulidMatches >= 1`）；同命名空间 `call_*` 异号仍严格拒绝。原结果只取非错误的命令标准输出、文件读取文本或单段 MCP 文本，要求非空、逐字一致。匹配后复查防重代次。在途、取消、失效、同文异号和仅有落盘摘要无法授权首次转存。
+- 首次 `write` 或 `file_write` 用 `checkSource` 核对相同作用域和 jam，要求原调用已成功结算且唯一。原 `invocationId` 为完整调用编号或带 `<jam>:` 前缀的编号，普通编号还允许 `<jam>_<call>`，也可匹配本桥生成的客户端调用编号。真机实测 Capy 设备隧道 `invocationId` 为 26 位 ULID（`ULID_INVOCATION_RE`）而转存文件名采用 LLM 层 `call_<hex>`，因此当原调用为同作用域+同 jam 已成功结算的 ULID 源、正文逐字节吻合（或仅带固定 `SHELL_SUCCESS_FOOTER`）且 `Buffer.byteLength(text) >= 4096`（`MIN_ULID_CONTENT_MATCH_BYTES`）时，允许按唯一匹配 ULID 源认领（`ulidMatches === 1`）；同内容存在多个 ULID 源时直接以 `reason="ambiguous"` 阻断写入并返回错误，不任选其一，也不回退到普通文件写入。同命名空间 `call_*` 异号仍严格拒绝。原结果只取非错误的命令标准输出、文件读取文本或单段 MCP 文本，要求非空、逐字一致。匹配后复查防重代次。在途、取消、失效、同文异号和仅有落盘摘要无法授权首次转存。
 - `matchesShellTranscript` 另认可一种可从成功桥接命令精确核对的格式。须有客户端调用编号，`kind=bash`、`exitCode=0`、`durationMs=0`、`timedOut=false`、`stderr` 为空串。写入值须等于完整非空 stdout 加固定的 `\nCommand exited with code 0 in 0.0s.`。不清理空白或归一化换行，写入、计量、摘要和读回都包含尾注。
 - `unverified_repeat` 只适用于桥接的带序号首次 `write`，不处理追加写入。找不到对应编号，但同一作用域、同一 jam 中另一个有效的命令结果精确匹配上述带尾注格式，且 `repeatsInTail` 确认 stdout 末尾 512 个非空行按 8 行周期重复时，返回 `MachineServer.FileError` 并明确未写入。仅检查周期时忽略行首尾空白。该失败走原调用结算，不创建虚拟文件、不投递客户端、不推断普通写入成功。其他没有归属依据的请求保留原工具及审批流程，仍可能落盘。
+- 识别为内部转存路径后，`path` 与 `file_path` 同时存在且不一致时直接返回错误，不按任一路径写入；所有 `MachineServer.FileError` 均带 `isError: true`。被阻断的写入在 `tool_output` 日志中 `matched=false`，保留原因（`ambiguous`/`unverified_repeat`/`pending`/`superseded` 等）和原编号形状枚举，不把阻断当成普通文件操作。
 - 内存索引和 `outputKey` 是 `["tool-output", scope, jamId, call]` 的 SHA-256 摘要。正文独立于 §5.9 的回包缓存，单份 8 MiB、总计 16 MiB、最多 64 份，按 UTF-8 字节计数。读写刷新访问顺序，空闲 30 分钟后在后续调用时清理，容量不足先淘汰最久未访问的文件。超限写入返回 `MachineServer.FileError` 并保留已有内容。原调用的进程内代次或磁盘随机代次已更换、发现其他实例的更新时，丢弃旧内容。
 - `read` 与设备文件共用 `readTextResult`，按 1 起始的 `offset` 分页，`limit` 默认 2000、最多 10000 行，`maxChars` 默认 20000、范围 200 至 100000 个 Unicode 码点。CRLF 和 LF 按行拆分，保留末尾空行。`file_read` 返回原文及 `sha`。`write` 返回逻辑路径和字节数，桥接另带 `sha256`。`file_write` 校验 `baseSha`，冲突返回 `conflict/currentSha`。`edit` 只编辑已确认的内容，返回实际替换数。读取结果仍按设备隧道的 65536 字节上限分帧。
 - 淘汰后内存只保留最多 256 个缺失标记，最长 30 分钟。重启后，防重表有效期内的 `outputKey` 也只能识别曾转存的文件。已知缺失时 `file_read` 返回 `missing`，普通 `read` 返回 `MachineServer.FileError`，不读取工作区同名旧文件，不重跑原工具。标记全部过期、被淘汰或旧版未保存时无法据此判断归属。没有独立落盘缓存、迁移或目录清理。
@@ -317,7 +324,9 @@
 ### 5.12 旧 JSON 信封回退模式
 
 - 插件显式关闭原生桥（`MAGPIE_CAPY_NATIVE_TOOL_BRIDGE=0`）或实时通道（`MAGPIE_CAPY_REALTIME=0`）时进入兼容路径。未装配工具桥的兼容调用方也走此路径。仅在 `legacy && options.toolsEnabled` 时生成 `toolInstruction`。
-- `toolHash` 只对非空的旧信封工具指令计算，否则为空串。主轨工具选择提示、响应格式约束和客户端工作目录说明组成 `turnInstruction`，逐轮发送，不参与工具表哈希。`bridgeContextBlockReason` 在注册后按实际上下文生成拒绝文案。
+- `toolHash` 对完整旧信封工具指令计算 `digest("legacy-tool-instruction:v1\n" + toolInstruction)`，工具声明名称、描述或参数变化都会改变复用键；非旧信封或空指令时为空串。主轨工具选择提示、响应格式约束和客户端工作目录说明组成 `turnInstruction`，逐轮发送，不参与工具表哈希。`bridgeContextBlockReason` 在注册后按实际上下文生成拒绝文案。
+- **主轨禁止正文信封**：只有 `resolveToolTrackStrategy` 判定 `mode === "legacy" && acceptTextEnvelope && allowNewCalls && !run.recoveryTextOnly` 时才装配 `sniffToolStream`/`legacyEnvelopeOutput`（网关）或 `legacyEnvelopeEvents`（实时消费）。原生主轨、禁用工具循环及恢复首轮从不把模型正文中的 `{"tool_calls":...}` 转成客户端交付调用；恢复首轮在实时流中直接丢弃旧信封而不是交付。
+- 旧信封交付前统一由 `validateToolTrackCalls` 核对模式、声明名称、`tool_choice` 的 `forcedName` 与 `parallel_tool_calls=false`（多调用返回 400）；Chat/Responses 的流式与非流式都走同一检查。校验通过后调用 `sealToolCalls` 封存，与主轨交付共用同一调用编号和参数字符串。
 - Capy `createJam` 没有原生 `tools` 字段；`PromptToolBridge.instruction` 把请求里的 `tools` 定义拼进提示词，要求模型只使用这些工具、不直接调用 Capy 内置工具（`execute`/`read`/`write`/`edit`/`bash` 等，即使客户端工具同名也走 JSON 信封；`message_user` 是唯一允许原生调用的 Capy 工具），需要工具时返回 `{"tool_calls":[...]}`；插件解析后转成 OpenAI `tool_calls` 交给客户端执行。
 - 流式和非流式在工具识别前都由 `sanitizeMessageUserStream` 清洗 `message_user` 信封。第一个非空 final 只补全与已发正文相符的后缀。没有正文时还原其文本。后续重复信封丢弃。请求侧 `sanitizeMessageUserMessages` 仅清洗历史 assistant 文本。
 - `execute` 仍是云端工具，其内部 `tools.capy.bash` 等设备调用会被 hold 并映射到客户端声明的 `execute` 代码（`tools.capy.*` 改写为客户端 `tools.*`）；非设备工具（如 `wait`/`websearch`）保留延迟回退转换并遵守 `tool_choice`。
@@ -332,6 +341,12 @@
 - `native_tool_guard_triggered` 只含 `tool`、`count`、`limit`、`sameNameCount`、`client`、`interrupt`。最后一项仅显示 `execute`、可桥接 handler、`wait`、`web_search` 或 `web_fetch`，其余记作 `other`，公开提示隐藏原名。中断接口正常返回记作 `succeeded`，异常记作 `unconfirmed`。两者都不证明工具已停止。事件不含输入、网址、结果、原始异常或持久标识。
 - `nativeToolClientStatus` 只核对当前 jam 活跃上下文中的精确同名声明。唯一声明且 `tool_choice` 允许时为 `declared`，仅名称可显示时建议通过客户端 MCP 或代理调用。无同名、选择受限、重复声明分别为 `undeclared`、`restricted`、`ambiguous`。无主轨上下文或恢复首轮为 `inactive`。该分类不表示已同步、获批或执行，不读取发现缓存。
 - 旧信封模式有活动桥时，`native_tool` 都计数。`execute` 及可桥接 handler 不安排延迟转换，其余未超限事件在 150 毫秒后进入 `native_tool_fallback`，不重复计数。无活动桥时仍先通过 `nativeToolCallOf` 尝试精确同名调用或转换为客户端已声明的 `execute` 调用，未映射且超过上限才熔断。
+
+### 5.14 工具交付统一封存（`sealToolCalls`）
+
+- `turn-finalize.mjs` 的 `sealToolCalls(calls, run, { idFactory })` 是所有交付路径的唯一封存入口：先 `clampToolCalls` 应用本轮工具参数上限，再 `redirectFrameworkReads` 把 Capy 临时 worktree 中的 `AGENTS.md`/`CLAUDE.md` 改写为 0 字节空文件，随后裁剪调用 id 与工具名、为缺少有效 id 的调用生成编号（默认 `call_<outputId|responseId|turn>_<index>`，网关可用 `idFactory` 生成 `call_<ulid>`），最后用 `stringifyToolValue` 把参数规范为 JSON 字符串（缺省 `"{}"`）。无名称或非法项原样保留，由上层按失败处理。
+- `finalizeTurnThread` 在计算 `replyHash`、`replyDigest` 和写入提交前再次封存 `ctx.calls`；`tool-session.emitHeldCalls`、`turn-stream.deliverNativeAction`/实时 `tool` 事件、`http-gateway.collectOutput`/旧信封事件都在交付前封存。`replyHash` 与交付给客户端的 id、名称、参数完全同源，带新问题的回填 `R + Q` 继续匹配同一调用，不再出现封存前后参数或路径不一致。
+- 协议层 `outputCalls` 对已经是字符串的参数直接透传，不再重复解析或改写；对象参数仍兼容独立协议调用方。封存后的调用可安全进入 `replyHash`、批处理、回填归属和持久化快照。
 
 ## 6. realtime WebSocket
 
@@ -384,14 +399,16 @@ Chat 和 Responses 的流式编码器用 `encodeSseKeepalive()` 发送 `: keepal
 | 导出 | 行为与边界 |
 |---|---|
 | `readBodyText`、`readJsonBody` | 字符串按 UTF-8 字节计数，`Uint8Array` 按字节长度计数，流逐块累加。超限时取消读取，即使取消失败仍返回 413。空白请求体解析为 `{}`。可传 `maxBodyBytes` 和 `limitText`。 |
-| `requestHeader`、`resolveConversationIdentity`、`conversationOf` | 从 `init.headers` 按名称忽略大小写查找，逐项回退到 `Request`。同时采集宿主、原生客户端和通用头的声明，按角色核对冲突。指纹由路由、`originator`、`user-agent` 组成。选路规则见 §8。 |
+| `requestHeader`、`resolveConversationIdentity`、`conversationOf` | 委托 `adapters/compat/client-identity.mjs`。从 `init.headers` 按名称忽略大小写查找，逐项回退到 `Request`。同时采集宿主、原生客户端和通用头的声明，按角色核对冲突。指纹由路由、`originator`、`user-agent` 组成。选路规则见 §8。 |
 | `decodeHeaderPath`、`cleanHeaderWorkDir` | 解码请求头，在 Windows 上转换 WSL 挂载路径，解析包含引号的 JSON 路径。 |
-| `extractDshWorkDir`、`isExistingDirectory` | 扫描所有非助手消息，取最后一条能解析出非空 JSON 路径的目录快照。目录校验仅接受本机存在、不含 NUL 的绝对目录。 |
+| `extractDshWorkDir`、`isExistingDirectory` | 委托 `extractClientWorkDirFromMessages`，只扫描非 assistant 且非 tool 消息，取最后一条能解析出非空 JSON 路径的目录快照。目录校验仅接受本机存在、不含 NUL 的绝对目录。 |
 | `existingMessageRoot`、`clientWorkDirOf` | 先核实消息快照，失败时尝试请求头。裸路径按原值查找失败后才尝试去掉末尾句点，详见 §3.3。 |
 | `createUsageEnricher` | 第一次遇到 `done` 或 `tool` 才合并实时计数。有线程时最多补读一次占用，省略 `run.signal` 时仍使用 2500 毫秒超时信号。失败时沿用实时输入或本地估算，诊断字段见 §9。 |
 | `passthroughStream` | 透传同步或异步迭代器，缺少迭代器时安全结束。遇到 `recoveryTextOnly` 时先拒绝工具，补读后再次检查可选取消信号，退出时在 `finally` 中转发 `return()`。 |
 | `collectOutput` | 非流式累加正文和推理，正文为空时采用 `final`。为缺少编号的调用生成 ID，区分工具、停止和长度终态。错误继续抛出，未到终态就断流则报 `upstream_unavailable`。 |
 | `createGatewayFetch` | 实现 `loader.fetch`，负责路由、请求选项、工作目录、附件上传范围、响应引用校验及 JSON 或 SSE 编码。会话锁和线程提交仍由 `ChatUseCase` 管理。 |
+
+Chat 与 Responses 共用 `parseRequestSessionIdentity(body)`：先取显式 `conversation`（字符串或 `.id`），再取顶层或 `metadata` 的 `conversation_id`/`conversationId`/`session_id`/`sessionId`，最后才把 `prompt_cache_key` 作为 `conversationId` 的候选回退；只有 `conversation` 或 session id 参与 `explicit` 判定。Responses 仅对显式会话字段或 `previous_response_id` 设置 `run.deltaInput = true`，单独提供 `prompt_cache_key` 只参与会话键、不授权增量输入；Chat 也会读取请求体中的 `session_id`/`conversation_id`。`prompt_cache_key` 不会被写入或当成 `previous_response_id`。
 
 Responses 先按账号和组织查找 `previous_response_id`，再核对执行者及当前节点。不存在、过期、跨执行者或缺少版本证据的引用通常在流前返回 HTTP 400。`latestToolReturn` 命中末批回填时，`unconfirmedToolResult` 还提示先核实执行情况。同一执行者回填已落后但仍能定位的引用时，流式请求由 `ChatUseCase.stream` 在取锁前拒绝，已开启的 SSE 保持 HTTP 200，发送 `error` 和 `response.failed`。带附件的流前预检仍可直接返回 400。
 
@@ -400,7 +417,8 @@ Responses 先按账号和组织查找 `previous_response_id`，再核对执行�
 - `max_tokens` / `max_completion_tokens`（Responses 为 `max_output_tokens`）：正整数校验；本地近似输出上限（按 `estimateTokens` 截断文本），chat 返回 `finish_reason: "length"`，Responses 返回 `status: "incomplete"` 与 `incomplete_details.reason: "max_output_tokens"`；工具调用与推理事件不参与文本截断。
 - Chat 的 `stop` 支持字符串和字符串数组，最多 16 项，每项最长 256 字符。`stopTailLength` 仅保留可能跨片命中的后缀。正文预算按 CJK 每字符 4 个单位、其他码点 1 个单位累计，每 4 单位约 1 token。暂存尾部同样计入。停止序列先命中或同位置命中时返回 `stop`，预算先耗尽则返回 `length`。
 - `response_format`（Responses 为 `text.format`）：`text` 无操作；`json_object` 与 `json_schema`（`json_schema.schema` 必须是对象）转为提示词约束，schema 原样注入。
-- 拒绝项（400 `invalid_request`）：`n≠1`、`logprobs`/`top_logprobs`、`logit_bias`、`seed`、非默认 `temperature`（默认 1）/`top_p`（默认 1）/`presence_penalty`（默认 0）/`frequency_penalty`（默认 0，Responses 不检查 penalties）；默认值与 `user` 接受为无操作。
+- 采样参数：`temperature`（范围 0–2，默认 1）、`top_p`（0–1，默认 1）、Chat 的 `presence_penalty`/`frequency_penalty`（-2–2，默认 0；Responses 不检查 penalties）必须是有限数字。类型错误或越界值始终 400。合法非默认值默认按兼容策略忽略，`ignoredParameters` 记录名称，并以 `unsupported_parameter_ignored`（字段 `route`、`parameter`、`policy:"compat"`）写日志；同一 `logger` 对同一路由+参数 60 秒最多一次。`strictParams: true` 或环境变量 `MAGPIE_CAPY_STRICT_PARAMS=1` 切回严格模式，任何非默认值在流前返回 400。默认值与 `user` 接受为无操作。
+- 固定拒绝项（400 `invalid_request`）：`n≠1`、`logprobs`/`top_logprobs`、非空 `logit_bias`、`seed`、非法 `stop`（超过 16 项或单项超过 256 字符）及非法 `response_format`/`text.format`。
 - 主轨 `tool_choice`：`required` 与指定工具名向提示词追加简短约束，并在流结束校验——只返回文本时以 `invalid_request` 错误收尾；`none` 禁止调用；指定工具名时 `ToolBridgeHub.hold()` 拒绝其他桥接工具。
 
 ### 7.3 发给 Capy 的提示词（`domain/chat.mjs`）
@@ -426,7 +444,9 @@ Responses 先按账号和组织查找 `previous_response_id`，再核对执行�
 - `uploadRange` 在旧映射移除后重新取得占位锁，上传后核对取消、映射和待办。慢上传结束后通过 `sessionJwt` 复用仍有效的缓存。首次上传失败直接解锁，不提交历史。流式入口通过 `openAttachmentStream` 在返回响应前消费内部准备标记，上传失败仍返回 HTTP 错误。发送后补传失败走既有 SSE 错误协议。确定线程后释放解码附件数组。
 - `CapyPublicClient.uploadFiles` 并行最多 3 个 PUT。单项成功立即通知登记表。发生错误后停止领取新任务，等在途任务结束，保留迟到的成功项。HTTP 失败、请求取消和连接中断或超时导致的结果未知分别处理。没有自动重传。
 - `attachmentTypesByEntry` 用 WeakMap 按会话映射保留最多 256 组文件编号与媒体类型，不落盘。`remoteAttachmentReason` 识别显式文件编号、路径中与本会话编号完全相同的分段、`.capy/attachments/`、`.capy/files/` 和 `capy://`。无法推断任意远端目录或重启前的全部编号。
-- `isToolImageEcho` 识别 DSH 标记及随后的内嵌图片，跳过上传。`toolImagesByCall` 只关联紧邻前一条工具消息的编号。失败、无匹配或缺图不会消费其他调用的图片。每次图片调用只取首张。工具回填不额外发新消息，同批普通用户图片不会作为工具结果或新消息附件投递。
+- 标准工具结果可以直接携带图片：Chat 的 `role:"tool"` 内容块、Responses 的 `function_call_output.output` 中的 `image_url`/`input_image`/`image` 按 `toolCallId`/`call_id` 关联。`collectAttachments` 保留工具图片块且不上传，`toolImagesByCall` 同时收集工具消息内的直接图片、Magpie 网关拆出的显式归属图片回声（`[From the result of <tool> (tool call <id>):]`，支持并行调用按已存在的 `toolCallId` 精准绑定）、紧邻的 DSH 标记图片回声（`Attached image(s) from tool result:`）以及紧随工具的纯图片用户消息。`settleMatchedResults` 只把图片交给 `pending.image` 的图片工具调用（如 `read_image`、`view_image`），非图片调用忽略；图片工具结果整形取首张非空图片。失败、无匹配或缺图不会消费其他调用的图片。工具回填不另发用户消息；同批普通用户图片不会作为工具结果或新消息附件投递。
+- `isToolImageEcho` 识别 DSH 与 Magpie 标记及随后的内嵌图片，跳过上传。直接图片和相邻/显式归属回声均不进入用户附件队列。
+- DSH 首轮强制指令提醒（`The following instructions are ACTIVE and MANDATORY for this session.` + `Instructions from: `）与初始技能目录提醒（`A skill is a reusable set of task-specific instructions.` + `<available_skills>`）在 `classifyReminder` 中分别归类为 `instructions` 与 `skills-initial`，不阻塞同首句 `fresh_branch` 判定，同时在 `promptMessages` 中保留首次投递。
 - 远程附件下载走 `guarded-fetch`（§11）。
 
 ### 7.5 错误映射（`domain/errors.mjs`）
@@ -476,8 +496,9 @@ Responses 先按账号和组织查找 `previous_response_id`，再核对执行�
 
 **客户端消息投影**
 
-- `application/turn-projection.mjs` 的 `classifyMessage` 将消息归为 `system`、`core`、`snapshot`、`tool_image_echo`、`turn_update` 或 `clock_reminder`。`projectMessages` 返回逐条 `classes`，以及分别对应正文、更新和时钟提醒的 `coreIndexes`、`updateIndexes`、`clockIndexes`。下标始终指向原消息，`sentCount` 和附件归属沿用原坐标。
-- `inspectMessage` 识别 `source.kind=tool-jobs`、独立任务通知、PTC 重置、撤下记忆标记、独立目录和日期快照。`isPassiveUser` 用于普通续聊、结果附言、附件和分支问题筛选。`latestToolReturn` 用 `isToolContext` 跨过后台通知、纯快照、工具图片和 PTC 重置。完整的运行环境更新仍按原工具协议划分批次，不能单独启动超时或取消恢复。分批和投递不改变原始前缀。中断历史只按 `standaloneClock` 规则略过独立短时钟，带时区及 elapsed 的完整帧仍参与核对。
+- `application/turn-projection.mjs` 的 `inspectMessage` 与 `classifyMessage` 将消息归为 `system`、`core`、`snapshot`、`tool_image_echo`、`turn_update` 或 `clock_reminder`；所有客户端兼容正则（提醒、图片占位与回声、运行时记忆、环境/日期快照、后台通知、压缩摘要头、合成工具结果三态）均委托 `adapters/compat/client-messages.mjs`，本模块不重复定义模板。`projectMessages` 返回逐条 `classes` 和原始下标数组 `coreIndexes`/`updateIndexes`/`clockIndexes`，下标始终指向原消息，`sentCount` 和附件归属沿用原坐标。
+- `buildTurnInput(messages)` 为每条消息生成正交事实 `{ index, role, intent, contextKind, toolRelation, provenance }`：`intent` 区分 `question`/`instruction` 与 `tool`/`reply`/`context`，`contextKind` 区分环境、记忆、压缩、后台、技能、时间、PTC、MCP、工具图片等，`toolRelation` 记录调用、结果或图片回声（含合成结果三态），`provenance` 区分显式 `source.kind`、兼容识别和协议默认。`isUserPrompt(message, index, messages)` 由 `isActiveUserFact(messageFactOf(...))` 导出：仅无工具关系、非被动上下文且去除附件标签后仍有正文或有效用户附件的纯用户消息为真；`isPassiveUser` 由其补集推导。`imageEcho` 与 `isToolContext` 依赖前一条消息判断“工具后纯图片”是否回声，因此调用时传入原下标和消息数组。
+- 合成工具结果三态 `classifySyntheticToolResult` 为 `none`、`suspect`、`fork`：`none` 是普通工具结果，允许回填；`suspect`（中断占位、错误码冲突、缺模板或编号不匹配）禁止结算并拒绝分支；只有与调用编号一一对应的 `fork` 占位可用于核对继承批次，不提供真实执行结果。`latestToolReturn` 用 `isToolContext` 跨过后台通知、纯快照、工具图片和 PTC 重置；`isPassiveUser` 用于普通续聊、结果附言、附件和分支问题筛选。完整的运行环境更新仍按原工具协议划分批次，不能单独启动超时或取消恢复。分批和投递不改变原始前缀。中断历史只按 `standaloneClock` 规则略过独立短时钟，带时区及 elapsed 的完整帧仍参与核对。
 - `promptMessages` 始终排除后台通知、撤下记忆标记和 PTC 重置。原生桥的普通投递只取用户正文。原会话的 `memory_shift` 及压缩切换已核实真实问题，额外保留完整记忆及识别出的上下文提醒并沿用原序。隔离子支换位只投递问题。未装配设备桥的兼容入口保留随问题提供的上下文。
 
 **通用跨 Agent 分支隔离**
@@ -493,7 +514,7 @@ Responses 先按账号和组织查找 `previous_response_id`，再核对执行�
 **DSH 侧边对话继承未闭合工具批次**
 
 - `prepareTurnReuse` 在计算 `incoming` 和 `nativeReturn` 之前调用 `sidechat-fork.mjs` 的 `inspectSidechat`。只检查 `role: tool`。Chat Completions 与 Responses 共用 `messageEvidence`，仅保留已知错误码、错误名、合成消息 ID、错误标志及必要的辅助来源。即使转换后只剩正文，仍可识别以 `The history inherited by this branch records this tool call starting but does not include its result` 或 `The history inherited by this branch has no record of this tool call starting` 开头的完整句子。
-- `TOOL_OUTCOME_UNKNOWN` / `ToolOutcomeUnknownError` 与 `TOOL_NOT_STARTED` / `ToolNotStartedError` 也见于崩溃修复。仅有这些字段时禁止结算。缺少模板时，须有与调用编号相符的 `forked-tool-result-<callId>-` 前缀及已知错误字段或错误标志。中断占位、信号冲突、混入真实结果、重复或缺失编号都拒收。`latestToolReturn`、`verifyToolReturn` 和超时恢复的 `recoveryQuestions` 也排除合成结果。用户引用模板不会触发识别。
+- `TOOL_OUTCOME_UNKNOWN` / `ToolOutcomeUnknownError` 与 `TOOL_NOT_STARTED` / `ToolNotStartedError` 也见于崩溃修复。仅有这些字段时归为 `suspect` 并禁止结算；缺少模板时，须有与调用编号相符的 `forked-tool-result-<callId>-` 前缀及已知错误字段或错误标志才归为 `fork`。中断占位、信号冲突、混入真实结果、重复或缺失编号都拒收。`latestToolReturn`、`verifyToolReturn` 和超时恢复的 `recoveryQuestions` 也排除 `suspect`/`fork` 合成结果，用户引用模板不会触发识别。
 - 首轮要求原生桥和实时通道可用、能确定会话范围、完整历史、非增量、无 `previous_response_id`。无声明时还须匹配父记录的派生范围。合并 Responses 拆开的并行调用核对 `replyHash`。助手调用和占位结果须唯一且一一对应。按账号、组织、模型、目标、客户端目录、`heldTool`、`toolRecovery` 的 `batchHash/count/sentCount/prefixHash` 筛出唯一父记录，核对磁盘基线。已有声明只能匹配同族，新窗口使用不同声明时仍须唯一命中。若本机存在原桥，还要核对同 jam 的 `offeredCallIds`、待办对象与全局索引。
 - 已发非系统前缀必须精确匹配 `sentHistory`，或仅撤下一条用 `withoutMemory` 复核的旧记忆。空的 `memory-snapshot-retired` developer 项按系统项处理。占位批次之后须有一条明确的新用户问题。独立的 PTC 环境重置提醒（`ptc-mode`）、时间提醒、运行环境更新、新记忆、工具图片及系统项不充当问题。仅快照、后台任务通知和压缩摘要不能开分支。
 - `sidechatScope` 在一次同步读取内完成父记录核验，不取得父锁。由当前声明、账号、组织、模型、目标、目录摘要、调用批次摘要和侧边首问摘要派生独立声明键。相同声明下的不同问题各自取锁。只在子锁下创建并注册新 jam，核对返回编号。`ConversationRegistry.bindSidechat` 通过 `replaceJamIfCurrent` 将空占位和新响应引用一次提交，沿用版本 1 快照、容量和三方合并守卫。父线程在子线程创建期间可以正常回填。子分支没有父族的 `forkOf`，父线程推进后也能按子键独立复用。
@@ -502,7 +523,7 @@ Responses 先按账号和组织查找 `previous_response_id`，再核对执行�
 **会话键与复用判断**
 
 - `resolveConversationIdentity` 一次收集所有非空声明。每项保留 `trust`（`host`、`native`、`fallback`）、`role`（`session`、`agent`、`parent`）、头名 `source` 和值 `value`。Magpie 的 `x-magpie-session`、`x-magpie-subagent`、`x-magpie-parent-subagent` 及其 `-id` 别名优先填充兼容字段。OpenCode 的 `x-opencode-parent-session-id` 存在时，父会话作为 session，`x-opencode-session-id` 或 `x-opencode-session` 作为 agent。Claude Code 的 `x-claude-code-session-id`、`x-claude-code-agent-id` 和 `x-claude-code-parent-agent-id` 分别采集，单独的 agent 声明也有效。`conversationOf` 的 `sources`、`identityHash` 不可枚举，网关在同一对象上补入请求体的 `conversationId`。
-- 通用头包括 `x-magpie-conversation`、`x-capy-session`、`x-session-id`、`x-session-affinity`、`session-id`、`session_id`、`x-conversation-id`、`conversation-id`、`x-multi-turn-session-id`、`x-litellm-session-id` 和 `x-tfy-conversation-id`。Chat Completions 也读取请求体中的 `conversation`、`conversation_id`、`session_id`、`prompt_cache_key` 和 `metadata`。
+- 通用头包括 `x-magpie-conversation`、`x-capy-session`、`x-session-id`、`x-session-affinity`、`session-id`、`session_id`、`x-conversation-id`、`conversation-id`、`x-multi-turn-session-id`、`x-litellm-session-id` 和 `x-tfy-conversation-id`。Chat Completions 与 Responses 共用 `parseRequestSessionIdentity`：`conversation` 优先，其次是顶层/元数据 `conversation_id`/`conversationId`/`session_id`/`sessionId`，`prompt_cache_key` 只作最后的会话键候选；只有显式 `conversation` 或 session id 才标记 `explicit`。Responses 的 `deltaInput` 只在显式会话或 `previous_response_id` 时启用，单独 `prompt_cache_key` 不授权增量输入。`resolveConversationIdentity` 与 `requestHeader` 也集中在 `adapters/compat/client-identity.mjs`。
 - 同一角色的值都与兼容字段一致时沿用原键。任一角色有额外或冲突的值，或 OpenCode 只有父会话时，`identityHash` 取按固定顺序收集的全部来源声明的摘要。例如两个请求共享 `x-magpie-session` 但 `x-claude-code-agent-id` 不同，各自取得独立的映射和工具桥。`conversationKeyOf` 按账号、组织、模型、目标、客户端指纹、会话、子代理、父代理、正文会话编号及可选的身份摘要计算键。各段以 NUL 分隔，取 SHA-256 的前 32 位十六进制。
 - 缺少 session、subagent、parentSubagent、conversation 和显式内部键时，`derivedSeed` 只取首条 user 文本摘要前 24 位。通常要求至少 3 条消息，启用工具桥并有工具，或有匹配的挂起调用时允许短历史。`conversationKeyOf` 还纳入独立的 `root:` 段，值为入口核实的 `clientWorkDir` 或空字符串。`targetKey` 仍只反映 Capy 项目、设备与工作区。
 - `derivedHistory` 过滤 system/developer 后用同一套消息摘要计算 `derived.scope/count/hash`，分别保存作用域摘要、非系统消息数、非系统历史摘要。`ConversationRegistry.keyForDerived` 在未过期候选中选择最长匹配前缀，取锁后复核。普通续写还需核对上一轮 `replyHash`。已交付的工具按 pending call ID 核对，省略目录时可取该挂起调用所属桥的目录，仍需核对作用域和历史。跨目录、指纹或多线程混合回填会拒绝。插入或移除系统消息时按原始下标切片。非系统历史相同但末尾仅有系统消息时返回 400，避免当成新问题。其他相同输入的重试沿用原行为。
@@ -535,7 +556,7 @@ Responses 先按账号和组织查找 `previous_response_id`，再核对执行�
 - **恢复被拒的定位**。`bridge_recovery_blocked` 在返回历史冲突指引时记录首个未通过的检查、是否缺少新版记录及输入与已发条数。`history_count` 另记预期和实际非系统条数。旧记录的 `legacy_wait/ledger/reply/first/tail/root`（各项均有 `legacy_` 前缀）分别表示等待期、防重表、助手调用回声、首条、末轮和目录未通过。新版记录区分 `invalid_checkpoint`、`timeout_unconfirmed`、`root_mismatch` 和 `batch_mismatch`。另有输入不完整、设备限制、强制工具、分支不可用、`already_attempted` 和 `claim_failed` 等类别。事件不带持久编号、摘要、正文、目录或参数。已有待办、线程探测及上游错误仍走各自的处理分支。
 - **首次投递**。`recoveryInput` 核对前文冲突的故障批次及对应的新旧快照证据。它保留更早的上下文，去掉故障批次的助手调用、结果、合成工具图片和尾部快照，按原下标选择用户附件。用 `buildPrompt(..., { allowTruncation: false })` 准备完整输入。只读探测仅允许 idle 或 failed。复核锁、磁盘、待办和设备，`claimRecovery` 在原条目写入候选编号摘要 `recoveryAttempt`，与原会话共用文件锁、基线比较及原子替换。失败即停止。随后只调用一次 `createJam`，禁用该次 429、空 400 重试和 minimal 回退，不再调用 `sendMessage`。创建前取消可再次发起。开始创建后即使超时、取消、断流或提交失败也保留标记，不再自动为该批启动第二次恢复。保护范围限于有效映射，跨实例要求共用同机同版持久化快照。
 - **阶段 10D 断线重连协议实探定案**：真机探针在 `POST /v1/invocations?wait=0&hold=25000` 挂起期间以同凭据建立第二条设备隧道触发 `4002 displaced`，证实云端会在新连接 `ready` 后约 1 秒发来 `GET /v1/invocations/<id>?wait=0`；但延迟 1.2 秒后再回应该 `GET` 并不能稳定推进 jam（持续 `working` 至 `interruptJam` 取消），且跨进程缓存原始工具结果违反 `InvocationLedger` 仅落盘摘要的隐私红线。因此同进程缓存重连维持现状，跨宿主不接管旧桥，改由下方宿主换代安全隔离恢复分支兜底。
-- **宿主换代安全隔离恢复分支**：`ConversationRegistry` 为 `heldTool=true` 条目附写版本 1 可选字段 `ownerPid`（绑定解除时同步清理），`dispose()` 中调用 `markHeldToolsDisposed()` 将本进程持有的活跃 `heldTool` 条目标记 `hostClosed: true` 落盘（不改动从磁盘加载的他进程条目）。新宿主启动后在 `persistedHeld` WeakSet 中记录从磁盘恢复的未超时/未中断 `heldTool` 条目；`isHostRestartedHeld(entry)` 仅在 `persistedHeld` 命中、无 `recoveryAttempt` 且满足 `entry.hostClosed === true` 或 `entry.ownerPid !== this.pid && processExited(entry.ownerPid)`（`process.kill(pid, 0)` 返回 `ESRCH`）时返回 `true`，防止并存旧宿主被抢占。`turn-reuse.mjs` 的 `isHostRestartRecovery` 进一步核对本实例无 `offersByEntry`、无 pending/预留/中断/桥上下文/桥会话，在 `plan.action === "recover_tools"` 或 `plan.action === "reuse"` 且声明会话携带具体新用户问题（`recoveryInput` 传 `{ allowHostRestart: true }`，排除纯 `<system-reminder>` 等 `isTurnUpdate` 更新、支持 `withoutMemory` 记忆换位、其余前缀/目录/批次核对均不放松）时记录 `host_restart_recovery` 并进入 `recoverTools`（只读探测确认 `idle`/`failed`、写入 `recoveryAttempt`、首轮 `recoveryTextOnly`）。裸回填旧结果仍由 `matchReturn` 拒收 400。
+- **宿主换代安全隔离恢复分支**：`ConversationRegistry` 为 `heldTool=true` 条目附写版本 1 可选字段 `ownerPid`（绑定解除时同步清理），`dispose()` 中调用 `markHeldToolsDisposed()` 将本进程持有的活跃 `heldTool` 条目标记 `hostClosed: true` 落盘（不改动从磁盘加载的他进程条目）。新宿主启动后在 `persistedHeld` WeakSet 中记录从磁盘恢复的未超时/未中断 `heldTool` 条目；`isHostRestartedHeld(entry)` 仅在 `persistedHeld` 命中、无 `recoveryAttempt` 且满足 `entry.hostClosed === true` 或 `entry.ownerPid !== this.pid && processExited(entry.ownerPid)`（`process.kill(pid, 0)` 返回 `ESRCH`）时返回 `true`，防止并存旧宿主被抢占。`turn-reuse.mjs` 的 `activitySnapshot(ctx, candidate)` 在每次同步核对时重新采集六类本机活动 `hasPending`、`hasReservation`、`timeoutInterrupting`、`hasOffer`、`hasContext`、`hasSession`，并记录 `heldTool`、`recoveryAttempt`、`interrupted`、`timedOut` 与 `restarted`；`restarted` 仅在本实例无任何前六类活动、核对点有效且 `isHostRestartedHeld` 为真时为真。`plan.action === "recover_tools"` 或 `"reuse"` 携带具体新用户问题时记录 `host_restart_recovery` 并进入 `recoverTools`（只读探测确认 `idle`/`failed`、写入 `recoveryAttempt`、首轮 `recoveryTextOnly`）；裸回填旧结果仍由 `matchReturn` 拒收 400。每次等待边界都重新调用 `activitySnapshot`，不缓存活动布尔值。
 - **首轮执行限制**。恢复上下文使用空工具表、`toolChoice=none` 及 `recoveryTextOnly`。设备隧道在开场探测、代理和设备直执行前拒绝所有模型/文件/命令工具，仅放行 Capy 云端初始化新线程必需的基础设施握手（`mcp_sync`、`worktree_ensure`、`worktree_list`，`tool-bridge.mjs` 同步放行 `worktree_ensure`/`worktree_list` 给受限的 `runMachineTool`），避免新建隔离恢复分支因无法初始化空 worktree 而在云端挂起。桥接、实时工具事件及协议出口的 JSON 信封均无法交付工具。没有活动上下文时，`isRecoveryJam` 按本实例已知的候选摘要或恢复分支拦截迟到操作。普通文字答复附核实提醒，有输出格式指令时不追加固定尾注。
 - **提交和续轮**。收到非空正文与正常完成事件后，`replaceJamIfCurrent` 才提交独立分支与新引用，保留旧映射和旧引用。记录 `historyKind=recovered` 与 `bridge_recovery_committed`，失败记录 `bridge_recovery_failed`。按原始历史写入 `sentCount` 和前缀，分支用 `recoveryRootHash` 核对后续目录，禁用基于该份历史的轮换和回退重建。带旧结果的重复请求不能作为新问题投递。收到答复后再问同样文字可正常续聊。后续工具按当前声明重新授权，仍要求原桥匹配回填。
 - `verifyRecoveryRoot` 对带 `recoveryRootHash` 的恢复分支和中断续聊核对目录。引用或增量输入完整重播已发历史时也要拒绝。`recoverStaleHeldTool` 仅供持锁者在条目标记 `heldTool` 且原桥无待办时调用。先解除当前映射，再清理桥和原生工具保护。持锁者自身的 `entry.busy` 不代表工具仍在执行。
@@ -571,15 +592,16 @@ Responses 先按账号和组织查找 `previous_response_id`，再核对执行�
 - `store-factory.mjs` 的 `resolveStoreBackend` 接受 `auto`、`sqlite`、`file`，忽略大小写和首尾空白。未设置或未知值按 `auto`。Bun 默认 SQLite。Node 仅在有内置驱动且版本为 24.15 及以上的 24.x、25.7 及以上的 25.x 或 26+ 时自动使用 SQLite。Node 22 / 23 等实验版本默认用文件，显式选 `sqlite` 时可能输出 `ExperimentalWarning`。SQLite 初始化失败只发一次固定告警并返回文件后端，运行期提交失败不会切换后端。
 - 文件和 SQLite 均沿用版本 1。条目可带 `revision`、`nodeId`、`ownerHash`、`conversationHash`，响应行在原有 `responseId`、`entryKey`、`lastUsed` 之外可带 `node`。加载和 `refreshColdFamily` 只读响应行自带的节点证据，不从可变条目补齐。旧引用缺证时只可定位，需去掉引用并携带完整历史重新核对。新交付不会给旧引用授予权限。
 - `ConversationRegistry.savedAccounts` 记录本实例上次成功读写的基线，`loadedRows` 区分旧记录缺省字段和本机修改。普通续聊持锁调用 `matchesDisk` 比较目标行及指定分支族的完整行内容（含 `scope` 与同 `family` 分支）；当差异确凿来自已退出的前代宿主（`ownerPid !== this.pid` 且 `isOwnerExited` 或 `hostClosed`）且本机该分支族处于冷态无活跃修改时，经 `refreshColdFamily` 自动同步磁盘最新基线，存活异进程并发仍严格拒绝。原生回填仍依赖原桥验证。
-- 两个 `commit(accountKey, base, next, guard, max)` 实现都先重读当前账户，核对 `guard`，只按 `key` 和 `responseId` 应用相对 `base` 的本地差异。修改引用须核对新旧目标，改变 jam、代次或删除条目须核对原引用集合。未改的旧行不会复活。会话层先裁剪容量，合并后任一集合超限、引用失去目标或行冲突都会拒绝提交。
-- `persistAccount` 只在提交成功后更新 `savedAccounts`。失败告警并返回 `false`，`persistAccounts` 继续处理其余账号。普通 `bindIfCurrent` 仅表示内存映射是否更新，恢复、轮换与分叉仍须通过各自的持久化检查。事务和文件锁均不跨网络请求，无法保证两个宿主只投递一次。
+- **共享 `snapshot-reconciler.mjs`**：两个后端的 `commit(accountKey, base, next, guard, max)` 都调用同一 `reconcileSnapshot(base, next, disk, guard, max)`。先重读当前账户、核对 `guard`，只按 `key`（条目）和 `responseId`（响应）应用相对 `base` 的本地差异；修改引用须核对新旧目标行，改变 jam、代次或删除条目须核对原引用集合。未改动的旧行不会复活，合并后任一集合超限、引用失去目标、行冲突或基线不一致都抛错并拒绝整笔提交。文件后端再写整份快照，SQLite 只写入返回的 `changes`（增删改行，更新保留 `seq`）。`validSnapshot`、`indexBy`、`matchesSnapshot` 与 `planSnapshotEvictions` 也由该模块共享。
+- **原子 `commitTurn` 与 `#commitBinding`**：`ConversationRegistry` 的新建、原地复用、轮换、分叉、中断恢复和响应绑定都收敛到私有 `#commitBinding`。候选先复制条目/响应映射并调用 `planSnapshotEvictions` 预裁容量，再通过 `persistAccount` 执行一次 `store.commit`（同一份 `base`/`next` 同时包含条目和响应引用）；关键提交（新建、`responseId`、`strict`、工具交付/恢复、轮换/分叉或条目 `heldTool`/`toolRecovery` 变化）遇拒写、冲突或异常时，内存条目、响应、代次、租约、`savedAccounts` 基线和淘汰通知均不变化，成功后只发布一次；普通非严格进度在拒写时可按原基线稍后重存，但不推进持久化基线。`commitTurn({ key, entry, patch, advance, responseId, strict, create })` 是无会话键首轮与已有会话统一的入口，`bind`/`bindIfCurrent`/`bindResponse`/`replaceJamIfCurrent`/`commitInterruptedTurn` 复用同一事务边界；`entrySections(entry)` 只读分组视图不改变扁平条目和版本 1 字段白名单。
+- `persistAccount` 只在提交成功后更新 `savedAccounts` 并清理 `loadedRows`，显式返回 `false` 的存储适配器与抛错同等处理。失败告警并返回 `false`，`persistAccounts` 继续处理其余账号。存储层 `commit` 拒写或冲突时保留旧租约，可由原持锁者重试。事务和文件锁均不跨网络请求，无法保证两个宿主只投递一次。
 
 **SQLite WAL 后端**
 
 - `sqlite-adapter.mjs` 的 `detectSqliteRuntime` 只探测能力，`openSqliteDatabase` 打开时才经 `createRequire` 加载 `bun:sqlite` 的 `Database`，或经 `process.getBuiltinModule` 加载 `node:sqlite` 的 `DatabaseSync`。统一同步接口为 `exec/get/all/run/transaction/close`。仅向上层传递固定的驱动错误消息。
 - 数据库为 `stateDir/conversations.sqlite`。目录按 0700 创建，非 Windows 主文件设为 0600。打开时设置 `busy_timeout=5000` 毫秒、`journal_mode=WAL`、`synchronous=NORMAL`、`temp_store=MEMORY`。并发首开时若日志切换直接返回 `SQLITE_BUSY`，只在超时预算内重试该 PRAGMA，并核实实际日志模式。业务事务不自动重放。
 - `conversation_accounts(account_key, version)` 标记已导入或写入的账户。`conversation_rows(seq, account_key, kind, row_key, payload)` 按账户、类别和行键唯一，`kind` 为 `entries` 或 `responses`。`payload` 是单行 JSON，沿用版本 1 快照字段。读取用一次左连接，按 `seq` 还原插入顺序。已存在账户的普通读取无需申请写事务。
-- `SqliteConversationStore.commit` 以 `BEGIN IMMEDIATE` 先取得写锁，再读、校验、合并和写入。只对变化行执行增删改，更新时保留 `seq`。成功 `COMMIT`，异常 `ROLLBACK`。该后端不创建会话 `.lock`，也不靠 `renameSync` 替换整份快照。调用防重表仍独立使用文件锁（§5.9）。
+- `SqliteConversationStore.commit` 以 `BEGIN IMMEDIATE` 先取得写锁，再读、调用共享 `reconcileSnapshot` 校验/合并并写入变化行。更新时保留 `seq`，成功 `COMMIT`，异常 `ROLLBACK`。该后端不创建会话 `.lock`，也不靠 `renameSync` 替换整份快照，与文件后端共享同一合并与容量语义（回归见 `tests/m15-commit-contract.test.mjs`）。调用防重表仍独立使用文件锁（§5.9）。
 - `loadAll()` 扫描 `threads-*.json`，跳过已有账户对应的文件，检查版本、账户、数组结构和规范文件名。`readAccount()` 和首次 `commit()` 也可按账户导入。导入前在写事务内复核账户，已存在时以数据库为准。空账户保留标记，避免重启后复活旧数据。损坏的账户在批量加载时单独告警跳过。旧文件保持原样，两种后端不双写，切回文件模式看不到仅提交到 SQLite 的进度。
 
 **文件后端**
@@ -618,7 +640,7 @@ Responses 先按账号和组织查找 `previous_response_id`，再核对执行�
 | pi-ai HTTP 出口 | 合成的普通兼容端点未开启会话亲和或提示缓存键。默认回放没有插件可识别的会话标识和用途头。实验钩子显式设置 `x-session-id`，只给摘要请求加 `x-deepseek-harness-compact`，SDK 能带出这两项。 | 不代表用户的配置或网关透传。两组均未检出 `compactionId`。把检查点的来源改为普通 user 并保持内容不变，序列化后的请求体和所检查的路由字段完全相同。 |
 | 插件解析 | 用 `conversationOf`、`parseChatRequest` 和 `conversationKeyOf` 对照。相同模型和首问的摘要可能与主请求同键。无显式标识时，替换后的首问变化可能使派生键改变。 | 保留或移除用途头不改变现有会话键。键相同不能证明使用了同一分支。多分支且归属不明时，两协议的 JSON、SSE 均保持拒绝，原分支可继续。 |
 
-`scripts/dsh-compaction-evidence.mjs` 只供离线验证。`observeSummary` 在生成摘要前保留内存中的原始节点和本次调用，核对同一会话的 `compaction/start`、`compaction/summary`、`user/message` 和 `compaction/end`。核对事务编号、模型、输出、`shadowedRange`、`shadowedSeqs`、`surfaceOp`、`sourceEventSeqs` 和 `source.kind=compact-checkpoint`。从模型流的 `block-end` 收集输出，见到 `finish.reason.kind=stop` 才交给核对逻辑。手动保存失败和压力复测失败时，历史都可能已经缩短，结束事件也可能没有错误。
+`scripts/experiments/dsh-compaction/evidence.mjs` 只供离线验证。`observeSummary` 在生成摘要前保留内存中的原始节点和本次调用，核对同一会话的 `compaction/start`、`compaction/summary`、`user/message` 和 `compaction/end`。核对事务编号、模型、输出、`shadowedRange`、`shadowedSeqs`、`surfaceOp`、`sourceEventSeqs` 和 `source.kind=compact-checkpoint`。从模型流的 `block-end` 收集输出，见到 `finish.reason.kind=stop` 才交给核对逻辑。手动保存失败和压力复测失败时，历史都可能已经缩短，结束事件也可能没有错误。
 
 回放的 `localBranch` 使用测试进程直接取得的引擎结果作对照。`observer` 由 `createCommitProbe` 独立核对，不接收这个对照结果或外部覆盖计数。43 组回放包括 13 组单次对照、2 组连续压缩、8 组候选失败后续聊和 20 组 AgentLoop 失败轮次对照，分别使用以下入口。
 
@@ -630,7 +652,7 @@ Responses 先按账号和组织查找 `previous_response_id`，再核对执行�
 
 每个摘要开始事件只登记一次，核对成功或失败后即失效。两次请求分别绑定本进程持有的调用对象。摘要可以用独立模型，按主模型重算其会话键，分别核对传输模型、会话、用途、两次消息投影及原分支。对象引用只存在于回放进程，经过 HTTP 不会随请求到达插件。相同正文、用途头或客户端填写的元数据都不能替代这一关联。
 
-**跨进程核对。** `ipc: true` 表示合成回放通过 `scripts/dsh-compaction-relay.mjs` 独占的 Node 子进程通道登记了摘要。子进程运行 `scripts/dsh-compaction-inbox.mjs`，没有监听端口。信任前提是父进程既能观察 DSH 提交，又能在原调用中取得 SDK 请求。两端都用 `parseChatRequest`、`conversationOf` 和 `conversationKeyOf` 解析。SDK 请求头只保留 `user-agent`、`originator`、`x-session-id` 和实验用途头。无实验头组留在进程内，空历史组没有模型调用。
+**跨进程核对。** `ipc: true` 表示合成回放通过 `scripts/experiments/dsh-compaction/relay.mjs` 独占的 Node 子进程通道登记了摘要。子进程运行 `scripts/experiments/dsh-compaction/inbox.mjs`，没有监听端口。信任前提是父进程既能观察 DSH 提交，又能在原调用中取得 SDK 请求。两端都用 `parseChatRequest`、`conversationOf` 和 `conversationKeyOf` 解析。SDK 请求头只保留 `user-agent`、`originator`、`x-session-id` 和实验用途头。无实验头组留在进程内，空历史组没有模型调用。
 
 | IPC 操作 | 核对和生命周期 |
 |---|---|
@@ -642,7 +664,7 @@ Responses 先按账号和组织查找 `previous_response_id`，再核对执行�
 
 每次只核对一次无省略的纯文本替换。核对新节点序列、保留尾部和实际下轮输入后，`previousTurn` 将摘要请求覆盖的历史与下轮保留的旧消息按原序合并，核对原分支、代次、已发前缀和答复。手动压缩也覆盖提交后才追加问题的情况。子进程与 `localBranch` 只读核对原映射。只有父进程的合成实例尝试切换。
 
-**隔离摘要与候选线程。** `scripts/dsh-compaction-trial.mjs` 的 `createReplayClient` 让原轮和切换后的追问经过 `ChatUseCase`，用内存设备、应用和实时流记录创建、探测和发送。摘要和候选首轮分别由专用模拟回调提供。脚本未接入插件入口或真实网络。
+**隔离摘要与候选线程。** `scripts/experiments/dsh-compaction/trial.mjs` 的 `createReplayClient` 让原轮和切换后的追问经过 `ChatUseCase`，用内存设备、应用和实时流记录创建、探测和发送。摘要和候选首轮分别由专用模拟回调提供。脚本未接入插件入口或真实网络。
 
 1. `open` 登记成功后，只把本次模型名和独立复制的文本消息交给 `summarize`。生成期间不持有原锁，主线程可以继续。必须在 SDK 收到完整停止的正文，且与生成结果、检查点及提交证据一致。生成失败、取消、通道失联、默认压力结果不明和同文来源对照均不创建候选。对照组为读完 SDK 流而返回的固定内容不会投递到模拟主线程。
 2. 只有父子进程都核对成功时才进入 `runShortCandidate`。用相同的角色标签和末问比较两次 `buildPrompt`，禁用裁剪，任一超限或输入没有缩短即停止。加锁后、只读探测后、创建后及提交前核对原分支、代次、输入与答复、磁盘、待办、隧道预留、新响应编号、DSH 节点与下轮输入。首次要求原轮具备完整历史，短线程再次压缩另按下文核对。探测须返回原线程编号，状态限 `idle` 或 `failed`。生成、探测、创建和读取首轮各自默认等待上限 5 秒，迟到结果不再触发提交。
@@ -662,7 +684,7 @@ Responses 先按账号和组织查找 `previous_response_id`，再核对执行�
 
 两个文件没有原子提交关系。占位可能早于实际投递，例如刚写完就退出，此时宁可停止也不自动重发。占位只限制共用同一目录并遵守本协议的合成实例，不保证上游接收、真实宿主幂等或跨机器防重。无定时回收，也不从旧快照重建丢失的占位。生产插件不读写该文件。
 
-**短线程再次压缩。** 首次切换在 `beginThreadTransition` 传入 `historyComplete: false`。普通追问和重载后 `rotationHistoryComplete` 仍为假。仅文件回放通过 `scripts/dsh-compaction-history.mjs` 单独核对已提交的短历史，通用轮换条件不变。
+**短线程再次压缩。** 首次切换在 `beginThreadTransition` 传入 `historyComplete: false`。普通追问和重载后 `rotationHistoryComplete` 仍为假。仅文件回放通过 `scripts/experiments/dsh-compaction/history.mjs` 单独核对已提交的短历史，通用轮换条件不变。
 
 1. 父进程在摘要开始和提交时分别用 `captureSurface` 记录节点顺序、替换代次和消息投影。检查点还核对原命令、摘要、替换关系和结束事件。等待 IPC、探测和创建期间复核旧节点与新输入。响应正文完整且成功绑定后，`recordCheckpoint` 才在临时目录写入 `trial-<边界摘要>.proof`。首轮工具不建立这条记录。
 2. `recordFollowUp` 仅接受合成客户端的 `matched` 普通续聊。须无工具表、向原线程只发一次新问题，返回一段正文和正常停止。用上轮输入及答复回声核对上一份记录，再将相同的检查点依据关联到新输入和答复。记录只含首次短输入条数、检查点和边界的摘要、最多 256 个已失效引用的摘要。摘要覆盖会话作用域、分支、线程、持久代次、输入、答复和有效引用集合。按边界独占写入，读取限 10 KiB。与会话文件分别提交，记录缺失或损坏只阻止后续切换，不能回滚已交付的答复。
@@ -689,17 +711,17 @@ Responses 先按账号和组织查找 `previous_response_id`，再核对执行�
 
 仅合成实例的原观察者可调用 `resume`。父子两端完成提交和原支核对后，`runShortCandidate` 在原线程探测前准备分支与短历史依据。仅当探测到原线程运行中而尚未创建，或本次已进入创建回调却未成功切换时，原观察者才保留续聊入口。命中其他实例的创建占位、原通道失联、旧来源变化或存在工具表均不能取得或使用这一入口。没有新增 HTTP 头、IPC 操作或快照字段。
 
-1. `scripts/dsh-compaction-resume.mjs` 的 `prepareResumption` 要求原父进程、同一会话对象、新的调用对象及对应 SDK 投影。可以重载注册表。重新核对模型、会话、替换代次、检查点来源、保留区、系统约束和原问题。上述 8 组不经 AgentLoop 的直接调用只接受完全相同的短历史或紧随其后的一个独立用户追加事件。追加不能带旧来源序号，不能有工具、附件或省略。等待期间重复检查调用、节点和消息。无需重新读被替换的长段。
+1. `scripts/experiments/dsh-compaction/resume.mjs` 的 `prepareResumption` 要求原父进程、同一会话对象、新的调用对象及对应 SDK 投影。可以重载注册表。重新核对模型、会话、替换代次、检查点来源、保留区、系统约束和原问题。上述 8 组不经 AgentLoop 的直接调用只接受完全相同的短历史或紧随其后的一个独立用户追加事件。追加不能带旧来源序号，不能有工具、附件或省略。等待期间重复检查调用、节点和消息。无需重新读被替换的长段。
 2. 已进入创建的 6 组重试均为 `unconfirmed`，新增探测、创建和发送均为 0。确认尚未创建的 2 组由独立重试发送原问题。追加时只取新增用户节点，不向原线程投递检查点或未答问题，返回 `skipped: true`。在会话锁内复核磁盘、同组映射、代次、引用、待办及占位，只接受原编号和空闲状态。未创建时与候选竞争同一 `.attempt`，已创建时须保有本次占位。进入发送后即消耗本次资格，发送、断流或绑定失败均不重发。
 3. 恢复回调只收原线程编号和单条文本。只有一段非空正文及显式 stop 才由 `bindAnswer` 同次保存短输入边界、答复和新引用。旧引用、线程和代次不变。完整性标记为假，不为本次恢复写入再次压缩的证明。8 组恢复各探测、发送、保存 1 次，再重载后普通追问各发送 1 次。新建线程、工具交付及结算均为 0。另有独立测试覆盖第二次压缩失败、竞争、迟到、改写和待办。
 
-**失败轮次与下一请求。** `scripts/dsh-compaction-loop.mjs` 在内存 Cordis 上挂载本机 `AgentLoop` 和 `dsh-llm-retry`，用 `followup` 入队，等 `whenIdle` 后才发下一问。会话存储、投影容器、系统提示和模型仍为合成实现。失败时内存 SDK 返回 HTTP 400，pi-ai 报 `INVALID_REQUEST`。为单独观察 DSH 重试，指定组临时让该错误最多重试一次。该策略与真实供应商的配置无关。部分输出组在适配器流中插入文本增量或工具块开始帧，不执行工具。未提交的请求不会得到固定成功 SSE。
+**失败轮次与下一请求。** `scripts/experiments/dsh-compaction/loop.mjs` 在内存 Cordis 上挂载本机 `AgentLoop` 和 `dsh-llm-retry`，用 `followup` 入队，等 `whenIdle` 后才发下一问。会话存储、投影容器、系统提示和模型仍为合成实现。失败时内存 SDK 返回 HTTP 400，pi-ai 报 `INVALID_REQUEST`。为单独观察 DSH 重试，指定组临时让该错误最多重试一次。该策略与真实供应商的配置无关。部分输出组在适配器流中插入文本增量或工具块开始帧，不执行工具。未提交的请求不会得到固定成功 SSE。
 
 手动命令在用户入队前结束。独立压力入口在 `agent/pre-step` 取出用户输入后、写入 `step/start` 之前执行。两者的原问题都在替换后才成为可见节点。手动短输入有 3 条，压力短输入有 5 条。后者保留最近一问一答，`observeSummary` 从原节点和新增事件核实保留数为 2，把 `questionAfter: true` 附到专用 IPC 的 `finish.evidence`。仅在保留区非空且问题后到时需要此字段。两端 `compareBranch` 要求保留区以答复结束，另计新问题，并重新核对原分支。旧回放中保留区已经包含未答问题时仍计 3 条。没有新增 HTTP 字段。
 
 | 位置 | 观察和判据 |
 |---|---|
-| 进入模型 | `isAgentLoopRequest` 核对模型收到的对象。`scripts/dsh-compaction-turns.mjs` 的 `observeTurn` 只在本进程按请求和取消信号跟踪调用，记录序号、是否仍在迭代及至多两帧。出现正文、推理、工具或未知帧即放弃该次恢复依据。 |
+| 进入模型 | `isAgentLoopRequest` 核对模型收到的对象。`scripts/experiments/dsh-compaction/turns.mjs` 的 `observeTurn` 只在本进程按请求和取消信号跟踪调用，记录序号、是否仍在迭代及至多两帧。出现正文、推理、工具或未知帧即放弃该次恢复依据。 |
 | 原轮失败 | `captureTurn` 先核对 `agent/inbox/spliced` 入队、`turn/start`、取出、可选的独立压力替换、`step/start`、`user/message` 及首次 `request/header`。完整失败的 `assistant/attempt` 仅有 usage 和 error finish。逐帧对照模型出口，要求 `step/end` 与 `turn/end` 的轮次、步骤和失败信息对应。取消时须有本次用户取消信号和相符的 aborted 终态。 |
 | 同轮重试 | `llm/retry` 与 `llm/retry-started` 之间可以取消，此时不应再有模型调用。已经启动时核对重试编号、模型供应商、失败信息、同一取消信号、独立调用和第二次 `assistant/attempt`。不新增用户节点。同轮信号在 `resume` 返回 `retry`，即便已知候选尚未创建也不投递。 |
 | 下一轮 | 只接受相邻轮次第一步的一条 `next-turn` 用户输入。入队消息与实际追加节点必须一致，消息编号须与上一问不同，模型请求必须正在原会话中迭代。原轮、事件间隔、短视图、磁盘及工具状态在等待期间复核。缺少观察依据时不退回普通对账。 |
@@ -758,7 +780,7 @@ Responses 先按账号和组织查找 `previous_response_id`，再核对执行�
 
 1. **优先级。** 持锁复选分支后，`planConversation` 先尝试 §8.3 的 `claimCompaction`（`action: "compact"`）。无票时沿用 `decideTurn` 的退役、中断、工具回填和前缀检查。`previous_response_id` 引用、增量、派生会话、跨作用域或不可对账的历史均不走自动切换。`matched/system_shift/repeated`、DSH `memory_shift` 和已核验的 `rewind` 优先。标准摘要头的 `UU` 优先于原线程 `reconciled`。
 2. **头部替换。** `turn-history.mjs` 的 `declaredHistory.changed` 要求旧 `sentHistory.count >= 2`，新历史有非系统消息且首条摘要值不同于旧 `first`。`auto` 用 `isCompactionSummaryMessage` 检查首条纯文本 user。Claude Code 的固定引导句可位于去除前导空白后的前 400 字符内，Codex 固定模板、DSH `<compacted-summary>`、OpenCode 等结构化摘要头只认开头。`always` 放宽文案，要求新非系统条数不超过旧值。`off` 保留票据和原有对账路径。
-3. **安全守卫。** 拒绝 `heldTool/toolRecovery/recoveryAttempt/recoveryRootHash`。旧记忆消失且原答复紧跟被替换的首条消息时保留 `memory_prefix` 保护。`hasValidCompactionTail` 按调用编号核对整段历史，拒绝孤立结果、重复回填和未闭合调用。末段忽略 system/developer，须含真实用户问题，首条摘要和 `isTurnUpdate` 更新不能代替问题。
+3. **安全守卫。** 拒绝 `heldTool/toolRecovery/recoveryAttempt/recoveryRootHash`。旧记忆消失且原答复紧跟被替换的首条消息时保留 `memory_prefix` 保护。`hasValidCompactionTail` 按调用编号核对整段历史，拒绝孤立结果、重复回填和未闭合调用。末段统一按 `isPassiveUser` 忽略 system/developer、被动更新、独立环境/日期快照与工具图片回声，须含真实用户问题；首条摘要本身和紧随其后的独立 Codex `<environment_context>` 或 Claude 日期快照不能代替问题，追加真实问题才通过。摘要头识别也统一委托 `adapters/compat/client-messages.mjs` 的 `isCompactionSummaryHead`。
 4. **执行与提交。** `changedTurn` 返回 `compact_switch`（`start: 0`、`probe: "read_only"`、`missing: "replace"`）。`applyConversationPlan` 以 `checkSwitchSource` 复核租约、磁盘、分支、工具待办、隧道预留、中断和响应引用。完整提示词禁止裁剪，超限返回 400。只读探测一次，明确缺失时复核后用 `dropForRebuild` 重建，忙、运行、等待、离线或未知时保留原映射并返回 503。仅 `idle/failed` 复核通过后设置 `autoCompactionSwitch`，记录 `compaction_auto_switched`（原 jam 编号、模式、原发送条数与当前消息数）。
 5. **原子边界。** `chat.mjs` 创建请求内的一次性认领，复用 §8.3 的 `beginThreadTransition("rotated")` 提交流程。`historyKind=compacted`，`historyComplete=false`。创建前和提交时再核对来源。正文完成或首批有效工具交付前才替换映射，随后排队清理旧线程。创建失败、断流、取消或保存失败保留原映射和旧引用。自动识别不提供票据的摘要隔离或 5 分钟消费记录。回归见 `tests/capy-cross-agent-compaction.test.mjs` 和 `tests/capy-compaction-bridge.test.mjs`。
 
@@ -847,6 +869,7 @@ Responses 先按账号和组织查找 `previous_response_id`，再核对执行�
 | `MAGPIE_CAPY_CONTEXT_ROTATE_RATIO` / `MAGPIE_CAPY_CONTEXT_ROTATE_COOLDOWN_MS` | `0.95` / `60000` | 无上游阈值时的比例及成功轮换后的冷却毫秒数 |
 | `MAGPIE_CAPY_TOOL_WAIT_MS` | `900000`（15 分钟） | 工具桥等待客户端回传结果的单调用截止时限；部分超时只结算到期调用，其余并行工具继续等待（全部超时才关闭会话桥） |
 | `MAGPIE_CAPY_MCP_RESULT_MAX_CHARS` | `120000` | `mcp_call` 原文保留预算，正数向下取整后至少 200 个 UTF-16 码元，按约 7:3 保留头尾并保护代理对 |
+| `MAGPIE_CAPY_STRICT_PARAMS` | `0` | 设为 `1` 时采样参数（`temperature`/`top_p`/`presence_penalty`/`frequency_penalty`）的任何合法非默认值都返回 400；默认忽略并限频记录 `unsupported_parameter_ignored` |
 | `MAGPIE_CAPY_STRIP_COAUTHOR_GUARD` | `0` | 设为 `1`/`true`/`on` 时剥离 Capy 云端给 bash 命令前置的 git co-author guard；默认保留，忠实还原 Capy 行为 |
 | `MAGPIE_CAPY_DEVICE_OFFLINE_GRACE_MS` | `30000` | 设备离线且实时流静默超过该时长后中止请求（避免云端挂起时无限等待） |
 | `MAGPIE_CAPY_PREWARM_DEVICE` | `1` | 登录/刷新/模型列表时后台预热无头设备隧道；`0` 关闭 |
@@ -873,6 +896,9 @@ Responses 先按账号和组织查找 `previous_response_id`，再核对执行�
 3. 地区限制：旧版表归为 `upstream_error` → 代码输出 `code:"region_unsupported"`、status 403（`errors.mjs`）。
 4. 桥接根目录：旧版写 read/write/edit 与 apply_patch 相对路径「按 Capy worktree 根解析」→ 代码优先 `clientRoot`，worktree 根仅兜底（`tool-bridge.mjs` `hold()` 的 `bridgeRoot`）。
 5. 新工具通知仅附在 MCP 文本结果上。其他类型的结果先到时保留通知（§5.7）。
+6. 采样参数：旧版写 `temperature`/`top_p`/penalties 非默认一律 400 → 默认只对合法范围的这些值忽略并限频记录 `unsupported_parameter_ignored`，`MAGPIE_CAPY_STRICT_PARAMS=1` 才恢复严格 400；越界、非数字及其他不受支持参数仍 400（§7.2）。
+7. 工具图片：旧版只识别 DSH 工具结果后的标记图片回声 → 现在同时解析 Chat `role:tool` 与 Responses `function_call_output` 内联图片并按 `tool_call_id`/`call_id` 归属（§7.4）。
+8. 客户端工作目录：旧版只跳过 assistant 消息 → 现在同时跳过 `tool` 消息，工具输出中的 `Current working directory`/`<environment_context>` 不参与提取（§3.3）。
 
 ### 13.2 其他易误读的代码现状
 
@@ -882,7 +908,7 @@ Responses 先按账号和组织查找 `previous_response_id`，再核对执行�
 - 默认沿用普通会话规则。只有启用 §8.3 并匹配显式登记的摘要票据才隔离摘要。正文关键词和用途头不能代替票据。
 - `MAGPIE_CAPY_REALTIME=0` 同时关闭线程复用与原生工具桥主轨（回退旧 JSON 信封）。
 - `ToolBridgeHub` 类默认 `waitMs = 300000`，但 `index.mjs` 传入默认 `900000`。
-- CHANGELOG 0.4.1 的「621 pass / 45/45」是历史数字。当前门禁 10/10，语义测试 2944/2944，含通用跨 Agent 分支矩阵（33 项）、超时恢复的更新过滤（1 项）、阶段 2 身份、引用、工具批次与 Responses 回放（35 项）、DSH 侧边对话隔离与合成工具结果识别（27 项）及显式取消终态/迟到回填恢复（26 项）新增回归。v1.1.0 新增 64 项回归，覆盖额度与自检、广告续跑与保活、工具回退和上游兼容处理。Capy Desktop `0.14.1` 定向适配新增 38 项回归，P0 云端压缩续流新增 32 项，P1 跨客户端压缩适配新增 55 项。短效 JWT 与原生工具阻断引导新增 35 项回归。R1–R4 在 2379 项基础上新增 114 项（线程状态与消息投影 52、设备帧与调用路由 9、流处理与工具映射 34、SQLite 存储 19）。阶段 21 后真机联调修复曾新增 2 项回归（`capy-device` ULID + 主目录回读、`capy-compaction-bridge` 运行期热开/热关），阶段 21 新增审查与直测 247 项（`capy-turn-reuse` 43 项、`capy-tool-session` +19 项、`capy-platform-audit` 101 项、`capy-domain-audit` 60 项、`capy-services-audit` 24 项），阶段 20 新增审查与直测 186 项（`capy-turn-prompt-rotation` 48 项、`capy-protocol-audit` 62 项、`capy-adapters-audit` 68 项、`capy-stage15-19-audit` 8 项），阶段 15C–19 新增测试 351 项。从 v0.4.1 至今删除了 29 个模板遗留测试文件。
+- CHANGELOG 0.4.1 的「621 pass / 45/45」是历史数字。当前门禁 10/10，语义测试 3058/3058：此前通用跨 Agent 分支矩阵（33 项）、阶段 2 身份/引用/工具批次与 Responses 回放（35 项）、DSH 侧边对话隔离（27 项）及显式取消终态/迟到回填恢复（26 项）继续保留，本轮 M0–M5 新增 114 项（`m1-delivery-contract`、`m1-tool-safety-and-params`、`m15-commit-contract`、`m2-turn-input-and-compat`、`m3-isolation-and-plan`、`m3-tool-bridge-lifecycle`、`m5-scripts-hygiene` 及既有回归扩充）。v1.1.0 新增 64 项回归，覆盖额度与自检、广告续跑与保活、工具回退和上游兼容处理。Capy Desktop `0.14.1` 定向适配新增 38 项回归，P0 云端压缩续流新增 32 项，P1 跨客户端压缩适配新增 55 项。短效 JWT 与原生工具阻断引导新增 35 项回归。R1–R4 在 2379 项基础上新增 114 项（线程状态与消息投影 52、设备帧与调用路由 9、流处理与工具映射 34、SQLite 存储 19）。阶段 21 后真机联调修复曾新增 2 项回归（`capy-device` ULID + 主目录回读、`capy-compaction-bridge` 运行期热开/热关），阶段 21 新增审查与直测 247 项（`capy-turn-reuse` 43 项、`capy-tool-session` +19 项、`capy-platform-audit` 101 项、`capy-domain-audit` 60 项、`capy-services-audit` 24 项），阶段 20 新增审查与直测 186 项（`capy-turn-prompt-rotation` 48 项、`capy-protocol-audit` 62 项、`capy-adapters-audit` 68 项、`capy-stage15-19-audit` 8 项），阶段 15C–19 新增测试 351 项。从 v0.4.1 至今删除了 29 个模板遗留测试文件。
 
 ### 13.3 参考源
 

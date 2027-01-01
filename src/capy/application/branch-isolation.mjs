@@ -1,11 +1,13 @@
 import { textOfContent } from "../domain/chat.mjs";
 import { unconfirmedToolResult } from "../domain/errors.mjs";
-import { digest, hashDigests, replyDigest, validDigest, verifiedPoints } from "./history-digest.mjs";
+import { digest, hashDigests, replyDigest, verifiedPoints } from "./history-digest.mjs";
 import { declaredHistory } from "./turn-history.mjs";
 import { ownsBatch } from "./response-lineage.mjs";
-import { isQuestion, sidechatScope } from "./sidechat-fork.mjs";
-import { deliveryMatches, pendingBelongsTo } from "./tool-recovery.mjs";
-import { classifyMessage, projectMessages } from "./turn-projection.mjs";
+import {
+  branchScopeAvailable, matchesBranchTarget, matchesParentRoot, parentMatchesDisk, sidechatScope,
+} from "./sidechat-fork.mjs";
+import { verifiedOffer } from "./tool-recovery.mjs";
+import { classifyMessage, isUserPrompt, projectMessages } from "./turn-projection.mjs";
 
 function observe(ctx, event, decision, count) {
   try { ctx.options.logger?.event?.(event, { decision, count }); } catch {}
@@ -56,30 +58,6 @@ export function checkReturnWithQuestion(ctx, entry, batch, offer) {
   }
 }
 
-// 只读取原桥，不在父条目上登记认领或刷新使用时间。已整批结算而尚未答复时
-// pending 已消失，仍可用同一批次的不可变交付证明建立文字分支。
-function verifiedOffer(ctx, entry) {
-  const { toolBridgeHub: hub, offersByEntry, bridgeClientRoot } = ctx;
-  const point = entry.toolRecovery;
-  if (!entry.heldTool || !ownsBatch(entry) || !validDigest(entry.replyHash) || entry.recoveryAttempt
-    || point.rootHash !== hashDigests([bridgeClientRoot]) || point.interrupted || point.timedOut
-    || !["offered", "settling"].includes(point.state)) return false;
-  const context = hub.contextOf?.(entry.jamId);
-  const offer = offersByEntry.get(entry);
-  if (!context) return !offer && !ctx.reuse.hasPending(entry.jamId) && !ctx.reuse.hasReservation(entry.jamId);
-  const proof = offer?.proof;
-  if (!proof || offer.hub !== hub || offer.jamId !== entry.jamId || proof.checkpoint !== point
-    || context.recoveryOffer?.cancelled || context.recoveryOffer?.entry !== entry
-    || !deliveryMatches(entry, context, { offer, ownerHash: entry.ownerHash, clientRoot: bridgeClientRoot })) return false;
-  for (const id of context.offeredCallIds) {
-    const pending = hub.findByCallId(id);
-    if (point.state === "settling" && !pending && !context.pending.has(id)) continue;
-    if (!pending || pending.settled || pending.jamId !== entry.jamId || pending !== context.pending.get(id)
-      || !pendingBelongsTo(pending, context, { offer })) return false;
-  }
-  return true;
-}
-
 function rewindEvidence(entry, digests, question, echo) {
   const prefix = digests.slice(0, question).filter(d => d !== "system");
   const original = entry.msgDigests?.filter(d => d !== "system");
@@ -116,12 +94,11 @@ function inheritedBatch(ctx, entry, offset, firstResult, question) {
 
 // 入口在选择会话锁之前同步调用。返回值只含子键、投递下标和枚举，不保留父对象。
 export function selectIsolatedBranch(ctx, scope, weak) {
-  const { options, run, request, reuse, incoming, toolBridgeHub, bridgeClientRoot, modelId, account, session } = ctx;
+  const { options, run, request, reuse, incoming, toolBridgeHub, bridgeClientRoot } = ctx;
   const registry = options.conversations;
   const { messages } = request;
   if (reuse.sidechat) {
-    const key = sidechatScope(ctx, scope, parent => (!weak || parent.derived?.scope === scope)
-      && (!parent.toolRecovery?.batchId || verifiedOffer(ctx, parent)));
+    const key = sidechatScope(ctx, scope, parent => !weak || parent.derived?.scope === scope);
     return { key, ...reuse.sidechat, kind: "sidechat" };
   }
   if (!scope || !registry.entries || !toolBridgeHub || options.nativeBridgePrimary === false
@@ -131,8 +108,7 @@ export function selectIsolatedBranch(ctx, scope, weak) {
   const root = hashDigests([bridgeClientRoot]);
   const local = entry => entry.key === scope || entry.forkOf === family || entry.derived?.scope === scope;
   const entries = [...registry.entries.values()].filter(e => e.jamId && !e.dropped
-    && e.accountKey === account && e.orgId === session.orgId && e.modelId === modelId
-    && e.targetKey === reuse.targetKey && registry.now() - e.lastUsed <= registry.ttlMs);
+    && matchesBranchTarget(ctx, e) && registry.now() - e.lastUsed <= registry.ttlMs);
   const children = entries.filter(e => e.isolationScope === family);
   if (!entries.length) return;
   // 相同长度只计算一次前缀，避免按候选数量反复遍历长历史。
@@ -162,19 +138,18 @@ export function selectIsolatedBranch(ctx, scope, weak) {
   if (run.deltaInput && !rq) return;
   const core = projectMessages(messages).coreIndexes;
   const question = core.at(-1);
-  if (core.length < 3 || !isQuestion(messages[question])) return;
+  if (core.length < 3 || !isUserPrompt(messages[question], question, messages)) return;
   const prior = messages[core.at(-2)];
   const hasCard = prior.toolCalls?.length;
   const firstResult = rq ? messages.indexOf(incoming.results[0]) : question;
-  const goal = core.find(i => isQuestion(messages[i]));
+  const goal = core.find(i => isUserPrompt(messages[i], i, messages));
   const candidates = entries.filter(local);
   const same = candidates.filter(e => offset(e) > 0);
   if (rq && same.length > 1 && !weak) reject(ctx, "multiple");
   const possible = [];
   for (const entry of entries) {
     const own = local(entry);
-    if ((!own && candidates.length && !weak) || !entry.useHeadless || entry.recoveryAttempt
-      || (entry.recoveryRootHash && entry.recoveryRootHash !== root)) continue;
+    if ((!own && candidates.length && !weak) || !matchesParentRoot(entry, root)) continue;
     if (!own && !rq && !hasCard && prior.role !== "assistant") continue;
     const start = offset(entry);
     if (own && entry.heldTool && !same.length && !run.deltaInput && ctx.offersByEntry.has(entry)
@@ -212,10 +187,8 @@ export function selectIsolatedBranch(ctx, scope, weak) {
   if (possible.length !== 1) reject(ctx, "multiple");
   const { entry, first, kind } = possible[0];
   if (rq && String(options.rqAmbiguity).trim().toLowerCase() === "reject") reject(ctx, "policy");
-  if (!reuse.useHeadless || run.files?.length || registry.entries.size >= registry.max
-    || (run.currentClientRoot && run.currentClientRoot() !== bridgeClientRoot)
-    || (run.responseId && (registry.responses.has(run.responseId) || registry.responses.size >= registry.max))
-    || !registry.matchesDisk(account, entry.key, undefined, null)) reject(ctx, "unverified");
+  if (run.files?.length || registry.entries.size >= registry.max || !branchScopeAvailable(ctx)
+    || !parentMatchesDisk(ctx, entry)) reject(ctx, "unverified");
   if (rq) observe(ctx, "rq_ambiguity", "isolate", incoming.results.length);
   const key = hashDigests(["branch", scope, root, hashDigests(digests.filter(d => d !== "system"))]);
   return { key, scope: family, kind, first, question, opening: true };

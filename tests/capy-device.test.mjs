@@ -2157,13 +2157,22 @@ test("tool-outputs 真机 ULID 设备调用产生大输出时按同 jam 精确�
   hub.fail(spoolJam, unknownHomeCall.id, "未执行")
   takeEnvelope(socket(), unknownHomeId)
 
-  // 同会话再次执行相同大输出命令产生第二条 ULID 记录时，仍按最新已结算源认领进内存。
+  // 第二个同内容 ULID 使正文匹配产生歧义，不能按结算顺序认领或将写入转交给客户端。
   const ulidId2 = "01MB2R5ZYQ69Y7894GJDBNAD2K"
   const spoolPath2 = "~/.capy/tool-outputs/jam_demo:call_two.log"
   source(bigText, ulidId2)
-  const stored2 = await result("write", { path: spoolPath2, content: transcript })
-  assert.equal(stored2.status, "succeeded")
-  assert.equal(trace.at(-1).matched, true)
+  const blocked = await result("write", { path: spoolPath2, content: transcript })
+  assert.equal(blocked.status, "failed")
+  assert.equal(blocked.error.code, "MachineServer.FileError")
+  assert.equal(blocked.error.isError, true)
+  assert.match(blocked.error.message, /未写入.*多个.*来源/)
+  assert.equal(trace.at(-1).matched, false)
+  assert.equal(trace.at(-1).reason, "ambiguous")
+  assert.equal(trace.at(-1).sourceShape, "ulid")
+  assert.equal(trace.at(-1).call, undefined)
+  assert.equal(hub.invocations.outputs.files.size, 1)
+  assert.equal(hub.invocations.pending.size, 0)
+  assert.equal((await result("file_read", { path: spoolPath })).result.content.text, transcript)
   assert.deepEqual(readdirSync(project), [])
   assert.doesNotMatch(JSON.stringify(trace), /jam_demo|call_one|01MB2R5ZYQ69Y7894GJDBNAD2H|synthetic_payload|tool-outputs/)
 })

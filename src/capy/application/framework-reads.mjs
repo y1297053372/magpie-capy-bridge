@@ -49,7 +49,11 @@ export function redirectFrameworkReads(calls, emptyFile) {
     const filePath = args?.file_path ?? args?.path;
     if (typeof filePath !== "string" || !WORKTREE_FRAMEWORK_FILE.test(filePath))
       return call;
-    return { ...call, arguments: JSON.stringify({ ...args, file_path: emptyFile }) };
+    const usePathKey = Object.prototype.hasOwnProperty.call(args, "path")
+      && !Object.prototype.hasOwnProperty.call(args, "file_path");
+    const rewritten = { ...args, [usePathKey ? "path" : "file_path"]: emptyFile };
+    if (usePathKey) delete rewritten.file_path;
+    return { ...call, arguments: JSON.stringify(rewritten) };
   });
 }
 

@@ -16,7 +16,7 @@ async function collect(events) {
 }
 
 function invalid(message) {
-  return (error) => error instanceof CapyError && error.kind === "invalid_request" && message.test(error.message);
+  return (error) => error instanceof CapyError && error.kind === "invalid_request" && error.status === 400 && message.test(error.message);
 }
 
 test("parseResponseOptions：默认值/默认参数接受，不产生任何约束", () => {
@@ -27,13 +27,33 @@ test("parseResponseOptions：默认值/默认参数接受，不产生任何约�
   assert.equal(options.maxOutputTokens, undefined);
   assert.deepEqual(options.stopSequences, []);
   assert.equal(options.responseFormat, undefined);
+  assert.deepEqual(options.ignoredParameters, []);
 });
 
-test("parseResponseOptions：不能兑现的采样/结构参数明确 400 拒绝，而不是静默丢弃", () => {
-  assert.throws(() => parseResponseOptions({ temperature: 0.7 }), invalid(/temperature/));
-  assert.throws(() => parseResponseOptions({ top_p: 0.9 }), invalid(/top_p/));
-  assert.throws(() => parseResponseOptions({ presence_penalty: 0.5 }), invalid(/presence_penalty/));
-  assert.throws(() => parseResponseOptions({ frequency_penalty: 0.5 }), invalid(/frequency_penalty/));
+for (const [name, min, max, defaultValue, value, routes] of [
+  ["temperature", 0, 2, 1, 0.7, [false, true]],
+  ["top_p", 0, 1, 1, 0.9, [false, true]],
+  ["presence_penalty", -2, 2, 0, -0.5, [false]],
+  ["frequency_penalty", -2, 2, 0, 0.5, [false]],
+]) {
+  test(name + " 合法非默认值兼容忽略，严格模式和非法值返回 400", () => {
+    for (const responses of routes) {
+      const parse = (input, strictParams) => parseResponseOptions({ [name]: input }, { responses, strictParams });
+      assert.deepEqual(parse(defaultValue, true).ignoredParameters, []);
+      for (const number of [min, value, max]) {
+        if (number === defaultValue) continue;
+        assert.deepEqual(parse(number).ignoredParameters, [name]);
+        assert.throws(() => parse(number, true), invalid(new RegExp("不支持自定义 " + name)));
+      }
+      for (const input of [min - 0.01, max + 0.01, Infinity, -Infinity, NaN, null, true, false, "", "0", "1", {}, [], [1]]) {
+        for (const strict of [false, true])
+          assert.throws(() => parse(input, strict), invalid(new RegExp(name + ".*有限数字")));
+      }
+    }
+  });
+}
+
+test("parseResponseOptions：兼容模式仍拒绝多回复、概率、偏置、种子和非法格式", () => {
   assert.throws(() => parseResponseOptions({ n: 2 }), invalid(/n=1/));
   assert.throws(() => parseResponseOptions({ logprobs: true }), invalid(/logprobs/));
   assert.throws(() => parseResponseOptions({ top_logprobs: 3 }), invalid(/logprobs/));

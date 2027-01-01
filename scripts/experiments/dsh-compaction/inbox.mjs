@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { _internal } from "../index.mjs";
+import { _internal } from "../../../index.mjs";
 import {
   ConversationRegistry, conversationKeyOf, hashDigests, hashMessages, messageDigestsOf, replyDigest, sentHistoryOf,
-} from "../src/capy/application/conversation.mjs";
-import { parseChatRequest } from "../src/capy/protocol/openai.mjs";
-import { compareBranch } from "./dsh-compaction-evidence.mjs";
+} from "../../../src/capy/application/conversation.mjs";
+import { parseChatRequest } from "../../../src/capy/protocol/openai.mjs";
+import { compareBranch } from "./evidence.mjs";
 
 // 仅供合成回放。只接受父进程的专用 IPC，不提供 HTTP 接口，不能把请求体直接当作 IPC 帧。
 const reject = reason => ({ reason });

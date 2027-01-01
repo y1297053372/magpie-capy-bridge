@@ -113,8 +113,8 @@ test("远端附件在本机读工具和代理路径改写前被拒绝", () => {
   assert.equal(clientReadRefusal("read", { path: "notes.md" }, context), "");
 });
 
-test("代理按 clientRoot 解析路径，缺省时回退 worktree，保留原始参数和必填校验", () => {
-  const target = tool("lookup", { path: {} }, ["path"]);
+test("代理只为本机工具按 clientRoot 解析路径，缺省时回退 worktree，保留原始参数和必填校验", () => {
+  const target = tool("write_file", { path: {} }, ["path"]);
   const args = Object.freeze({ path: "notes.md", cwd: "/explicit", patch: "*** Add File: doc.md" });
   const built = buildProxyCall(target, args, { clientRoot: root }, worktreeRoot);
   assert.deepEqual(callArgs(built), {
@@ -123,6 +123,9 @@ test("代理按 clientRoot 解析路径，缺省时回退 worktree，保留原�
   assert.equal(built.originalPath, join(root, "notes.md"));
   assert.equal(callArgs(buildProxyCall(target, args, {}, worktreeRoot)).path, join(worktreeRoot, "notes.md"));
   assert.match(buildProxyCall(target, {}, {}, worktreeRoot).error, /缺少必需参数 path.*describe/u);
+  const lookup = tool("lookup", { path: {} }, ["path"]);
+  assert.deepEqual(callArgs(buildProxyCall(lookup, args, { clientRoot: root }, worktreeRoot)), args);
+  assert.match(buildProxyCall(lookup, {}, {}, worktreeRoot).error, /缺少必需参数 path.*describe/u);
 });
 
 test("只替换 Capy worktree 的完整目录前缀，兼容两种分隔符", () => {
@@ -177,6 +180,33 @@ test("Codex exec_command 保留 PowerShell→Git Bash 包装并透传 workdir，
   assert.equal(args.shell, undefined);
   assert.match(args.cmd, /-c '[\s\S]*cat ''sample\.txt'' && pwd'; exit \$LASTEXITCODE$/u);
   assert.doesNotMatch(args.cmd, /Set-Location/u);
+});
+
+test("OpenCode shell 等描述声明 Windows 使用 pwsh 的工具按平台包装 POSIX 命令，不误伤 bash 工具", () => {
+  const openCodeShell = {
+    name: "shell",
+    description: "Execute a shell command and return its output. Commands run on Windows using pwsh.",
+    parameters: {
+      type: "object",
+      properties: {
+        command: { type: "string" },
+        workdir: { type: "string" },
+      },
+      required: ["command"],
+    },
+  };
+  const command = guard + "echo 'opencode_ok'";
+  const args = callArgs(buildClientCall("bash", { command }, openCodeShell, { root, worktreeRoot }));
+  assert.equal(args.workdir, root);
+  if (process.platform === "win32") {
+    assert.match(args.command, /-c '[\s\S]*echo ''opencode_ok'''; exit \$LASTEXITCODE$/u);
+    assert.doesNotMatch(args.command, /Set-Location/u);
+  } else {
+    assert.equal(args.command, command);
+  }
+  const pureBash = { name: "bash", description: "Avoid pwsh; runs GNU bash.", parameters: openCodeShell.parameters };
+  const bashArgs = callArgs(buildClientCall("bash", { command: "echo ok" }, pureBash, { root, worktreeRoot }));
+  assert.equal(bashArgs.command, "echo ok");
 });
 
 test("命令只重定向临时 worktree 下的 cwd 和命令路径，不覆盖外部绝对目录", () => {

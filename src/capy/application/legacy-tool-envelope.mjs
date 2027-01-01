@@ -1,5 +1,5 @@
 import { CapyError } from "../domain/errors.mjs";
-import { hashMessages } from "./conversation.mjs";
+import { digest } from "./history-digest.mjs";
 import { toolChoiceDirective, toolChoiceRequiresCall } from "./thread-ops.mjs";
 import { clientToolHint, forcedToolName, parseClientTools } from "./tool-bridge.mjs";
 
@@ -33,7 +33,7 @@ export function resolveToolTrackStrategy({ options, request, run = {} }) {
   const toolInstruction = legacy && options.toolsEnabled
     ? options.tools.instruction(request.tools ?? [], request.toolChoice, request.parallelToolCalls !== false)
     : "";
-  const toolHash = toolInstruction ? hashMessages([{ role: "system", content: toolInstruction }]) : "";
+  const toolHash = toolInstruction ? digest(`legacy-tool-instruction:v1\n${toolInstruction}`) : "";
   const toolChoiceHint = nativeBridgePrimary && options.toolsEnabled ? toolChoiceDirective(request.toolChoice) : "";
   const responseDirective = typeof request.responseDirective === "string" ? request.responseDirective.trim() : "";
   const bridgeClientRoot = typeof run.clientWorkDir === "string" ? run.clientWorkDir.trim() : "";
@@ -44,10 +44,25 @@ export function resolveToolTrackStrategy({ options, request, run = {} }) {
   // 工具表按线程及 toolHash 管理。本轮约束随每条新消息发送，不写入工具结果。
   const turnInstruction = [toolChoiceHint, responseDirective, cwdNote].filter(Boolean).join("\n");
   const promptInstruction = [toolInstruction, turnInstruction].filter(Boolean).join("\n");
-  const toolChoiceRequired = nativeBridgePrimary && options.toolsEnabled && toolChoiceRequiresCall(request.toolChoice);
+  const forcedName = forcedToolName(request.toolChoice);
+  const required = toolChoiceRequiresCall(request.toolChoice);
+  const enabled = options.toolsEnabled !== false && clientTools.length > 0 && request.toolChoice !== "none";
+  const mode = !enabled ? "disabled" : nativeBridgePrimary ? "native" : legacy ? "legacy" : "disabled";
+  const parallel = request.parallelToolCalls !== false;
+  const strategy = {
+    mode,
+    acceptTextEnvelope: mode === "legacy",
+    allowNewCalls: mode !== "disabled" && !run.recoveryTextOnly,
+    allowedNames: clientTools.map(tool => tool.name),
+    forcedName,
+    required,
+    parallel,
+  };
+  run.toolTrackStrategy = strategy;
+  run.legacyToolEnvelope = strategy.mode === "legacy" && strategy.acceptTextEnvelope;
+  const toolChoiceRequired = mode !== "disabled" && required;
   const toolChoiceMiss = () => {
-    const forced = forcedToolName(request.toolChoice);
-    return new CapyError("invalid_request", forced ? `本轮 tool_choice 指定必须调用工具 "${forced}"，但模型没有返回该工具调用；请重试` : "本轮 tool_choice=required 要求调用工具，但模型只返回了文本；请重试");
+    return new CapyError("invalid_request", forcedName ? `本轮 tool_choice 指定必须调用工具 "${forcedName}"，但模型没有返回该工具调用；请重试` : "本轮 tool_choice=required 要求调用工具，但模型只返回了文本；请重试");
   };
   const nativeToolBlockReason = !toolBridge
     ? ""
@@ -65,6 +80,23 @@ export function resolveToolTrackStrategy({ options, request, run = {} }) {
     realtimeClient, realtimeAvailable, requestNo, toolBridgeHub, toolBridge, bridgeClientRoot,
     clientTools, clientToolNames, nativeBridgePrimary, nativeToolBlockReason, delivery,
     toolInstruction, toolHash, turnInstruction, promptInstruction, responseDirective, cwdNote,
-    toolChoiceRequired, toolChoiceMiss,
+    toolChoiceRequired, toolChoiceMiss, toolTrackStrategy: strategy,
   };
+}
+
+export function validateToolTrackCalls(strategy, calls, { recoveryTextOnly = false } = {}) {
+  if (!strategy || !Array.isArray(calls) || calls.length === 0)
+    return new CapyError("invalid_request", "工具调用为空，未交付工具。请重试");
+  if (recoveryTextOnly || strategy.mode === "disabled" || !strategy.allowNewCalls)
+    return new CapyError("invalid_request", "恢复首轮或本轮策略不允许交付工具调用。请先核实旧操作");
+  const allowed = new Set(strategy.allowedNames ?? []);
+  for (const call of calls) {
+    const name = typeof call?.name === "string" ? call.name.trim() : "";
+    if (!name || !allowed.has(name))
+      return new CapyError("invalid_request", `工具调用名称不在本轮声明范围内：${name || "(空)"}`);
+    if (strategy.forcedName && name !== strategy.forcedName)
+      return new CapyError("invalid_request", `tool_choice 指定了 ${strategy.forcedName}，不能交付 ${name}`);
+  }
+  if (!strategy.parallel && calls.length > 1)
+    return new CapyError("invalid_request", "parallel_tool_calls=false 时旧信封只能包含一个工具调用");
 }

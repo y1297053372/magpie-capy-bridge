@@ -1,4 +1,5 @@
 import { CapyError, missingFinalReply, toOpenAiError } from "../domain/errors.mjs";
+import { parseRequestSessionIdentity } from "../adapters/compat/client-identity.mjs";
 import { encodeSseKeepalive } from "./sse.mjs";
 import { completeText, createDeltaReader, messageEvidence, normalizeUsage, outputCalls, streamEvent, stringifyToolValue } from "./openai.mjs";
 
@@ -202,17 +203,7 @@ export function parseResponsesRequest(body) {
   const tools = convertTools(body.tools);
   const toolChoice = convertToolChoice(body.tool_choice);
   const metadata = isRecord(body.metadata) ? body.metadata : {};
-  const conversation = typeof body.conversation === "string"
-    ? body.conversation
-    : isRecord(body.conversation) && typeof body.conversation.id === "string"
-      ? body.conversation.id
-      : "";
-  const conversationId = conversation
-    || (typeof metadata.conversation_id === "string" ? metadata.conversation_id : "")
-    || (typeof metadata.conversationId === "string" ? metadata.conversationId : "")
-    || (typeof metadata.session_id === "string" ? metadata.session_id : "")
-    || (typeof metadata.sessionId === "string" ? metadata.sessionId : "")
-    || (typeof body.prompt_cache_key === "string" ? body.prompt_cache_key : "");
+  const identity = parseRequestSessionIdentity(body);
   return {
     model,
     messages,
@@ -225,7 +216,7 @@ export function parseResponsesRequest(body) {
       ? { previousResponseId: body.previous_response_id }
       : {},
     store: body.store !== false,
-    ...conversationId ? { conversationId } : {},
+    ...identity.conversationId ? { conversationId: identity.conversationId } : {},
     metadata,
   };
 }

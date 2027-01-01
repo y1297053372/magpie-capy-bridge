@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { textOfContent } from "../domain/chat.mjs";
+import { isImagePlaceholderText, isRuntimeMemoryMessage } from "../adapters/compat/client-messages.mjs";
 
 export function clean(value) {
   return typeof value === "string" ? value.trim() : "";
@@ -13,11 +14,6 @@ export function digest(value) {
 // "[image omitted to fit request image limits; ...]" / "Image ...; request preview WxHpx." 文本），
 // 导致同一段对话的原始 JSON 每次都变。图片载荷已由工具桥的 media 结果交给 Capy 线程，
 // 历史里的图片与占位文本不参与前缀哈希，只保留角色、工具调用/结果与普通文本。
-const IMAGE_PLACEHOLDER_PATTERNS = [
-  /^Attached image\(s\) from tool result:\s*$/u,
-  /^\[image omitted to fit request image limits;/u,
-  /^Image .*; request preview \d+x\d+px\./u,
-];
 function stableHashContent(content) {
   if (typeof content === "string")
     return content;
@@ -30,7 +26,7 @@ function stableHashContent(content) {
     if (part.type !== "text" && part.type !== "input_text" && part.type !== "output_text")
       continue;
     const text = typeof part.text === "string" ? part.text : "";
-    if (IMAGE_PLACEHOLDER_PATTERNS.some((pattern) => pattern.test(text)))
+    if (isImagePlaceholderText(text))
       continue;
     parts.push({ type: "text", text, ...part.attachmentDigest ? { attachmentDigest: part.attachmentDigest } : {} });
   }
@@ -95,11 +91,7 @@ export function findPrefixMismatch(messages, previousDigests, count, digests) {
 
 // DSH 在下一轮撤下旧记忆，改在新问题之后附当前快照。只识别独立的单段文本。
 export function isRuntimeMemory(message) {
-  if (message?.role !== "user" || message.name || message.toolCallId || message.toolCalls?.length) return false;
-  const content = message.content;
-  if (typeof content !== "string" && !(Array.isArray(content) && content.length === 1
-      && ["text", "input_text"].includes(content[0]?.type))) return false;
-  return /^MNEMON RUNTIME MEMORY SNAPSHOT\r?\nEntry annotations default to importance=[^\r\n]{1,256}Current instructions win\. For old_text\/oldText, use entry content only\.\r?\n\r?\nUSER\.md \(user profile\)\r?\n/u.test(textOfContent(content));
+  return isRuntimeMemoryMessage(message);
 }
 
 export function memoryPrefix(messages, digests, end, skip) {

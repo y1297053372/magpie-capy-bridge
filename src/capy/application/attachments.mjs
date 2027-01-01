@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { CapyError } from "../domain/errors.mjs";
 import { isBlockedHostname } from "../domain/net.mjs";
 import { UA } from "../adapters/capy/client-version.mjs";
+import { isToolImageEchoText, toolImageEchoCallId } from "../adapters/compat/client-messages.mjs";
 export const ATTACHMENT_LIMITS = {
   maxFiles: 32,
   maxTotalBytes: 128 * 1024 * 1024,
@@ -202,21 +203,63 @@ export function isToolImageEcho(message) {
     return false;
   const [marker, ...images] = message.content;
   return ["text", "input_text"].includes(marker?.type)
-    && marker.text?.trim() === "Attached image(s) from tool result:"
-    && images.length > 0 && images.every(part => ["image_url", "input_image", "image"].includes(part?.type) && /^data:image\//iu.test(part.url));
+    && isToolImageEchoText(marker.text)
+    && images.length > 0 && images.every(part => ["image_url", "input_image", "image"].includes(part?.type) && /^data:image\//iu.test(imageUrlOf(part)));
+}
+
+const IMAGE_PART_TYPES = new Set(["image_url", "input_image", "image"]);
+
+function imageUrlOf(part) {
+  const raw = part?.image_url;
+  return typeof raw === "string" ? raw
+    : raw && typeof raw.url === "string" ? raw.url
+      : typeof part?.url === "string" ? part.url : "";
+}
+
+function imagePartOf(part) {
+  return Boolean(part && typeof part === "object" && IMAGE_PART_TYPES.has(part.type));
+}
+
+function imagePartsOf(message) {
+  return Array.isArray(message?.content) ? message.content.filter(imagePartOf) : [];
+}
+
+function pureToolImageUser(messages, index) {
+  const message = messages[index];
+  return message?.role === "user" && messages[index - 1]?.role === "tool"
+    && imagePartsOf(message).length > 0 && imagePartsOf(message).length === message.content.length;
+}
+
+function imageDataOf(part) {
+  const match = /^data:(image\/[a-z0-9.+-]+);base64,([a-z0-9+/]+={0,2})$/iu.exec(imageUrlOf(part));
+  return match ? { mediaType: match[1], data: match[2] } : null;
 }
 
 export function toolImagesByCall(messages) {
   const result = new Map();
-  for (let i = 1; i < messages.length; i++) {
-    const previous = messages[i - 1];
-    if (previous?.role !== "tool" || !previous.toolCallId || !isToolImageEcho(messages[i])) continue;
-    const images = [];
-    for (const part of messages[i].content.slice(1)) {
-      const match = /^data:(image\/[a-z0-9.+-]+);base64,([a-z0-9+/]+={0,2})$/iu.exec(part.url);
-      if (match) images.push({ mediaType: match[1], data: match[2] });
+  const list = Array.isArray(messages) ? messages : [];
+  const toolIds = new Set();
+  const append = (callId, images) => {
+    if (!callId || !images.length) return;
+    result.set(callId, [...(result.get(callId) ?? []), ...images]);
+  };
+  for (let i = 0; i < list.length; i++) {
+    const message = list[i];
+    if (message?.role !== "tool" || !message.toolCallId) continue;
+    toolIds.add(message.toolCallId);
+    append(message.toolCallId, imagePartsOf(message).map(imageDataOf).filter(Boolean));
+    const echo = list[i + 1];
+    if (isToolImageEcho(echo) && !toolImageEchoCallId(echo.content[0]?.text)) {
+      append(message.toolCallId, echo.content.slice(1).map(imageDataOf).filter(Boolean));
+    } else if (pureToolImageUser(list, i + 1)) {
+      append(message.toolCallId, echo.content.map(imageDataOf).filter(Boolean));
     }
-    result.set(previous.toolCallId, images);
+  }
+  for (const message of list) {
+    if (!isToolImageEcho(message)) continue;
+    const explicitId = toolImageEchoCallId(message.content[0]?.text);
+    if (!explicitId || !toolIds.has(explicitId)) continue;
+    append(explicitId, message.content.slice(1).map(imageDataOf).filter(Boolean));
   }
   return result;
 }
@@ -256,7 +299,7 @@ export async function collectAttachments(messages, options = {}) {
     const message = messages[messageIndex];
     if (!message || typeof message !== "object" || Array.isArray(message))
       throw new CapyError("invalid_request", "附件消息格式无效");
-    if (typeof message.content === "string" || isToolImageEcho(message)) {
+    if (typeof message.content === "string" || isToolImageEcho(message) || pureToolImageUser(messages, messageIndex)) {
       cleaned.push(message);
       continue;
     }
@@ -271,6 +314,11 @@ export async function collectAttachments(messages, options = {}) {
         continue;
       }
       if (part.type === "image_url" || part.type === "input_image" || part.type === "image" || part.type === "file" || part.type === "input_file") {
+        // 标准工具结果图片属于前序调用。保留原块供结算读取，不把它改写为用户附件占位。
+        if (message.role === "tool" && imagePartOf(part)) {
+          parts.push(part);
+          continue;
+        }
         const item = { part, messageIndex, index: attachments.length };
         const { source, fallbackType, isImagePart } = attachmentSource(part);
         const type = mediaTypeOf(/^data:([^;,]{1,256})/u.exec(source)?.[1], fallbackType);

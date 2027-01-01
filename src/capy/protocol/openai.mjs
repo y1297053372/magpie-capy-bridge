@@ -1,4 +1,6 @@
 import { CapyError, missingFinalReply, retryAfterSeconds, toOpenAiError } from "../domain/errors.mjs";
+import { extractCompatMessageEvidence } from "../adapters/compat/client-messages.mjs";
+import { parseRequestSessionIdentity } from "../adapters/compat/client-identity.mjs";
 import { encodeSseKeepalive } from "./sse.mjs";
 export function parseChatRequest(body) {
   if (!isRecord(body))
@@ -12,22 +14,7 @@ export function parseChatRequest(body) {
     throw invalid("缺少 model");
   const reasoning = isRecord(body.reasoning) ? body.reasoning : {};
   const reasoningEffort = typeof body.reasoning_effort === "string" ? body.reasoning_effort : typeof reasoning.effort === "string" ? reasoning.effort : undefined;
-  const metadata = isRecord(body.metadata) ? body.metadata : {};
-  const conversation = typeof body.conversation === "string"
-    ? body.conversation
-    : isRecord(body.conversation) && typeof body.conversation.id === "string"
-      ? body.conversation.id
-      : "";
-  const conversationId = conversation
-    || (typeof body.conversation_id === "string" ? body.conversation_id : "")
-    || (typeof body.conversationId === "string" ? body.conversationId : "")
-    || (typeof body.session_id === "string" ? body.session_id : "")
-    || (typeof body.sessionId === "string" ? body.sessionId : "")
-    || (typeof body.prompt_cache_key === "string" ? body.prompt_cache_key : "")
-    || (typeof metadata.conversation_id === "string" ? metadata.conversation_id : "")
-    || (typeof metadata.conversationId === "string" ? metadata.conversationId : "")
-    || (typeof metadata.session_id === "string" ? metadata.session_id : "")
-    || (typeof metadata.sessionId === "string" ? metadata.sessionId : "");
+  const identity = parseRequestSessionIdentity(body);
   return {
     model,
     messages,
@@ -36,27 +23,12 @@ export function parseChatRequest(body) {
     ...Array.isArray(body.tools) ? { tools: body.tools.map(parseTool) } : {},
     ...body.tool_choice === undefined ? {} : { toolChoice: body.tool_choice },
     ...body.parallel_tool_calls === undefined ? {} : { parallelToolCalls: body.parallel_tool_calls !== false },
-    ...conversationId ? { conversationId } : {}
+    ...identity.conversationId ? { conversationId: identity.conversationId } : {}
   };
 }
 // 只保留核对合成结果和辅助消息所需的字段，不透传任意错误对象或来源数据。
 export function messageEvidence(role, value) {
-  if (role === "user" && ["ptc-mode", "tool-jobs", "memory-snapshot-retired"].includes(value.source?.kind))
-    return { source: { kind: value.source.kind } };
-  if (role !== "tool") return {};
-  const { id, error } = value;
-  const code = error?.code ?? value.errorCode ?? value.error_code ?? value.code;
-  const name = error?.name ?? value.errorName ?? value.error_name;
-  const evidence = {
-    ...["TOOL_OUTCOME_UNKNOWN", "TOOL_NOT_STARTED"].includes(code) ? { code } : {},
-    ...["ToolOutcomeUnknownError", "ToolNotStartedError"].includes(name) ? { name } : {},
-  };
-  return {
-    ...value.isError === true || value.is_error === true ? { isError: true }
-      : value.isError === false || value.is_error === false ? { isError: false } : {},
-    ...typeof id === "string" && /^(forked|interrupted)-tool-result-/u.test(id) ? { id } : {},
-    ...evidence.code || evidence.name ? { error: evidence } : {},
-  };
+  return extractCompatMessageEvidence(role, value);
 }
 
 function parseMessage(value) {
@@ -247,7 +219,11 @@ export function outputCalls(calls, id, offset = 0) {
       throw new CapyError("upstream_error", "上游工具调用缺少名称");
     const callId = typeof call.id === "string" && call.id ? call.id : `call_${id}_${offset + index}`;
     try {
-      return { id: callId, name: call.name, arguments: stringifyToolValue(call.arguments ?? {}) };
+      // 交付层已封存的字符串参数直接透传。对象参数只为独立协议调用方保留兼容编码。
+      const argumentsText = typeof call.arguments === "string"
+        ? call.arguments
+        : stringifyToolValue(call.arguments ?? {});
+      return { id: callId, name: call.name, arguments: argumentsText };
     } catch {
       throw new CapyError("upstream_error", "上游工具参数无法序列化为 JSON");
     }

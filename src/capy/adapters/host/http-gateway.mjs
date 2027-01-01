@@ -2,21 +2,24 @@
 import fs from "node:fs"
 import path from "node:path"
 import { sessionOfAuth } from "./magpie-auth.mjs"
+import {
+  extractClientWorkDirFromMessages, parseRequestSessionIdentity, requestHeaderOf,
+  resolveConversationIdentity as resolveClientConversationIdentity,
+} from "../compat/client-identity.mjs"
 import { estimateTokens, estimateTokensOfMessages } from "../platform/token-estimate.mjs"
 import { collectAttachments } from "../../application/attachments.mjs"
 import { withFreshJwt } from "../../application/session-jwt.mjs"
 import { sameExecutor } from "../../application/response-lineage.mjs"
-import { digest } from "../../application/history-digest.mjs"
+import { sealToolCalls } from "../../application/turn-finalize.mjs"
 import { latestToolReturn } from "../../application/tool-recovery.mjs"
-import { isSyntheticToolResult } from "../../application/sidechat-fork.mjs"
+import { classifySyntheticToolResult } from "../compat/client-messages.mjs"
 import { isPassiveUser } from "../../application/turn-projection.mjs"
-import { redirectFrameworkReadStream } from "../../application/framework-reads.mjs"
 import { applyResponseOptions, parseResponseOptions, responseFormatDirective } from "../../application/request-options.mjs"
 import { guardRegionRefusalStream } from "../../application/response-guards.mjs"
-import { clampToolCallStream, learnToolLimits } from "../../application/tool-limits.mjs"
+import { learnToolLimits } from "../../application/tool-limits.mjs"
 import { sanitizeMessageUserMessages, sanitizeMessageUserStream, sniffToolStream } from "../../application/tool-sniff.mjs"
+import { validateToolTrackCalls } from "../../application/legacy-tool-envelope.mjs"
 import { accountKey } from "../../domain/account.mjs"
-import { textOfContent } from "../../domain/chat.mjs"
 import { contextUsageSample } from "../../domain/context-usage.mjs"
 import { CapyError, unconfirmedToolResult } from "../../domain/errors.mjs"
 import { reasoningModeOf, resolveModelId } from "../../domain/model.mjs"
@@ -114,62 +117,12 @@ export async function readJsonBody(input, init, limits) {
 }
 
 export function requestHeader(input, init, name) {
-  const wanted = name.toLowerCase()
-  const fromInit = init?.headers
-  if (fromInit instanceof Headers) {
-    const value = fromInit.get(name)
-    if (value) return value
-  } else if (Array.isArray(fromInit)) {
-    for (const pair of fromInit) {
-      if (Array.isArray(pair) && String(pair[0]).toLowerCase() === wanted && pair[1] !== undefined && pair[1] !== null)
-        return String(pair[1])
-    }
-  } else if (fromInit && typeof fromInit === "object") {
-    for (const [key, value] of Object.entries(fromInit)) {
-      if (key.toLowerCase() === wanted && value !== undefined && value !== null)
-        return String(value)
-    }
-  }
-  if (input instanceof Request)
-    return input.headers.get(name) ?? ""
-  return ""
+  return requestHeaderOf(input, init, name)
 }
 
 // 按来源保留所有非空声明。优先级只决定兼容字段，不授予覆盖另一执行者的权限。
 export function resolveConversationIdentity(input, init, route = "") {
-  const header = name => requestHeader(input, init, name).trim()
-  const clientFingerprint = `${route}|${header("originator")}|${header("user-agent")}`
-  const sources = []
-  function collect(trust, role, ...names) {
-    let first = ""
-    for (const source of names) {
-      const value = header(source)
-      if (!value) continue
-      sources.push({ trust, role, source, value })
-      first ||= value
-    }
-    return first
-  }
-  const session = collect("host", "session", "x-magpie-session", "x-magpie-session-id")
-  const worker = collect("host", "agent", "x-magpie-subagent", "x-magpie-subagent-id")
-  const parent = collect("host", "parent", "x-magpie-parent-subagent", "x-magpie-parent-subagent-id")
-  const ocParent = collect("native", "session", "x-opencode-parent-session-id")
-  const oc = collect("native", ocParent ? "agent" : "session", "x-opencode-session-id", "x-opencode-session")
-  const claude = collect("native", "session", "x-claude-code-session-id")
-  const agent = collect("native", "agent", "x-claude-code-agent-id")
-  const lead = collect("native", "parent", "x-claude-code-parent-agent-id")
-  const generic = collect("fallback", "session", "x-magpie-conversation", "x-capy-session", "x-session-id",
-    "x-session-affinity", "session-id", "session_id", "x-conversation-id", "conversation-id",
-    "x-multi-turn-session-id", "x-litellm-session-id", "x-tfy-conversation-id")
-  const [sessionId, subagentId, parentSubagentId] = session || worker ? [session, worker, parent]
-    : ocParent || oc ? [ocParent || oc, ocParent ? oc : "", ""]
-    : [claude || generic, agent, lead || parent]
-  const selected = { session: sessionId, agent: subagentId, parent: parentSubagentId }
-  const composite = (ocParent && !oc) || sources.some(({ role, value }) => selected[role] !== value)
-  return {
-    conversation: { clientFingerprint, sessionId, subagentId, parentSubagentId, declared: Boolean(sources.length) },
-    sources, identityHash: composite ? digest(JSON.stringify(sources)) : "",
-  }
+  return resolveClientConversationIdentity(input, init, route)
 }
 
 export function conversationOf(input, init, route = "") {
@@ -208,44 +161,7 @@ export function isExistingDirectory(value) {
 // 中声明工作目录（换目录时追加新快照，取最后一条）；Magpie 的 x-magpie-work-dir 正则会连
 // 双引号和末尾句号一起抓走，因此以消息里的快照为优先精确源。
 export function extractDshWorkDir(messages) {
-  let found = ""
-  const dshRe = /(?:^|\n)\s*Current working directory:\s*("(?:[^"\\]|\\.)*")/gu
-  const codexEnvRe = /<environment_context>([\s\S]{0,4096}?)<\/environment_context>/gu
-  for (const message of Array.isArray(messages) ? messages : []) {
-    if (!message || message.role === "assistant") continue
-    const text = textOfContent(message.content)
-    const hasDsh = text.includes("Current working directory:")
-    const hasCodex = text.includes("<environment_context>") && text.includes("<cwd>")
-    if (!hasDsh && !hasCodex) continue
-    let lastIndex = -1
-    if (hasDsh) {
-      dshRe.lastIndex = 0
-      let match
-      while ((match = dshRe.exec(text)) !== null) {
-        try {
-          const value = JSON.parse(match[1])
-          if (typeof value === "string" && value.trim() && match.index >= lastIndex) {
-            found = value
-            lastIndex = match.index
-          }
-        } catch {}
-      }
-    }
-    if (hasCodex) {
-      codexEnvRe.lastIndex = 0
-      let match
-      while ((match = codexEnvRe.exec(text)) !== null) {
-        if (match[1].includes("<environment_context>")) continue
-        const cwdMatch = /<cwd>([^\r\n<>]+)<\/cwd>/u.exec(match[1])
-        const value = cwdMatch?.[1]?.trim() ?? ""
-        if (value && match.index >= lastIndex) {
-          found = value
-          lastIndex = match.index
-        }
-      }
-    }
-  }
-  return found
+  return extractClientWorkDirFromMessages(messages)
 }
 
 export function cleanHeaderWorkDir(raw) {
@@ -287,7 +203,9 @@ export async function collectOutput(events, ids) {
     else if (event.type === "final" && !text) text = event.text
     else if (event.type === "error") throw event.error
     else if (event.type === "tool" && event.calls?.length) {
-      const calls = event.calls.map(call => ({ ...call, id: call.id || `call_${ids.ulid()}` }))
+      const calls = sealToolCalls(event.calls, { outputId: "gateway" }, {
+        idFactory: () => `call_${ids.ulid()}`,
+      })
       return { text, reasoning, calls, finishReason: "tool_calls" }
     } else if (event.type === "done") {
       return { text, reasoning, calls: [], finishReason: event.finishReason === "length" ? "length" : "stop" }
@@ -350,18 +268,55 @@ export async function* passthroughStream(events, { run, enrichUsage }) {
   }
 }
 
-function outputEvents(events, request, run, responseOptions, { toolsEnabled, logger, emptyFrameworkFile }) {
-  let stream = guardRegionRefusalStream(sanitizeMessageUserStream(events))
-  if (toolsEnabled && request.tools?.length) {
-    const allowedNames = request.tools.map(tool => tool.function.name)
-    const inherited = request.messages.findLastIndex(isSyntheticToolResult)
-    const toolLimits = learnToolLimits(inherited < 0 ? request.messages : request.messages.slice(inherited + 1))
-    if (toolLimits.size > 0) logger.event("tool_limits_learned", { limits: [...toolLimits] })
-    const sniffed = sniffToolStream(stream, allowedNames, undefined, () => {
-      if (!run.recoveryTextOnly) run.toolCallDetected = true
-    })
-    stream = redirectFrameworkReadStream(clampToolCallStream(sniffed, toolLimits), emptyFrameworkFile)
+async function* prependEvent(first, iterator) {
+  try {
+    yield first
+    for (;;) {
+      const step = await iterator.next()
+      if (step.done) return
+      yield step.value
+    }
+  } finally {
+    try { await iterator.return?.(undefined) } catch {}
   }
+}
+
+async function* legacyEnvelopeOutput(events, run) {
+  const iterator = events?.[Symbol.asyncIterator]?.()
+  if (!iterator) {
+    yield* events
+    return
+  }
+  const first = await iterator.next()
+  if (first.done) return
+  const strategy = run.toolTrackStrategy
+  const enabled = strategy?.mode === "legacy" && strategy.acceptTextEnvelope
+    && strategy.allowNewCalls && !run.recoveryTextOnly
+  if (!enabled) {
+    yield* prependEvent(first.value, iterator)
+    return
+  }
+  const source = prependEvent(first.value, iterator)
+  for await (const event of sniffToolStream(source, strategy.allowedNames, undefined, () => {
+    if (!run.recoveryTextOnly) run.toolCallDetected = true
+  })) {
+    if (event?.type !== "tool") {
+      yield event
+      continue
+    }
+    const error = validateToolTrackCalls(strategy, event.calls, { recoveryTextOnly: run.recoveryTextOnly })
+    if (error) {
+      yield { type: "error", error }
+      return
+    }
+    yield { ...event, calls: sealToolCalls(event.calls, run) }
+  }
+}
+
+function outputEvents(events, request, run, responseOptions, deps) {
+  let stream = guardRegionRefusalStream(sanitizeMessageUserStream(events))
+  // 只有旧信封策略在首次取流时确认后才装配嗅探器。主轨和恢复模式从未进入此分支。
+  stream = legacyEnvelopeOutput(stream, run)
   return applyResponseOptions(stream, responseOptions)
 }
 
@@ -410,14 +365,20 @@ function previousResponse(conversations, responseId, messages, session, conversa
   throw new CapyError("invalid_request", "previous_response_id 不存在或已过期")
 }
 
+function responseConversationDeclared(body) {
+  return parseRequestSessionIdentity(body).explicit
+}
+
 async function handleCompletion(deps, { session, input, init, route, signal, isResponses, body }) {
   const { chat, app, ids, clock, logger, minimalGate, configuredVariant, loadCatalogFor, uploadAttachments } = deps
   const request = isResponses ? parseResponsesRequest(body) : parseChatRequest(body)
-  const responseOptions = parseResponseOptions(body, { responses: isResponses })
+  const responseOptions = parseResponseOptions(body, { responses: isResponses, logger })
+  const explicitResponseConversation = isResponses && responseConversationDeclared(body)
   const directive = responseFormatDirective(responseOptions.responseFormat)
   if (directive) request.responseDirective = directive
   const messages = sanitizeMessageUserMessages(request.messages)
-  if ((body.previous_response_id || (isResponses && request.conversationId)) && messages.some(isSyntheticToolResult))
+  const isSyntheticToolResult = message => classifySyntheticToolResult(message) !== "none"
+  if ((body.previous_response_id || explicitResponseConversation) && messages.some(isSyntheticToolResult))
     throw unconfirmedToolResult("侧边对话不能借用原会话的响应引用或增量输入。")
   const workDir = decodeHeaderPath(requestHeader(input, init, "x-magpie-work-dir"))
   const clientWorkDir = clientWorkDirOf(input, init, messages)
@@ -433,7 +394,7 @@ async function handleCompletion(deps, { session, input, init, route, signal, isR
     ...(signal ? { signal } : {}),
   })
   const conversation = conversationOf(input, init, route)
-  if (request.conversationId) conversation.conversationId = request.conversationId
+  if (request.conversationId && (!isResponses || explicitResponseConversation)) conversation.conversationId = request.conversationId
   const responseId = isResponses ? `resp_${ids.ulid()}` : `chatcmpl-${ids.ulid()}`
   // 摘要先认领一次。即使正文恰好是工具 JSON，也不能转成客户端工具，或查找主线程引用。
   const compaction = deps.compactionBridge && chat.prepareCompaction(conversation, modelId, prepared.messages)
@@ -445,6 +406,9 @@ async function handleCompletion(deps, { session, input, init, route, signal, isR
   const readerAbort = new AbortController()
   const runSignal = signal ? AbortSignal.any([signal, readerAbort.signal]) : readerAbort.signal
   const key = accountKey(session)
+  const inherited = request.messages.findLastIndex(isSyntheticToolResult)
+  const toolLimits = learnToolLimits(inherited < 0 ? request.messages : request.messages.slice(inherited + 1))
+  if (toolLimits.size > 0) logger.event("tool_limits_learned", { limits: [...toolLimits] })
   let activeThreadId = ""
   const run = {
     signal: runSignal,
@@ -457,10 +421,10 @@ async function handleCompletion(deps, { session, input, init, route, signal, isR
     ...(clientWorkDir ? { clientWorkDir, verifiedRoot: existingMessageRoot } : {}),
     currentClientRoot: () => isExistingDirectory(clientWorkDir) ? clientWorkDir : "",
     ...(model?.ads === true ? { adsModel: true } : {}),
-    conversation, outputId: responseId,
+    conversation, outputId: responseId, toolLimits, emptyFrameworkFile: deps.emptyFrameworkFile,
     ...(previousEntry ? { reuseEntry: previousEntry } : {}),
     ...(body.previous_response_id ? { hasPreviousResponseId: true } : {}),
-    ...(isResponses && (request.conversationId || request.previousResponseId) ? { deltaInput: true } : {}),
+    ...(isResponses && (explicitResponseConversation || request.previousResponseId) ? { deltaInput: true } : {}),
     ...(compaction ? { compaction } : {}),
     ...(!compaction?.summary && isResponses && request.store !== false ? { responseId } : {}),
     onThread: thread => {

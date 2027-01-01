@@ -7,7 +7,7 @@ import { JamSession } from "./jam-session.mjs";
 import {
   PROXY_TOOL_NAME, buildClientCall, buildProxyCall, clientReadRefusal, forcedToolName,
   isBridgeableHandler, isExtraClientTool, isImagePath, isImageToolName, isProxyToolName,
-  matchClientTool, matchImageTool, namedClientTool, remoteAttachmentReason, summarizeShellCommand,
+  matchClientTool, matchImageTool, namedClientTool, parseProxyArguments, remoteAttachmentReason, summarizeShellCommand,
 } from "./tool-mapping.mjs";
 import {
   DEFAULT_MCP_RESULT_MAX_CHARS, UNRETURNED_TOOL_CAUTION, failureResult, inferToolError,
@@ -158,7 +158,6 @@ export class ToolBridgeHub {
       recoveryTextOnly: context.recoveryTextOnly === true,
       parallel: context.parallel !== undefined ? context.parallel : existing?.parallel ?? true,
       onHeld: context.onHeld ?? existing?.onHeld,
-      onTimeout: context.onTimeout ?? existing?.onTimeout,
       interrupt: context.interrupt ?? existing?.interrupt,
       roundCalls: existing?.roundCalls ?? [],
       batchTimer: existing?.batchTimer ?? null,
@@ -167,6 +166,14 @@ export class ToolBridgeHub {
       pendingEvents: existing?.pendingEvents ?? [],
       closed: false
     });
+    // 调用方也可能保留回调引用，换桥后迟到的通知不能再中断同名 jam。
+    const onTimeout = context.onTimeout;
+    if (typeof onTimeout === "function" && onTimeout !== merged.onTimeout) {
+      merged.onTimeout = (...args) => {
+        if (this.isActiveContext(merged))
+          return onTimeout.apply(merged, args);
+      };
+    }
     this.contexts.set(jamId, merged);
     if (!this.mcpSyncObserved && merged.clientTools.some(isExtraClientTool))
       this.neededWithoutSync = true;
@@ -187,6 +194,10 @@ export class ToolBridgeHub {
   }
   contextOf(jamId) {
     return this.contexts.get(jamId);
+  }
+  // 续轮刷新保留对象，注销后同名 jam 的新桥则必须与旧回调隔离。
+  isActiveContext(context) {
+    return Boolean(context && !context.closed && this.contexts.get(context.jamId) === context);
   }
   // mcp_sync 在设置页“测试连接”时可能还没有 jamId/上下文；回退到最近一次 DSH 请求的客户端工具表。
   latestClientToolsInfo() {
@@ -268,8 +279,10 @@ export class ToolBridgeHub {
       return this.respondImmediate(jamId, invocation, failureResult("本轮 tool_choice=none，不允许调用工具。请直接用文本回答。"));
     if (context.parallel === false && context.pending.size > 0)
       return this.respondImmediate(jamId, invocation, failureResult(SERIAL_TOOL_HINT));
-    const args = params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments) ? params.arguments : {};
-    const targetName = String(args.name ?? "").trim();
+    const { args, error } = parseProxyArguments(params.arguments);
+    if (error)
+      return this.respondImmediate(jamId, invocation, failureResult(error));
+    const targetName = typeof args.name === "string" ? args.name.trim() : "";
     if (!targetName || isProxyToolName(targetName))
       return this.respondImmediate(jamId, invocation, failureResult(`请提供有效的目标客户端工具名（不要用 ${PROXY_TOOL_NAME} 调自己）。`));
     const target = namedClientTool(context.clientTools, targetName);
@@ -279,6 +292,9 @@ export class ToolBridgeHub {
     if (forced && target.name !== forced)
       return this.respondImmediate(jamId, invocation, failureResult(`本轮 tool_choice 指定了 ${forced}，不能调用 ${target.name}。`));
     if (args.describe === true) {
+      const parsed = parseProxyArguments(args.arguments);
+      if (parsed.error)
+        return this.respondImmediate(jamId, invocation, failureResult(parsed.error));
       const info = {
         name: target.name,
         description: target.description ?? "",
@@ -395,15 +411,18 @@ export class ToolBridgeHub {
       context.pendingEvents.push(event);
   }
   scheduleBatch(context) {
-    if (context.batchTimer)
+    if (!this.isActiveContext(context) || context.batchTimer)
       return;
-    context.batchTimer = setTimeout(() => {
+    const timer = setTimeout(() => {
+      if (!this.isActiveContext(context) || context.batchTimer !== timer)
+        return;
       context.batchTimer = null;
-      const calls = context.roundCalls.splice(0).filter((entry) => context.pending.has(entry.callId)).map((entry) => entry.call);
+      const calls = this.flushHeld(context.jamId);
       if (calls.length === 0)
         return;
       this.emitHeld(context, { type: "held_tool", calls });
     }, this.batchMs);
+    context.batchTimer = timer;
   }
   flushHeld(jamId, { includeQueued = false } = {}) {
     const context = this.contexts.get(jamId);
@@ -531,7 +550,8 @@ export class ToolBridgeHub {
       return { held: false, refusal: failureResult(built.error) };
     // 当前声明、工具选择、并行限制和必填参数均已核对。内部转存仍使用原调用的唯一结算点。
     const output = this.invocations.toolOutput(invocation.entry, handler, params, worktreeRoot, { bridged: true });
-    if (output) {
+    // 只有 null 交给客户端。认领和拒绝都在此结算。
+    if (output !== null) {
       this.invocations.complete(invocation.entry, output);
       return { held: true, immediate: true };
     }
@@ -557,7 +577,6 @@ export class ToolBridgeHub {
     pending.generation ??= Symbol();
     pending.deliveryId = ++this.callSerial;
     pending.clientState = "queued";
-    this.delivery("queued", { call: pending.deliveryId });
     pending.clientRoot = context.clientRoot;
     pending.bridgeEpoch = context.bridgeEpoch;
     context.pending.set(callId, pending);
@@ -565,38 +584,65 @@ export class ToolBridgeHub {
     context.roundCalls.push({ callId, call });
     this.scheduleToolTimer(context);
     this.scheduleBatch(context);
+    this.delivery("queued", { call: pending.deliveryId });
     return { held: true, callId };
   }
-  finish(pending, result, { reason = "tool_failure" } = {}) {
-    if (!pending || pending.settled)
+  finish(pending, result, { reason = "tool_failure", reschedule = true } = {}) {
+    if (!pending || pending.settled || this.pendingByCall.get(pending.callId) !== pending)
       return;
     const context = this.contexts.get(pending.jamId);
-    pending.offered = pending.offered === true || context?.offeredCallIds?.has(pending.callId) === true;
-    if (reason === "upstream_cancel" && pending.offered && context?.recoveryOffer?.ids.has(pending.callId)) {
-      context.recoveryOffer.cancelled = true;
-      context.recoveryOffer.markCancelled?.();
-    }
-    context?.pending.delete(pending.callId);
-    if (context && !pending.offered) {
-      // 未交付就取消的项不应把参数留在待投递队列里。
-      context.roundCalls = context.roundCalls.filter(item => item.callId !== pending.callId);
-      context.pendingEvents = context.pendingEvents.filter(event => {
-        if (event.type !== "held_tool") return true;
-        event.calls = event.calls.filter(call => call.id !== pending.callId);
-        return event.calls.length > 0;
-      });
-    }
-    if (context && context.pending.size === 0 && context.toolTimer) {
-      clearTimeout(context.toolTimer);
-      context.toolTimer = null;
-    } else if (context && context.pending.size > 0) {
-      this.scheduleToolTimer(context);
-    }
+    if (!this.isActiveContext(context) || context.pending.get(pending.callId) !== pending)
+      return;
+    // 先移除可结算、可交付的索引。取消标记、日志和响应回调都可能同步重入。
     this.pendingByCall.delete(pending.callId);
+    context.pending.delete(pending.callId);
+    context.roundCalls = context.roundCalls.filter(item => item.callId !== pending.callId);
+    context.pendingEvents = context.pendingEvents.filter(event => {
+      if (event.type !== "held_tool") return true;
+      event.calls = event.calls.filter(call => call.id !== pending.callId);
+      return event.calls.length > 0;
+    });
+    if (!context.roundCalls.length && context.batchTimer) {
+      clearTimeout(context.batchTimer);
+      context.batchTimer = null;
+    }
+    if (reschedule)
+      this.scheduleToolTimer(context);
+
+    const offered = context.offeredCallIds?.has(pending.callId) === true;
+    pending.offered = pending.offered === true || offered;
+    // 只有原桥确实尝试交付过的调用，才能用于诊断客户端迟到回填。
+    if (reason === "tool_timeout" && offered)
+      pending.timedOutAfterMs = this.waitMs;
+    if (reason === "upstream_cancel" && pending.offered && context.recoveryOffer?.ids.has(pending.callId)) {
+      context.recoveryOffer.cancelled = true;
+      try {
+        context.recoveryOffer.markCancelled?.();
+      } catch {} // 外部标记失败也要完成原调用，保留本桥的取消证据。
+    }
     this.delivery("settled", { call: pending.deliveryId, elapsedMs: Math.max(0, this.now() - pending.createdAt),
-      reason, offered: pending.offered, pendingCount: context?.pending.size });
+      reason, offered: pending.offered, pendingCount: context.pending.size });
     if (this.invocations.complete(pending, ok(result), { reason }) && !pending.completion.accepted)
       this.delivery("buffered", { call: pending.deliveryId });
+  }
+  finishPendingSet(context, items, makeResult, { reason }) {
+    if (!this.isActiveContext(context))
+      return 0;
+    // 固定本批范围。响应回调可能结算下一项、换桥或增加新调用。
+    let count = 0;
+    try {
+      for (const pending of [...items]) {
+        if (!this.isActiveContext(context))
+          break;
+        if (pending.settled || context.pending.get(pending.callId) !== pending)
+          continue;
+        this.finish(pending, makeResult(pending), { reason, reschedule: false });
+        count += 1;
+      }
+    } finally {
+      if (count) this.scheduleToolTimer(context);
+    }
+    return count;
   }
   waitForInvocation(invocationId, respond, owner) {
     const { entry, conflict } = this.invocations.lookup(invocationId, owner);
@@ -635,22 +681,17 @@ export class ToolBridgeHub {
   }
   failAll(jamId, message, { reason = "fail_all" } = {}) {
     const context = this.contexts.get(jamId);
-    if (!context)
+    if (!this.isActiveContext(context))
       return 0;
-    let count = 0;
     const baseText = String(message ?? "工具桥已关闭").trim() || "工具桥已关闭";
     const text = baseText.includes(UNRETURNED_TOOL_CAUTION) ? baseText : `${baseText} ${UNRETURNED_TOOL_CAUTION}`;
-    for (const pending of [...context.pending.values()]) {
-      this.finish(pending, failureResult(text), { reason });
-      count += 1;
-    }
-    return count;
+    return this.finishPendingSet(context, context.pending.values(), () => failureResult(text), { reason });
   }
-  unregister(jamId, message = "工具桥已关闭") {
-    const context = this.contexts.get(jamId);
-    if (!context)
-      return;
-    this.failAll(jamId, message, { reason: "unregister" });
+  // 只回收已结清的原桥。会话订阅有自己的生命周期，注销桥时可以继续消费原流。
+  disposeContext(context, reason) {
+    if (!this.isActiveContext(context) || context.pending.size)
+      return false;
+    const { jamId } = context;
     if (context.batchTimer) {
       clearTimeout(context.batchTimer);
       context.batchTimer = null;
@@ -660,6 +701,8 @@ export class ToolBridgeHub {
       context.toolTimer = null;
     }
     context.closed = true;
+    context.closeReason = reason;
+    this.contexts.delete(jamId);
     if (Array.isArray(context.clientTools) && context.clientTools.length > 0) {
       this.recentClientTools = context.clientTools;
       this.recentClientToolsAt = this.now();
@@ -668,12 +711,25 @@ export class ToolBridgeHub {
       this.rememberJamTools(jamId, context.clientTools);
       this.schedulePersistClientTools();
     }
-    this.contexts.delete(jamId);
+    return true;
+  }
+  unregister(jamId, message = "工具桥已关闭") {
+    const context = this.contexts.get(jamId);
+    if (!this.isActiveContext(context))
+      return;
+    if (context.pending.size)
+      this.failAll(jamId, message, { reason: "unregister" });
+    this.disposeContext(context, "unregister");
   }
   cancel(jamId, message = "调用方已取消") {
-    this.failAll(jamId, message, { reason: "caller_abort" });
-    this.unregister(jamId, message);
-    this.closeSession(jamId);
+    const context = this.contexts.get(jamId);
+    const session = this.sessions.get(jamId);
+    if (context) {
+      this.failAll(jamId, message, { reason: "caller_abort" });
+      if (!this.disposeContext(context, "caller_abort"))
+        return;
+    }
+    if (session) this.closeSession(jamId, session);
   }
   sessionFor(jamId, options = {}) {
     const existing = this.sessions.get(jamId);
@@ -709,55 +765,67 @@ export class ToolBridgeHub {
     // 一次响应只交付一批。保留已入队但尚未消费的调用，正文和终态只属于旧流。
     const context = this.contexts.get(jamId);
     if (context?.pending.size) {
-      const queued = session.queue.items.filter(event => event.type === "held_tool"
-        && event.calls.some(call => context.pending.has(call.id)));
+      const queued = [];
+      for (const event of session.queue.items) {
+        if (event.type !== "held_tool") continue;
+        const calls = event.calls.filter(call => context.pending.has(call.id));
+        if (calls.length) queued.push({ ...event, calls });
+      }
       if (queued.length) context.pendingEvents = queued.concat(context.pendingEvents);
     }
     session.close();
   }
   expireTool(pending, label) {
-    // 只有原桥确实尝试交付过的调用，才能用于诊断客户端迟到回填。
-    if (this.contexts.get(pending.jamId)?.offeredCallIds?.has(pending.callId))
-      pending.timedOutAfterMs = this.waitMs;
+    const context = this.contexts.get(pending.jamId);
+    if (!this.isActiveContext(context) || context.pending.get(pending.callId) !== pending)
+      return;
     this.finish(pending, failureResult(toolTimeoutMessage(this.waitMs, label)), { reason: "tool_timeout" });
   }
-  handleTimeout(jamId) {
-    const context = this.contexts.get(jamId);
-    if (context) {
-      for (const pending of [...context.pending.values()])
-        this.expireTool(pending);
-    }
+  handleTimeout(jamId, context = this.contexts.get(jamId)) {
+    if (!this.isActiveContext(context) || context.jamId !== jamId || context.timingOut)
+      return;
+    const session = this.sessions.get(jamId);
+    context.timingOut = true;
     try {
-      context?.onTimeout?.();
-    } catch {}
-    this.unregister(jamId, "工具调用等待超时");
-    this.closeSession(jamId);
+      this.finishPendingSet(context, context.pending.values(),
+        () => failureResult(toolTimeoutMessage(this.waitMs)), { reason: "tool_timeout" });
+      if (!this.isActiveContext(context) || context.pending.size)
+        return;
+      try {
+        context.onTimeout?.();
+      } catch {}
+      if (this.disposeContext(context, "tool_timeout") && session)
+        this.closeSession(jamId, session);
+    } finally {
+      context.timingOut = false;
+    }
   }
   // 自动计时器按每个 pending 的截止时间触发：部分超时只结算到期项、其余并行调用继续等；
   // 显式 handleTimeout(jamId) 的全量中断语义保持给调用方/测试使用。
   scheduleToolTimer(context) {
-    if (!context || context.closed || context.pending.size === 0) {
-      if (context?.toolTimer) {
-        clearTimeout(context.toolTimer);
-        context.toolTimer = null;
-      }
+    if (!this.isActiveContext(context))
       return;
-    }
-    if (context.toolTimer)
+    if (context.toolTimer) {
       clearTimeout(context.toolTimer);
+      context.toolTimer = null;
+    }
+    if (!context.pending.size)
+      return;
     let nextDue = Infinity;
     for (const pending of context.pending.values())
       nextDue = Math.min(nextDue, pending.createdAt + this.waitMs);
     const delay = Math.max(10, nextDue - this.now());
-    context.toolTimer = setTimeout(() => {
+    const timer = setTimeout(() => {
+      if (!this.isActiveContext(context) || context.toolTimer !== timer)
+        return;
       context.toolTimer = null;
-      this.sweepToolTimeouts(context.jamId);
+      this.sweepToolTimeouts(context.jamId, context);
     }, delay);
-    context.toolTimer.unref?.();
+    context.toolTimer = timer;
+    timer.unref?.();
   }
-  sweepToolTimeouts(jamId) {
-    const context = this.contexts.get(jamId);
-    if (!context || context.closed || context.pending.size === 0)
+  sweepToolTimeouts(jamId, context = this.contexts.get(jamId)) {
+    if (!this.isActiveContext(context) || context.jamId !== jamId || !context.pending.size)
       return;
     const now = this.now();
     const expired = [...context.pending.values()].filter((pending) => now - pending.createdAt >= this.waitMs);
@@ -766,15 +834,14 @@ export class ToolBridgeHub {
       return;
     }
     if (expired.length >= context.pending.size) {
-      this.handleTimeout(jamId);
+      this.handleTimeout(jamId, context);
       return;
     }
-    for (const pending of expired) {
+    this.finishPendingSet(context, expired, pending => {
       const rawSummary = String(pending.params?.command ?? pending.params?.path ?? pending.params?.file_path ?? pending.params?.name ?? "");
       const summary = pending.params?.command !== undefined ? summarizeShellCommand(rawSummary).slice(0, 80) : rawSummary.replace(/\s+/gu, " ").trim().slice(0, 80);
       const detail = summary ? `（${summary}）` : "";
-      this.expireTool(pending, `工具 ${pending.handler}${detail}`);
-    }
-    this.scheduleToolTimer(context);
+      return failureResult(toolTimeoutMessage(this.waitMs, `工具 ${pending.handler}${detail}`));
+    }, { reason: "tool_timeout" });
   }
 }

@@ -18,13 +18,35 @@ export function isContextOnly(messages, start = 0, isUpdate = isSnapshotOnly) {
   for (let i = start; i < messages.length; i++) {
     const message = messages[i];
     if (message.role === "assistant" && !message.toolCalls?.length) continue;
-    if (isSystemRole(message.role) || (message.role === "user" && isUpdate(message))) {
+    if (isSystemRole(message.role) || (message.role === "user" && isUpdate(message, i, messages))) {
       found = true;
       continue;
     }
     return false;
   }
   return found;
+}
+
+// 新建或未命中复用映射时，若最后一条普通助手答复之后仅剩时钟、后台通知、记忆或快照等被动消息，
+// 同样没有本轮实际用户问题，不能静默新建线程。
+export function hasPassiveOnlyTail(messages) {
+  if (!Array.isArray(messages) || !messages.length) return false;
+  let lastNonUser = -1;
+  let hasUserTail = false;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (isSystemRole(message.role)) continue;
+    if (message.role === "user" && !message.toolCallId && !message.toolCalls?.length) {
+      hasUserTail = true;
+      continue;
+    }
+    lastNonUser = i;
+    break;
+  }
+  if (!hasUserTail || lastNonUser < 0) return false;
+  const anchor = messages[lastNonUser];
+  if (anchor.role !== "assistant" || anchor.toolCalls?.length) return false;
+  return isContextOnly(messages, lastNonUser + 1, isPassiveUser);
 }
 
 const reject = reason => ({ action: "reject", reason, probe: "none" });
@@ -93,7 +115,8 @@ export function decideTurn(entry, input) {
   if (state.phase === THREAD_PHASE.RETIRED) return reject("retired");
   if (!entry?.jamId) {
     if (toolReturn) return reject("unconfirmed_tool");
-    if ((history && isContextOnly(messages, 0, isTurnUpdate)) || isContextOnly(messages, 0, isPassiveUser))
+    if ((history && isContextOnly(messages, 0, isTurnUpdate)) || isContextOnly(messages, 0, isPassiveUser)
+      || hasPassiveOnlyTail(messages))
       return reject("snapshot_only");
     return { action: "create", start: 0, probe: "none" };
   }

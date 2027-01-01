@@ -1,5 +1,6 @@
 import { textOfContent } from "../domain/chat.mjs";
-import { isSystemRole, isTurnUpdate } from "./turn-projection.mjs";
+import { isPassiveUser, isSystemRole, isTurnUpdate } from "./turn-projection.mjs";
+import { isCompactionSummaryHead } from "../adapters/compat/client-messages.mjs";
 
 export function resolveCompactionSwitchMode(value) {
   const mode = String(value ?? "").trim().toLowerCase();
@@ -8,21 +9,6 @@ export function resolveCompactionSwitchMode(value) {
   return "auto";
 }
 
-const CLAUDE_INTROS = [
-  "This session is being continued from a previous conversation that ran out of context",
-  "The conversation is summarized below",
-];
-const SUMMARY_HEADERS = [
-  "Another language model started to solve this problem and produced a summary",
-  "The conversation so far was compacted",
-  "<compaction_summary>", "<compaction-summary>",
-  "<compacted-summary>", // DSH compact-checkpoint 的文本投影
-  "<summary>", "<compaction>", "<conversation_summary>",
-  "[Compaction Summary]", "[Conversation Summary]",
-  "Conversation summary:", "Summary of earlier conversation:",
-  "Summary of previous conversation:", "Earlier conversation summary:",
-  "前情摘要：", "前情摘要:", "以下是前情摘要",
-];
 
 function plainUser(message) {
   return message?.role === "user" && !message.toolCallId
@@ -36,7 +22,7 @@ export function isCompactionSummaryMessage(message) {
     ["text", "input_text", "output_text"].includes(part?.type) && typeof part.text === "string"))) return false;
   // Claude 的固定引导句前可能还有一小段客户端提示。其他标记只认开头。
   const head = textOfContent(content).trimStart().slice(0, 400);
-  return SUMMARY_HEADERS.some(prefix => head.startsWith(prefix)) || CLAUDE_INTROS.some(intro => head.includes(intro));
+  return isCompactionSummaryHead(head);
 }
 
 // start > 0 表示检查点外有追加，追加段只能含用户输入和系统消息。
@@ -71,7 +57,7 @@ export function hasValidCompactionTail(messages, start = 0) {
   if (pending.size) return false;
   // 仅检查末段。摘要本身或它后面的独立快照都不能替代新问题。
   for (let i = messages.length - 1; i >= tail; i--) {
-    if (isSystemRole(messages[i].role) || isTurnUpdate(messages[i])) continue;
+    if (isSystemRole(messages[i].role) || isPassiveUser(messages[i])) continue;
     if (i !== first || !isCompactionSummaryMessage(messages[i])) return true;
   }
   return false;

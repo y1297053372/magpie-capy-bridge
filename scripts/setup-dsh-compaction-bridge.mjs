@@ -92,46 +92,112 @@ function cordisPlugin(require) {
   const hashDigests = digests => digest(digests.join("\n"));
   const system = role => role === "system" || role === "developer";
   const isText = part => ["text", "input_text", "output_text"].includes(part?.type);
-  const placeholder = /^(?:Attached image\(s\) from tool result:\s*$|\[image omitted to fit request image limits;|Image .*; request preview \d+x\d+px\.)/u;
+  const ENVELOPE_START = /\{\s*"tool_calls"\s*:/u;
+
+  function objectEnd(text) {
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = 0; i < text.length; i += 1) {
+      const ch = text[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') inString = true;
+      else if (ch === "{") depth += 1;
+      else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) return i + 1;
+      }
+    }
+    return -1;
+  }
+
+  function tryJson(text) {
+    try { return JSON.parse(text); } catch { return undefined; }
+  }
+
+  function messageUserText(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+    const calls = value.tool_calls;
+    if (!Array.isArray(calls) || calls.length === 0) return null;
+    let text = "";
+    for (const call of calls) {
+      if (!call || typeof call !== "object" || Array.isArray(call)) return null;
+      const name = typeof call.name === "string" ? call.name.trim() : "";
+      if (name !== "message_user") return null;
+      let args = call.arguments;
+      if (typeof args === "string") {
+        try { args = JSON.parse(args); } catch { args = null; }
+      }
+      if (args && typeof args === "object" && !Array.isArray(args)
+        && args.state === "final" && typeof args.text === "string" && args.text) text = args.text;
+    }
+    return text;
+  }
+
+  function finalSuffix(emitted, finalText) {
+    if (!finalText) return "";
+    if (!emitted) return finalText;
+    if (finalText.startsWith(emitted)) return finalText.slice(emitted.length);
+    return "";
+  }
 
   // 与网关的 sanitizeMessageUserMessages 一样，仅清洗 assistant，保留普通工具和不完整 JSON。
   function stripMessageUserEnvelopes(text) {
-    const start = /\{\s*"tool_calls"\s*:/gu;
-    let output = "", offset = 0, seen = false, match;
-    while ((match = start.exec(text))) {
-      output += text.slice(offset, match.index);
-      let depth = 0, quoted = false, end = match.index;
-      for (; end < text.length; end++) {
-        const c = text[end];
-        if (quoted && c === "\\") end++;
-        else if (c === '"') quoted = !quoted;
-        else if (!quoted && c === "{") depth++;
-        else if (!quoted && c === "}" && --depth === 0) break;
-      }
-      if (end >= text.length) return output + text.slice(match.index);
-      offset = start.lastIndex = end + 1;
-      const raw = text.slice(match.index, offset);
-      let calls;
-      try { calls = JSON.parse(raw).tool_calls; } catch {}
-      if (!Array.isArray(calls) || !calls.length || calls.some(c => typeof c?.name !== "string" || c.name.trim() !== "message_user")) {
-        output += raw;
+    let pending = String(text ?? "");
+    let output = "";
+    let emittedText = "";
+    let messageUserSeen = false;
+    let buffering = false;
+    for (;;) {
+      if (!pending) break;
+      if (buffering) {
+        const end = objectEnd(pending);
+        if (end < 0) {
+          output += pending;
+          emittedText += pending;
+          pending = "";
+          break;
+        }
+        const objectText = pending.slice(0, end);
+        pending = pending.slice(end);
+        buffering = false;
+        const extracted = messageUserText(tryJson(objectText));
+        if (extracted !== null) {
+          if (!messageUserSeen && extracted) {
+            messageUserSeen = true;
+            const suffix = finalSuffix(emittedText, extracted);
+            if (suffix) {
+              output += suffix;
+              emittedText += suffix;
+            }
+          }
+        } else {
+          output += objectText;
+          emittedText += objectText;
+        }
         continue;
       }
-      let final = "";
-      for (const call of calls) {
-        let args = call.arguments;
-        if (typeof args === "string") {
-          try { args = JSON.parse(args); } catch { continue; }
+      const match = ENVELOPE_START.exec(pending);
+      if (match) {
+        if (match.index > 0) {
+          const before = pending.slice(0, match.index);
+          output += before;
+          emittedText += before;
         }
-        if (args && typeof args === "object" && !Array.isArray(args)
-          && args.state === "final" && typeof args.text === "string" && args.text) final = args.text;
+        pending = pending.slice(match.index);
+        buffering = true;
+        continue;
       }
-      if (!seen && final) {
-        seen = true;
-        if (final.startsWith(output)) output = final;
-      }
+      output += pending;
+      emittedText += pending;
+      pending = "";
     }
-    return output + text.slice(offset);
+    return output;
   }
 
   function visibleContent(message) {
@@ -147,8 +213,8 @@ function cordisPlugin(require) {
     if (!message || system(message.role)) return "system";
     const value = message.content;
     const content = typeof value === "string" ? value : !Array.isArray(value) ? "" : value.filter(isText)
-      .map(part => ({ type: "text", text: typeof part.text === "string" ? part.text : "" }))
-      .filter(part => !placeholder.test(part.text));
+      .map(part => ({ type: "text", text: typeof part.text === "string" ? part.text : "", ...part.attachmentDigest ? { attachmentDigest: part.attachmentDigest } : {} }))
+      .filter(part => !/^(?:Attached image\(s\) from tool result:\s*$|\[From the result of [^\r\n()]{1,256} \(tool call [^\s\r\n()]{1,256}\):\]\s*$|\[image omitted to fit request image limits;|Image .*; request preview \d+x\d+px\.)/u.test(part.text));
     return digest(JSON.stringify({
       role: message.role,
       ...message.toolCallId ? { toolCallId: message.toolCallId } : {},
@@ -179,6 +245,65 @@ function cordisPlugin(require) {
     }).join("\n");
     if (!content.trim() && !message.toolCalls?.length) return "";
     return messageDigest({ role: "assistant", content, toolCalls: message.toolCalls });
+  }
+
+  function textOfContent(content) {
+    if (typeof content === "string") return content;
+    if (!Array.isArray(content)) return "";
+    const parts = [];
+    for (const part of content) {
+      if (!part || typeof part.type !== "string") continue;
+      if (isText(part)) {
+        if (typeof part.text === "string") parts.push(part.text);
+      } else if (["image_url", "input_image", "image"].includes(part.type)) {
+        parts.push(`[图片: ${typeof part.name === "string" ? part.name : "image"}]`);
+      } else {
+        const name = "name" in part && typeof part.name === "string" ? part.name : "file";
+        parts.push(`[附件: ${name}]`);
+      }
+    }
+    return parts.join("\n");
+  }
+
+  function isRuntimeMemory(message) {
+    if (message?.role !== "user" || message.name || message.toolCallId || message.toolCalls?.length) return false;
+    const content = message.content;
+    if (typeof content !== "string" && !(Array.isArray(content) && content.length === 1
+      && ["text", "input_text"].includes(content[0]?.type))) return false;
+    return /^MNEMON RUNTIME MEMORY SNAPSHOT\r?\nEntry annotations default to importance=[^\r\n]{1,256}Current instructions win\. For old_text\/oldText, use entry content only\.\r?\n\r?\nUSER\.md \(user profile\)\r?\n/u.test(textOfContent(content));
+  }
+
+  function memoryPrefix(messages, digests, end, skip) {
+    const prefix = [];
+    for (let i = 0; i < end; i += 1) {
+      if (i === skip || digests[i] === "system") continue;
+      const failed = messages[i].role === "tool" && messages[i].isError === true;
+      prefix.push(failed ? "error-" + digests[i] : digests[i]);
+    }
+    return hashDigests(prefix);
+  }
+
+  function sentHistoryOf(messages, digests, clientRoot, verifiedMemory) {
+    const history = [];
+    let turnStart = -1;
+    let memoryIndex = -1;
+    let previousRole;
+    for (let i = 0; i < digests.length; i += 1) {
+      if (digests[i] === "system") continue;
+      const role = messages[i].role;
+      if (isRuntimeMemory(messages[i]))
+        memoryIndex = memoryIndex === -1 && (previousRole === "user" || i === verifiedMemory) ? i : -2;
+      if (role === "user" && previousRole !== "user") turnStart = history.length;
+      history.push(digests[i]);
+      previousRole = role;
+    }
+    if (!history.length) return undefined;
+    return {
+      count: history.length, hash: hashDigests(history), first: history[0],
+      ...memoryIndex >= 0 ? { withoutMemory: memoryPrefix(messages, digests, digests.length, memoryIndex) } : {},
+      ...memoryIndex >= 0 && clientRoot !== undefined ? { rootHash: hashDigests([clientRoot]) } : {},
+      ...turnStart > 0 ? { tailHash: hashDigests(history.slice(turnStart)) } : {},
+    };
   }
 
   function toolArguments(raw) {
@@ -510,5 +635,5 @@ function cordisPlugin(require) {
   }
 
   return { name: "capybridge-compaction-bridge", inject: ["compaction"], apply,
-    messageDigestsOf, hashDigests, historyOf, replyDigest, stripMessageUserEnvelopes, projectMessages };
+    messageDigestsOf, hashDigests, historyOf, replyDigest, sentHistoryOf, stripMessageUserEnvelopes, projectMessages };
 }

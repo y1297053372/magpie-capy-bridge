@@ -1,4 +1,5 @@
 import { isDeepStrictEqual as same } from "node:util";
+import { planSnapshotEvictions } from "../adapters/capy/snapshot-reconciler.mjs";
 import { advanceHead, matchesHead, responseRecord, storedHead } from "./response-lineage.mjs";
 import { textOfContent } from "../domain/chat.mjs";
 import {
@@ -234,6 +235,35 @@ function storedEntry(entry) {
   };
 }
 
+// 分组只供读取。条目仍是扁平对象，磁盘编解码继续使用独立的版本 1 字段白名单。
+const SECTION_FIELDS = {
+  identity: ["key", "jamId", "accountKey", "orgId", "modelId", "targetKey", "target", "useHeadless", "isolationScope"],
+  history: ["sentCount", "prefixHash", "previousPrefixHash", "replyHash", "msgDigests", "sentHistory", "rewindPoints", "derived"],
+  lineage: ["generation", "revision", "nodeId", "ownerHash", "conversationHash", "forkOf"],
+  delivery: ["toolHash", "heldTool", "ownerPid", "hostClosed", "lastBatchRoot"],
+  recovery: ["toolRecovery", "recoveryAttempt", "recoveryRootHash"],
+  lifecycle: ["lastUsed", "busy", "dropped", "needsProbe", "lastRotationAt", "rotationHistoryComplete", "rotationAwaitingLow"],
+};
+
+export function entrySections(entry) {
+  const sections = {};
+  for (const [name, fields] of Object.entries(SECTION_FIELDS)) {
+    sections[name] = Object.fromEntries(fields.filter(key => Object.hasOwn(entry, key)).map(key => [key, entry[key]]));
+  }
+  function freeze(value) {
+    if (value && typeof value === "object" && !Object.isFrozen(value)) {
+      Object.freeze(value);
+      for (const child of Object.values(value)) freeze(child);
+    }
+    return value;
+  }
+  return freeze(structuredClone(sections));
+}
+
+function deliveryOwner(patch, pid) {
+  return { ownerPid: patch?.heldTool === true ? pid : undefined, hostClosed: undefined };
+}
+
 export class ConversationRegistry {
   entries = new Map;
   holders = new WeakMap();
@@ -341,42 +371,42 @@ export class ConversationRegistry {
     this.persistAccounts(dirtyAccounts);
   }
 
-  persistAccount(accountKey, guard) {
+  persistAccount(accountKey, guard, view = this) {
+    if (!this.store) return true;
     const owner = clean(accountKey);
-    if (!owner || !this.store)
-      return;
-    const entries = [];
-    const responses = [];
-    for (const entry of this.entries.values()) {
-      if (entry.accountKey !== owner || entry.dropped || !entry.jamId)
-        continue;
-      const stored = storedEntry(entry);
-      const original = this.loadedRows.get(entry);
-      // 版本 1 旧记录可能没有可选字段。只读时补出的默认值不属于本实例的改动。
-      if (original && original.normalized === JSON.stringify(stored)) entries.push(original.raw);
-      else {
-        this.loadedRows.delete(entry);
-        entries.push(stored);
-      }
-    }
-    for (const [responseId, record] of this.responses) {
-      const entry = record?.entry;
-      if (!entry || entry.dropped || entry.accountKey !== owner)
-        continue;
-      responses.push({ responseId, entryKey: entry.key, lastUsed: record.lastUsed, ...record.node ? { node: record.node } : {} });
-    }
+    if (!owner) return false;
     try {
+      const entries = [], responses = [], changed = [];
+      for (const entry of view.entries.values()) {
+        if (entry.accountKey !== owner || entry.dropped || !entry.jamId) continue;
+        const stored = storedEntry(entry);
+        const original = this.loadedRows.get(entry);
+        // 版本 1 旧记录可能没有可选字段。只读时补出的默认值不属于本实例的改动。
+        if (original && original.normalized === JSON.stringify(stored)) entries.push(original.raw);
+        else {
+          if (original) changed.push(entry);
+          entries.push(stored);
+        }
+      }
+      for (const [responseId, record] of view.responses) {
+        const entry = record?.entry;
+        if (!entry || entry.dropped || entry.accountKey !== owner) continue;
+        responses.push({ responseId, entryKey: entry.key, lastUsed: record.lastUsed, ...record.node ? { node: record.node } : {} });
+      }
       if (this.store.commit) {
         // 对照基线只表示本进程实际持有的行，不能把别的实例的新行当作本进程下次可删除的行。
         const base = this.savedAccounts.get(owner) ?? { entries: [], responses: [] };
         const next = JSON.parse(JSON.stringify({ entries, responses }));
-        this.store.commit(owner, base, next, guard, this.max);
+        const result = this.store.commit(owner, base, next, guard, this.max);
+        // 现有后端成功时无返回值。显式拒写与抛异常一样，不能推进基线。
+        if (result === false || result?.conflict === true || result?.ok === false) return false;
         if (entries.length) this.savedAccounts.set(owner, next);
         else this.savedAccounts.delete(owner);
-      } else if (entries.length === 0 && responses.length === 0)
-        this.store.remove?.(owner);
-      else
-        this.store.save?.(owner, { entries, responses });
+      } else if (entries.length === 0 && responses.length === 0) {
+        if (this.store.remove?.(owner) === false) return false;
+      } else if (this.store.save?.(owner, { entries, responses }) === false) return false;
+      for (const entry of changed) this.loadedRows.delete(entry);
+      return true;
     } catch (error) {
       this.onWarn?.(`写入线程复用缓存失败：${error instanceof Error ? error.message : String(error)}`);
       return false;
@@ -384,16 +414,16 @@ export class ConversationRegistry {
   }
 
   persistAccounts(accountKeys) {
-    // 普通绑定只确认内存映射。失败账户仍以最后成功的基线合并下一次保存。
+    // 缓存整理允许稍后重存。失败账户仍以最后成功的基线合并下一次保存。
     let saved = true;
     for (const accountKey of accountKeys ?? [])
       if (this.persistAccount(accountKey) === false) saved = false;
     return saved;
   }
 
-  activeOffer(entry) {
+  activeOffer(entry, source = entry) {
     if (!entry?.heldTool || entry.dropped) return false;
-    const hub = this.offerBridges.get(entry);
+    const hub = this.offerBridges.get(source);
     if (!hub) return foreignHeld(entry, this);
     return Boolean(hub.hasPending?.(entry.jamId) || hub.invocations?.hasPendingForJam?.(entry.jamId)
       || hub.sessionOf?.(entry.jamId));
@@ -424,42 +454,37 @@ export class ConversationRegistry {
   }
 
   trim() {
-    const affected = new Set();
-    while (this.entries.size > this.max) {
-      let oldestKey = "";
-      let oldest = Infinity;
-      for (const [key, entry] of this.entries) {
-        if (entry.busy || this.activeOffer(entry))
-          continue;
-        if (entry.lastUsed < oldest) {
-          oldest = entry.lastUsed;
-          oldestKey = key;
-        }
-      }
-      if (!oldestKey)
-        break;
-      const entry = this.entries.get(oldestKey);
-      if (entry) {
-        entry.dropped = true;
-        this.notifyEvict(entry);
-        if (entry.accountKey)
-          affected.add(entry.accountKey);
-      }
-      this.entries.delete(oldestKey);
-    }
-    while (this.responses.size > this.max) {
-      let oldest;
-      for (const [id, record] of this.responses) {
-        if (!this.activeOffer(record.entry)) { oldest = id; break; }
-      }
-      if (oldest === undefined)
-        break;
-      const record = this.responses.get(oldest);
-      if (record?.entry?.accountKey)
-        affected.add(record.entry.accountKey);
-      this.responses.delete(oldest);
-    }
+    const { affected, evicted } = this.#trimView(this.entries, this.responses);
+    this.#finishEvictions(evicted);
     return affected;
+  }
+
+  // 候选映射可在写入前裁剪，真正退役和通知必须等关键提交成功。
+  #trimView(entries, responses, updating) {
+    const affected = new Set();
+    const protectedKeys = new Set();
+    if (entries.size > this.max || responses.size > this.max) {
+      for (const [key, entry] of entries)
+        if (this.activeOffer(entry, updating?.key === key ? updating : entry)) protectedKeys.add(key);
+    }
+    const { evicted, removed } = planSnapshotEvictions(entries, responses, this.max, protectedKeys);
+    for (const entry of evicted) {
+      if (entry.accountKey) affected.add(entry.accountKey);
+      entries.delete(entry.key);
+    }
+    for (const id of removed) {
+      const owner = responses.get(id).entry.accountKey;
+      if (owner) affected.add(owner);
+      responses.delete(id);
+    }
+    return { affected, evicted };
+  }
+
+  #finishEvictions(evicted) {
+    for (const entry of evicted) {
+      entry.dropped = true;
+      this.notifyEvict(entry);
+    }
   }
 
   get(key) {
@@ -667,18 +692,8 @@ export class ConversationRegistry {
   commitInterruptedTurn(entry, patch, responseId) {
     if (this.entries.get(entry.key) !== entry || entry.dropped || !entry.toolRecovery?.interrupted?.attempted
       || (responseId && (this.responses.has(responseId) || this.responses.size >= this.max))) return false;
-    const next = advanceHead({ ...entry, ...patch, lastUsed: this.now() }, entry.revision);
-    this.entries.set(entry.key, next);
-    if (responseId) this.responses.set(responseId, responseRecord(entry, next.lastUsed, next));
-    let saved = false;
-    try {
-      saved = this.persistAccount(entry.accountKey, entry.key) !== false;
-    } finally {
-      this.entries.set(entry.key, entry);
-      if (!saved && responseId) this.responses.delete(responseId);
-    }
-    if (saved) Object.assign(entry, next);
-    return saved;
+    const next = advanceHead({ ...entry, ...patch, key: entry.key, lastUsed: this.now() }, entry.revision);
+    return this.#commitBinding(next, { inPlace: true, responseId });
   }
 
   canRecover(entry, responseId) {
@@ -806,98 +821,99 @@ export class ConversationRegistry {
     }
   }
 
-  bind(key, patch, advance = true) {
-    const previous = this.entries.get(key);
-    const affected = new Set();
-    if (previous) {
-      previous.dropped = true;
-      if (previous.accountKey)
-        affected.add(previous.accountKey);
-    }
-    const entry = {
-      key,
-      jamId: "",
-      busy: false,
-      dropped: false,
-      generation: this.nextGeneration++,
-      lastUsed: this.now(),
-      ...patch,
-      ...patch?.heldTool === true ? { ownerPid: this.pid, hostClosed: undefined } : { ownerPid: undefined, hostClosed: undefined },
-    };
-    if (advance) advanceHead(entry, previous?.revision);
-    this.entries.set(key, entry);
-    for (const accountKey of this.trim())
-      affected.add(accountKey);
-    if (entry.accountKey)
-      affected.add(entry.accountKey);
-    this.persistAccounts(affected);
-    return entry;
-  }
+  // 候选条目和响应只对本次保存可见。原地续聊保留条目身份、租约和旧引用的不可变节点。
+  #commitBinding(next, { inPlace = false, guard = next.key, responseId, strict = true } = {}) {
+    const previous = this.entries.get(next.key);
+    const owner = next.accountKey;
+    const sourceOwner = this.entries.get(guard)?.accountKey;
+    if (this.store && (!owner || clean(owner) !== owner || !next.jamId || (sourceOwner && sourceOwner !== owner))) return false;
+    if (responseId && this.responses.has(responseId)) return false;
 
-  bindIfCurrent(key, entry, patch, advance = true) {
-    if (!entry || this.entries.get(key) !== entry)
-      return false;
-    const previousAccountKey = entry.accountKey;
-    if (!this.matchesDisk(previousAccountKey || patch.accountKey, key, undefined, null)) return false;
-    const next = { ...entry, ...patch,
-      busy: false, dropped: false, lastUsed: this.now(),
-      ...patch?.heldTool === true ? { ownerPid: this.pid, hostClosed: undefined } : { ownerPid: undefined, hostClosed: undefined },
-    };
-    if (!next.generation) next.generation = this.nextGeneration++;
-    if (advance) advanceHead(next, entry.revision);
-    Object.assign(entry, next);
-    this.persistedHeld.delete(entry);
-    const affected = new Set();
-    if (previousAccountKey)
-      affected.add(previousAccountKey);
-    if (entry.accountKey)
-      affected.add(entry.accountKey);
+    const entries = new Map(this.entries);
+    const responses = new Map(this.responses);
+    entries.set(next.key, next);
+    if (previous && (!inPlace || previous.jamId !== next.jamId)) {
+      for (const [id, record] of responses)
+        if (record.entry === previous) responses.delete(id);
+    }
+    if (responseId) {
+      const ref = responseRecord(next, next === previous ? this.now() : next.lastUsed);
+      if (next !== previous && !ref.node) return false;
+      responses.set(responseId, ref);
+    }
+    const { affected, evicted } = this.#trimView(entries, responses, inPlace ? previous : undefined);
+    if (evicted.has(next) || (responseId && !responses.has(responseId))) return false;
+    if (!this.persistAccount(owner, guard, { entries, responses }) && strict) return false;
+
+    if (next !== previous) {
+      if (!inPlace || !previous.generation) this.nextGeneration++;
+      if (inPlace) {
+        Object.assign(previous, next);
+        this.loadedRows.delete(previous);
+        this.persistedHeld.delete(previous);
+        entries.set(next.key, previous);
+        if (responseId) responses.get(responseId).entry = previous;
+      } else if (previous) previous.dropped = true;
+    }
+    this.entries = entries;
+    this.responses = responses;
+    this.#finishEvictions(evicted);
+    // 其他账户只涉及缓存淘汰，不参与本账户的原子提交。
+    affected.delete(owner);
     this.persistAccounts(affected);
     return true;
+  }
+
+  bind(key, patch, advance = true, responseId) {
+    const previous = this.entries.get(key);
+    const entry = {
+      jamId: "", busy: false, dropped: false, generation: this.nextGeneration, lastUsed: this.now(),
+      ...patch, key, ...deliveryOwner(patch, this.pid),
+    };
+    if (advance) advanceHead(entry, previous?.revision);
+    return this.#commitBinding(entry, { responseId }) ? entry : false;
+  }
+
+  // 无会话键的首轮只在响应键仍为空时创建映射。已取得租约的回合不能退回到无条件绑定。
+  commitTurn({ key, entry, patch = {}, advance = true, responseId, strict = true, create = false }) {
+    if (create) {
+      if (!key || entry || !patch.jamId || this.entries.has(key)) return false;
+      return Boolean(this.bind(key, patch, advance, responseId));
+    }
+    return this.bindIfCurrent(key, entry, patch, advance, strict, responseId);
+  }
+
+  // 旧接口只允许普通进度在保存失败后留在内存中，等待按原基线重存。
+  bindIfCurrent(key, entry, patch = {}, advance = true, strict = false, responseId) {
+    if (!entry || entry.dropped || this.entries.get(key) !== entry || entry.key !== key) return false;
+    const next = {
+      ...entry, ...patch, key, busy: false, dropped: false, lastUsed: this.now(),
+      ...deliveryOwner(patch, this.pid),
+    };
+    if (this.store && entry.accountKey && entry.accountKey !== next.accountKey) return false;
+    if (!this.matchesDisk(next.accountKey, key, undefined, null)) return false;
+    if (!next.generation) next.generation = this.nextGeneration;
+    if (advance) advanceHead(next, entry.revision);
+    const critical = strict || responseId || !entry.jamId || next.jamId !== entry.jamId
+      || next.forkOf !== entry.forkOf || entry.heldTool || next.heldTool || entry.toolRecovery || next.toolRecovery;
+    return this.#commitBinding(next, { inPlace: true, responseId, strict: Boolean(critical) });
   }
 
   replaceJamIfCurrent(key, entry, jamId, patch = {}, responseId = "", fork = false) {
     if (!entry || entry.dropped || this.entries.get(key) !== entry || !jamId || jamId === entry.jamId)
       return false;
-    // 响应引用是单向归属。候选提交不能覆盖其他线程已经持有的引用，
-    // 也不能把同一引用从父线程静默改指新分支。
-    if (responseId && this.responses.has(responseId))
-      return false;
-    if (this.hasJam(jamId))
-      return false;
+    if (this.hasJam(jamId)) return false;
     // 轮换替换旧映射，用户回退则保留两支及各自的引用。两种提交都只写一次快照。
     const nextKey = fork ? digest(`${key}\0fork\0${patch.sentHistory?.hash ?? patch.prefixHash}`) : key;
-    if (fork && this.entries.has(nextKey)) return false;
+    if (fork && (this.entries.has(nextKey) || this.entries.size >= this.max
+      || (responseId && this.responses.size >= this.max))) return false;
     const current = {
-      ...entry, ...patch, jamId, busy: false, dropped: false, lastUsed: this.now(), generation: this.nextGeneration++,
-      ...patch?.heldTool === true ? { ownerPid: this.pid, hostClosed: undefined } : { ownerPid: undefined, hostClosed: undefined },
-      ...fork ? { key: nextKey, forkOf: entry.forkOf ?? digest(key) } : {},
+      ...entry, ...patch, key: nextKey, jamId, busy: false, dropped: false, lastUsed: this.now(),
+      generation: this.nextGeneration, ...deliveryOwner(patch, this.pid),
+      ...fork ? { forkOf: entry.forkOf ?? digest(key) } : {},
     };
     advanceHead(current, entry.revision);
-    const previousResponses = this.responses;
-    const responses = new Map();
-    for (const [id, record] of previousResponses) {
-      if (fork || record.entry !== entry)
-        responses.set(id, record);
-    }
-    if (responseId)
-      responses.set(responseId, responseRecord(current, current.lastUsed));
-    this.entries.set(nextKey, current);
-    this.responses = responses;
-    let saved = false;
-    try {
-      saved = this.persistAccount(current.accountKey, key) !== false;
-    } finally {
-      if (!saved) {
-        if (fork) this.entries.delete(nextKey);
-        else this.entries.set(key, entry);
-        this.responses = previousResponses;
-      }
-    }
-    if (saved) {
-      if (!fork) entry.dropped = true;
-      this.persistAccounts(this.trim());
-    }
+    const saved = this.#commitBinding(current, { guard: key, responseId });
     return saved && fork ? current : saved;
   }
 
@@ -940,14 +956,9 @@ export class ConversationRegistry {
   }
 
   bindResponse(responseId, entry) {
-    if (!responseId || !entry || entry.dropped || !this.matchesDisk(entry.accountKey, entry.key, undefined, null))
-      return;
-    if (this.responses.has(responseId) || this.entries.get(entry.key) !== entry) return;
-    this.responses.set(responseId, responseRecord(entry, this.now()));
-    const affected = this.trim();
-    if (entry.accountKey)
-      affected.add(entry.accountKey);
-    this.persistAccounts(affected);
+    if (!responseId || !entry || entry.dropped || this.entries.get(entry.key) !== entry
+      || !this.matchesDisk(entry.accountKey, entry.key, undefined, null)) return false;
+    return this.#commitBinding(entry, { inPlace: true, responseId });
   }
 
   isCurrentResponse(responseId, entry, conversation) {

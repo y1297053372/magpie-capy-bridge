@@ -151,7 +151,7 @@ test("pwsh 的必填 description 使用重定向、去 guard 后的命令，保�
   assert.equal(build({ description: "Custom" }).description, "Custom");
 });
 
-test("原生和代理按客户端目录解析相对路径，保留绝对路径，缺省时使用工作树", t => {
+test("原生读取按客户端目录或工作树解析路径，代理不凭纯签名改写路径", t => {
   const hub = new ToolBridgeHub();
   const target = tool("theta", { path: str });
   for (const [jam, clientRoot] of [["local", root], ["remote", ""]]) {
@@ -164,7 +164,8 @@ test("原生和代理按客户端目录解析相对路径，保留绝对路径�
       const [call] = hub.callsForDelivery(jam, hub.flushHeld(jam));
       assert.deepEqual(JSON.parse(call.arguments), expected);
       assert.equal(hub.settle(jam, callId, { content: "ok" }), true);
-      assert.deepEqual(argsOf(buildProxyCall(target, params, { clientRoot }, worktreeRoot)), expected);
+      assert.deepEqual(argsOf(buildProxyCall(target, params, { clientRoot }, worktreeRoot)), params);
+      assert.deepEqual(argsOf(buildProxyCall(tool("read_file", { path: str }), params, { clientRoot }, worktreeRoot)), expected);
     }
   }
 });

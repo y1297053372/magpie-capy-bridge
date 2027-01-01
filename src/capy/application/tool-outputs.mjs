@@ -10,7 +10,7 @@ const MAX_MISSING = 256;
 const FILE_HANDLERS = new Set(["write", "file_write", "read", "file_read", "edit"]);
 const sha = text => createHash("sha256").update(text).digest("hex");
 const ok = result => ({ status: "succeeded", result });
-const fileError = message => ({ status: "failed", error: { code: "MachineServer.FileError", message } });
+const fileError = message => ({ status: "failed", error: { code: "MachineServer.FileError", message, isError: true } });
 const tooLarge = () => fileError("file too large: 内部工具输出超过内存上限");
 
 function truncateLine(line, maxChars) {
@@ -93,6 +93,13 @@ function sourceText(envelope) {
 const ULID_INVOCATION_RE = /^[0-9A-HJKMNP-TV-Z]{26}$/u;
 const MIN_ULID_CONTENT_MATCH_BYTES = 4096;
 
+function ambiguousSource(sourceShape) {
+  return {
+    reason: "ambiguous", sourceShape,
+    blocked: fileError("未写入内部转存文件。匹配到多个原调用，无法唯一确定输出来源。请核对原调用编号。"),
+  };
+}
+
 function classifySourceId(invocationId, jamId) {
   const id = typeof invocationId === "string" ? invocationId.trim() : "";
   if (!id) return "empty";
@@ -121,9 +128,13 @@ function checkSource(registry, entry, target, text, guardRepeat) {
   const { call } = target;
   const ids = new Set([call, jamId + ":" + call]);
   if (!target.indexed) ids.add(jamId + "_" + call);
+  let exactMiss;
   for (const pending of registry.pending.values()) {
     if (pending.scope === scope && pending.jamId === jamId
-        && (ids.has(pending.invocationId) || pending.callId === call)) return { reason: "pending" };
+        && (ids.has(pending.invocationId) || pending.callId === call)) {
+      exactMiss = "pending";
+      break;
+    }
   }
   let source;
   let otherTranscript;
@@ -140,7 +151,7 @@ function checkSource(registry, entry, target, text, guardRepeat) {
       if (guardRepeat && matchedShell) otherTranscript = item;
       if (other === text || matchedShell) {
         if (ULID_INVOCATION_RE.test(String(item.invocationId ?? "").trim()) && textBytes >= MIN_ULID_CONTENT_MATCH_BYTES) {
-          ulidMatch = item;
+          ulidMatch ??= item;
           ulidMatches += 1;
         }
         reason = "different_id";
@@ -148,27 +159,30 @@ function checkSource(registry, entry, target, text, guardRepeat) {
       } else if (other !== undefined && reason === "no_source") reason = "unrelated";
       continue;
     }
-    if (source) return { reason: "ambiguous" };
+    if (source) return ambiguousSource();
     source = item;
   }
-  if (!source) {
+  if (source && !exactMiss) {
+    const actual = sourceText(source.envelope);
+    if (actual === undefined) exactMiss = "unavailable";
+    else if (actual !== text && !matchesShellTranscript(source, actual, text)) exactMiss = "different_text";
+    else if (registry.lookup(source.invocationId, { scope, jamId }).entry !== source) exactMiss = "superseded";
+  }
+  if (!source || exactMiss) {
+    // 精确编号未能核实时，不能让多来源歧义回落到普通写入。已有同号调用也禁止按正文另认来源。
+    if (ulidMatches > 1) return ambiguousSource("ulid");
+    if (exactMiss) return { reason: exactMiss };
     // 异号重复循环保护优先于一切认领。
     if (otherTranscript && repeatsInTail(otherTranscript.envelope.result.stdout)
         && registry.lookup(otherTranscript.invocationId, { scope, jamId }).entry === otherTranscript)
-      return { reason: "unverified_repeat" };
-    if (ulidMatches >= 1 && ulidMatch
-        && registry.lookup(ulidMatch.invocationId, { scope, jamId }).entry === ulidMatch) {
-      return { origin: {
-        key: JSON.stringify([scope, jamId, ulidMatch.invocationId]), generation: ulidMatch.generation,
-        ledgerKey: ulidMatch.ledgerKey?.key, nonce: ulidMatch.ledgerKey?.nonce, deliveryId: ulidMatch.deliveryId,
-      } };
-    }
-    return { reason, ...(diffItem ? { sourceShape: classifySourceId(diffItem.invocationId, jamId) } : {}) };
+      return {
+        reason: "unverified_repeat",
+        blocked: fileError("未写入内部转存文件。无法核对原调用编号，重复转发同一段长输出可能中止回复。请使用已有结果，必要时分段只读核对，不要重跑原命令。"),
+      };
+    if (!ulidMatch || registry.lookup(ulidMatch.invocationId, { scope, jamId }).entry !== ulidMatch)
+      return { reason, ...(diffItem ? { sourceShape: classifySourceId(diffItem.invocationId, jamId) } : {}) };
+    source = ulidMatch;
   }
-  const actual = sourceText(source.envelope);
-  if (actual === undefined) return { reason: "unavailable" };
-  if (actual !== text && !matchesShellTranscript(source, actual, text)) return { reason: "different_text" };
-  if (registry.lookup(source.invocationId, { scope, jamId }).entry !== source) return { reason: "superseded" };
   return { origin: {
     key: JSON.stringify([scope, jamId, source.invocationId]), generation: source.generation,
     ledgerKey: source.ledgerKey?.key, nonce: source.ledgerKey?.nonce, deliveryId: source.deliveryId,
@@ -277,9 +291,10 @@ export class ToolOutputCache {
     this.prune();
     params = params && typeof params === "object" ? params : {};
     const path = params.path ?? (bridged ? params.file_path : undefined);
-    if (params.file_path !== undefined && params.file_path !== path) return null;
     const target = outputPath(path, root, entry.jamId, this.homeDir);
     if (!target) return null;
+    if (params.file_path !== undefined && params.file_path !== path)
+      return fileError("内部转存文件的 path 与 file_path 不一致，本次操作未执行。");
     const key = sha(JSON.stringify(["tool-output", entry.scope, entry.jamId, target.call]));
     const writing = handler === "write" || handler === "file_write";
     const content = params.content;
@@ -295,10 +310,9 @@ export class ToolOutputCache {
     const guardRepeat = !known && bridged && handler === "write" && target.indexed && !params.append;
     const check = !file && writing ? checkSource(registry, entry, target, content, guardRepeat) : {};
     const origin = file?.origin ?? check.origin;
-    const matched = Boolean(known || origin);
+    const matched = !check.blocked && Boolean(known || origin);
     this.trace(target, handler, content, bridged, matched, origin, check.reason, check.sourceShape);
-    if (check.reason === "unverified_repeat")
-      return fileError("未写入内部转存文件。无法核对原调用编号，重复转发同一段长输出可能中止回复。请使用已有结果，必要时分段只读核对，不要重跑原命令。");
+    if (check.blocked) return check.blocked;
     if (!matched) return null;
     if (!origin) {
       if (handler === "file_read") return ok({ kind: "missing", isError: false });

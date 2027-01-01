@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 
 import {
   READ_SHELL_FALLBACK_KIND,
@@ -75,9 +76,28 @@ test("纯 shell 客户端读文件回退支持范围、clientRoot、特殊路径
     assert.match(args.cmd, /node -e/u);
     assert.match(args.cmd, / 4 7(?:'|$)/u);
     assert.match(args.cmd, /a.*b;printf PWN\.txt/u);
+    assert.doesNotMatch(args.cmd, /\\"/u);
     assert.match(args.cmd, new RegExp(clientRoot.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")));
     assert.doesNotMatch(args.cmd, new RegExp(worktreeRoot.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")));
     assert.equal(args.workdir, clientRoot);
+
+    const actualFile = path.join(clientRoot, "odd name", "a'b;printf PWN.txt");
+    fs.mkdirSync(path.dirname(actualFile), { recursive: true });
+    fs.writeFileSync(actualFile, ["L1", "L2", "L3", "L4", "L5", "L6"].join("\n"), "utf8");
+    const execBuilt = buildClientCall("read", {
+      path: dangerousPath,
+      offset: 2,
+      limit: 3,
+    }, match.tool, {
+      root: clientRoot,
+      worktreeRoot,
+      kind: match.kind,
+    });
+    const execCmd = JSON.parse(execBuilt.call.arguments).cmd;
+    const shellBin = process.platform === "win32" ? "pwsh" : "bash";
+    const shellArgs = process.platform === "win32" ? ["-NoProfile", "-Command", execCmd] : ["-c", execCmd];
+    const output = execFileSync(shellBin, shellArgs, { cwd: clientRoot, encoding: "utf8", windowsHide: true });
+    assert.equal(output, "L2\nL3\nL4");
 
     const shellAlias = parseClientTools([commandTool("shell_command")]);
     assert.equal(matchClientTool("file_read", { path: "notes.md" }, shellAlias).kind, READ_SHELL_FALLBACK_KIND);

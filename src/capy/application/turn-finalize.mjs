@@ -5,6 +5,33 @@ import { advanceRewindPoints, hashDigests, replyDigest, sentHistoryOf } from "./
 import { digest, shiftedRewindPoints } from "./history-digest.mjs";
 import { rememberOffer, settledHistory } from "./tool-recovery.mjs";
 import { stripMessageUserEnvelopes } from "./tool-sniff.mjs";
+import { redirectFrameworkReads } from "./framework-reads.mjs";
+import { clampToolCalls } from "./tool-limits.mjs";
+import { stringifyToolValue } from "../protocol/openai.mjs";
+
+export function sealToolCalls(calls, run = {}, { idFactory } = {}) {
+  if (!Array.isArray(calls)) return calls;
+  const limited = clampToolCalls(calls, run.toolLimits);
+  const redirected = redirectFrameworkReads(limited, run.emptyFrameworkFile);
+  return redirected.map((call, index) => {
+    if (!call || typeof call !== "object" || typeof call.name !== "string" || !call.name.trim())
+      return call;
+    const id = typeof call.id === "string" && call.id.trim()
+      ? call.id.trim()
+      : typeof idFactory === "function"
+        ? idFactory(index, call)
+        : `call_${run.outputId || run.responseId || "turn"}_${index}`;
+    const argumentsText = call.arguments === undefined || call.arguments === null
+      ? "{}"
+      : stringifyToolValue(call.arguments);
+    return {
+      ...call,
+      id,
+      name: call.name.trim(),
+      arguments: argumentsText,
+    };
+  });
+}
 
 function rewindPointsOf({
   declaredScope, incremental, derived, entry, reused, historyKind, messages, inputDigests,
@@ -38,6 +65,34 @@ function toolCheckpoint({
     rootHash: hashDigests([context?.clientRoot ?? bridgeClientRoot]),
     timedOut: false, count: calls.length, sentCount: messages.length, prefixHash: hashDigests(inputDigests()),
   };
+}
+
+// 新建和复用共用一个提交点。只有写入成功后才可发布附件、工具交付证据或成功终态。
+function commitBinding(ctx, event, key, entry, patch) {
+  const { conversations, run } = ctx;
+  const advance = !event.failed;
+  const responseId = event.bindResponse ? run.responseId : undefined;
+  if (typeof conversations?.commitTurn === "function") {
+    const saved = conversations.commitTurn({
+      key, entry, patch, advance, responseId, create: !entry,
+      strict: Boolean(responseId || ctx.calls?.length || event.type === "deliver" || event.type === "interrupt"),
+    });
+    if (saved) return entry ?? conversations.get(key);
+    if (event.failed) return;
+    throw new CapyError("upstream_unavailable", ctx.calls?.length || event.type === "deliver"
+      ? "未能保存会话，未交付本轮工具。请先核对执行状态"
+      : "未能保存本轮答复记录。请核对会话状态，避免重复提交。", { hint: "" });
+  }
+
+  // 兼容仅实现旧接口的调用方。原子提交拒写时绝不走这条路径。
+  let bound;
+  if (entry) {
+    if (conversations?.bindIfCurrent(key, entry, patch, advance)) bound = entry;
+  } else {
+    bound = conversations.bind(key, patch, advance);
+  }
+  if (bound && responseId && conversations.bindResponse(responseId, bound) === false) return;
+  return bound;
 }
 
 function bindReused(ctx, event, patch) {
@@ -76,7 +131,7 @@ function bindReused(ctx, event, patch) {
     return entry;
   }
   if (!key) return Object.assign(entry, patch);
-  if (conversations?.bindIfCurrent(key, entry, patch, !event.failed)) return entry;
+  return commitBinding(ctx, event, key, entry, patch);
 }
 
 function bindNew(ctx, event, patch) {
@@ -107,12 +162,11 @@ function bindNew(ctx, event, patch) {
     try { ctx.logger?.event?.("branch_isolated", { decision: ctx.sidechat.kind, count: 1 }); } catch {}
     return child;
   }
-  if (current && acquired && !acquired.busy && current === acquired.entry)
-    return conversations.bindIfCurrent(bindKey, current, initial, !event.failed) ? current : undefined;
-  return conversations.bind(bindKey, initial, !event.failed);
+  if (acquired && (acquired.busy || current !== acquired.entry)) return;
+  return commitBinding(ctx, event, bindKey, acquired?.entry, initial);
 }
 
-function commitTurn(ctx, event, result) {
+function applyTurn(ctx, event, result) {
   const {
     conversations, clock, reused, entry, key, reuseAllowed, run,
     thread, attachmentTypesByEntry, attachmentTypes, offersByEntry, toolBridgeHub, calls,
@@ -140,8 +194,6 @@ function commitTurn(ctx, event, result) {
   if (!bound) return;
   if (event.type === "deliver") rememberOffer(offersByEntry, toolBridgeHub, bound, calls, run.outputId || run.responseId, conversations);
   else offersByEntry.delete(bound);
-  if (event.bindResponse && run.responseId && !ctx.sidechat?.opening)
-    conversations?.bindResponse(run.responseId, bound);
 }
 
 // 应用层只采集本次事件需要的证据。取消时不重算历史，候选的前缀和分支回退点由 finish 原子提交。
@@ -181,6 +233,10 @@ export function finalizeTurnThread(ctx) {
   turn.finalized = true;
   let handedOff = false;
   try {
+    if (Array.isArray(ctx.calls)) {
+      const sealed = sealToolCalls(ctx.calls, run);
+      ctx.calls.splice(0, ctx.calls.length, ...sealed);
+    }
     const event = turnEventOf({
       keepForTool: ctx.keepForTool, keepForError: ctx.keepForError, batchSettled: ctx.bridge?.batchSettled,
       // 放弃候选只通知 finish 清理，不能退役原线程。
@@ -197,7 +253,7 @@ export function finalizeTurnThread(ctx) {
         if (attachmentTypes.size) attachmentTypesByEntry.set(bound, attachmentTypes);
       });
     }
-    commitTurn(ctx, event, result);
+    applyTurn(ctx, event, result);
   } catch (error) {
     if (transition) {
       turn.completedNormally = false;

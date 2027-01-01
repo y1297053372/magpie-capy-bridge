@@ -11,11 +11,11 @@ import {
 import { declaredHistory } from "../src/capy/application/turn-history.mjs";
 import { encodeChatStream, parseChatRequest } from "../src/capy/protocol/openai.mjs";
 import { buildPrompt } from "../src/capy/domain/chat.mjs";
-import { compareBranch, createCommitProbe, observeSummary } from "./dsh-compaction-evidence.mjs";
-import { compactHeader, readPacket, sdkPacket } from "./dsh-compaction-inbox.mjs";
-import { createCompactionRelay } from "./dsh-compaction-relay.mjs";
-import { createReplayClient } from "./dsh-compaction-trial.mjs";
-import { replayTurns } from "./dsh-compaction-loop.mjs";
+import { compareBranch, createCommitProbe, observeSummary } from "./experiments/dsh-compaction/evidence.mjs";
+import { compactHeader, readPacket, sdkPacket } from "./experiments/dsh-compaction/inbox.mjs";
+import { createCompactionRelay } from "./experiments/dsh-compaction/relay.mjs";
+import { createReplayClient } from "./experiments/dsh-compaction/trial.mjs";
+import { replayTurns } from "./experiments/dsh-compaction/loop.mjs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 

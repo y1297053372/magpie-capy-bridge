@@ -8,11 +8,13 @@ import {
   askError, errorMessage, findPostSendCompaction, isAbort, isEmptyReplyError, isMissingThreadError, onceRelease, recordUsage,
 } from "./thread-ops.mjs";
 import { createNativeToolTracker, createToolBridgeLifecycle } from "./tool-session.mjs";
-import { finalizeTurnThread } from "./turn-finalize.mjs";
+import { finalizeTurnThread, sealToolCalls } from "./turn-finalize.mjs";
 import { HISTORY_RECOVERY_INSTRUCTION, HISTORY_RECOVERY_NOTICE } from "./turn-prompt.mjs";
 import { missingRecoveryThread } from "./turn-reuse.mjs";
 import { hashDigests } from "./conversation.mjs";
 import { promptMessages } from "./turn-projection.mjs";
+import { sniffToolStream } from "./tool-sniff.mjs";
+import { validateToolTrackCalls } from "./legacy-tool-envelope.mjs";
 
 function isAdsBlocked(error) {
   return isAdsNotLoadedError(error) || error?.detail === "ads_not_loaded" || error?.code === "ads_not_loaded"
@@ -313,6 +315,106 @@ function openBridge(ctx) {
   });
 }
 
+async function* withFirstEvent(first, iterator) {
+  try {
+    yield first;
+    for (;;) {
+      const step = await iterator.next();
+      if (step.done) return;
+      yield step.value;
+    }
+  } finally {
+    try { await iterator.return?.(undefined); } catch {}
+  }
+}
+
+function recoveryEnvelopeStart(text) {
+  const value = String(text ?? "").trimStart();
+  return value.startsWith("{") || /^```(?:json)?(?:\s|$)/iu.test(value);
+}
+
+function isRecoveryToolEnvelope(text) {
+  let candidate = String(text ?? "").trim();
+  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/iu.exec(candidate);
+  if (fenced) candidate = fenced[1].trim();
+  try {
+    const parsed = JSON.parse(candidate);
+    return Boolean(parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      && Array.isArray(parsed.tool_calls) && parsed.tool_calls.length > 0);
+  } catch {
+    return false;
+  }
+}
+
+async function* omitRecoveryToolEnvelope(events) {
+  let pending = "";
+  let buffered = [];
+  const flush = function* () {
+    yield* buffered;
+    buffered = [];
+    pending = "";
+  };
+  for await (const event of events) {
+    if (event?.type === "delta" && typeof event.text === "string") {
+      if (!pending && !recoveryEnvelopeStart(event.text)) {
+        yield event;
+        continue;
+      }
+      pending += event.text;
+      buffered.push(event);
+      if (isRecoveryToolEnvelope(pending)) {
+        pending = "";
+        buffered = [];
+      } else if (pending.length > 64 * 1024) {
+        yield* flush();
+      }
+      continue;
+    }
+    if (buffered.length) {
+      if (!isRecoveryToolEnvelope(pending)) yield* flush();
+      else {
+        pending = "";
+        buffered = [];
+      }
+    }
+    yield event;
+  }
+  if (buffered.length && !isRecoveryToolEnvelope(pending)) yield* flush();
+}
+
+// 旧信封必须在回合封存前进入工具交付边界。策略在 ChatUseCase 首次取流时写入 run，
+// 因此这里先取一个事件再决定是否装配嗅探器，主轨不会经过旧信封解析器。
+async function* legacyEnvelopeEvents(ctx, events) {
+  const iterator = events?.[Symbol.asyncIterator]?.();
+  if (!iterator) {
+    yield* events;
+    return;
+  }
+  const first = await iterator.next();
+  if (first.done) return;
+  const strategy = ctx.track.toolTrackStrategy;
+  const enabled = strategy?.mode === "legacy" && strategy.acceptTextEnvelope
+    && strategy.allowNewCalls && !ctx.run.recoveryTextOnly;
+  if (!enabled) {
+    if (ctx.run.recoveryTextOnly) {
+      yield* omitRecoveryToolEnvelope(withFirstEvent(first.value, iterator));
+      return;
+    }
+    try {
+      yield first.value;
+      for (;;) {
+        const step = await iterator.next();
+        if (step.done) return;
+        yield step.value;
+      }
+    } finally {
+      try { await iterator.return?.(undefined); } catch {}
+    }
+  }
+  // 统一在消费端校验并封存，拒绝的信封不能标记为成功交付。
+  yield* sniffToolStream(withFirstEvent(first.value, iterator), strategy.allowedNames);
+}
+
 function observeCompaction(ctx, event, source) {
   if (ctx.cloudCompaction) return;
   ctx.cloudCompaction = compactMetadata(event);
@@ -506,9 +608,10 @@ async function* deliverNativeAction(ctx, action) {
   const { bridge, turn, finalizeThread, nativeTools } = ctx;
   const interrupted = await bridge.interruptThread();
   if (action.call) {
+    const calls = sealToolCalls([action.call], ctx.run);
     turn.completedNormally = true;
-    finalizeThread(false, false, [action.call]);
-    yield { type: "tool", calls: [action.call] };
+    finalizeThread(false, false, calls);
+    yield { type: "tool", calls };
   } else {
     yield await failureEvent(ctx, nativeTools.limitError(action.guard, interrupted));
   }
@@ -569,7 +672,7 @@ async function* consumeRealtime(ctx, events) {
     const watchedEvents = useHeadless && typeof options.device?.peek === "function"
       ? chat.watchDeviceStall(events, session, { signal: ctx.readSignal })
       : events;
-    for await (const event of readWithKeepalive(ctx, watchedEvents)) {
+    for await (const event of legacyEnvelopeEvents(ctx, readWithKeepalive(ctx, watchedEvents))) {
       if (run.signal?.aborted)
         throw new DOMException("Aborted", "AbortError");
       const deliveryError = bridge.observeProgress(event.type);
@@ -588,6 +691,32 @@ async function* consumeRealtime(ctx, events) {
       }
       if (run.recoveryTextOnly && ["held_tool", "native_tool_fallback", "tool"].includes(event.type))
         throw new CapyError("invalid_request", "恢复首轮只允许文字答复，未交付工具。请先核实旧操作。");
+      if (event.type === "tool") {
+        nativeTools.clearFallbackTimers();
+        const strategy = track.toolTrackStrategy;
+        const error = strategy?.mode === "legacy"
+          ? validateToolTrackCalls(strategy, event.calls, { recoveryTextOnly: run.recoveryTextOnly })
+          : null;
+        if (error) {
+          yield await failureEvent(ctx, error);
+          return;
+        }
+        if (!Array.isArray(event.calls) || event.calls.length === 0) {
+          yield await failureEvent(ctx, new CapyError("upstream_error", "上游工具调用为空"));
+          return;
+        }
+        const calls = sealToolCalls(event.calls, run);
+        if (strategy?.mode === "legacy") {
+          // 嗅探器已提前关闭订阅。释放会话锁前中断仍在生成的原线程，续轮须先探测。
+          run.toolCallDetected = true;
+          if (!turn.interruptAttempted) await bridge.interruptThread();
+        }
+        turn.completedNormally = true;
+        bridge.finishBridge();
+        ctx.finalizeThread(false, false, calls);
+        yield { ...event, calls };
+        return;
+      }
       if (event.type === "held_tool") {
         const calls = toolBridgeHub?.callsForDelivery(thread.id, event.calls) ?? [];
         if (calls.length === 0)

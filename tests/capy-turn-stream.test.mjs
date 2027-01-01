@@ -5,7 +5,8 @@ import { CapyError } from "../src/capy/domain/errors.mjs";
 import { routeInvocation } from "../src/capy/adapters/capy/invocation-router.mjs";
 import { EventQueue } from "../src/capy/application/jam-session.mjs";
 import { ToolBridgeHub } from "../src/capy/application/tool-bridge.mjs";
-import { hashDigests, hashMessages, messageDigestsOf } from "../src/capy/application/conversation.mjs";
+import { hashDigests, messageDigestsOf } from "../src/capy/application/conversation.mjs";
+import { digest } from "../src/capy/application/history-digest.mjs";
 import { bridgeContextBlockReason, resolveToolTrackStrategy } from "../src/capy/application/legacy-tool-envelope.mjs";
 import { streamThreadTurn, withTurnLease } from "../src/capy/application/turn-stream.mjs";
 import { PromptToolBridge } from "../src/capy/application/tools.mjs";
@@ -46,7 +47,7 @@ for (const [mode, overrides] of [
     const expected = options.tools.instruction(tools, "required", false);
     assert.equal(track.nativeBridgePrimary, false);
     assert.equal(track.toolInstruction, expected);
-    assert.equal(track.toolHash, hashMessages([{ role: "system", content: expected }]));
+    assert.equal(track.toolHash, digest(`legacy-tool-instruction:v1\n${expected}`));
     assert.equal(track.toolHash, resolveToolTrackStrategy({ options, request }).toolHash);
     assert.match(track.promptInstruction, /opaque_probe[\s\S]*tool_calls/u);
     assert.match(track.nativeToolBlockReason, /JSON 信封/u);

@@ -226,10 +226,8 @@ export async function dispatchInvocation(deps, invocation, claim, target, emit) 
 
   const ctx = routerContext(deps, jamId, root);
   const immediate = machineRefusal(handler, ctx) ?? deps.invocations.toolOutput(claim.entry, handler, params, ctx.root);
-  if (immediate) {
-    complete(immediate);
-    return;
-  }
+  // 拒绝和已认领的内部转存都是终态，只有 null 允许执行机器工具。
+  if (immediate !== null) return complete(immediate);
   const result = await runMachineTool(handler, params, ctx);
   if (handler === "worktree_ensure" && result.status === "succeeded") {
     const created = result.result?.root;

@@ -13,13 +13,45 @@ function isRecord(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-// Capy Agent 接口没有采样参数；与其静默丢弃，不如把默认值视为无需处理、把非默认请求明确拒绝。
-function rejectNonDefault(record, name, defaultValue) {
-  if (record[name] === undefined || record[name] === null)
-    return;
-  const value = Number(record[name]);
-  if (!Number.isFinite(value) || value !== defaultValue) {
-    throw invalid(`Capy Agent 接口不支持自定义 ${name}（收到 ${String(record[name])}）；请去掉该参数或使用默认值 ${defaultValue}`);
+const SAMPLING_PARAMETERS = [
+  { name: "temperature", min: 0, max: 2, defaultValue: 1 },
+  { name: "top_p", min: 0, max: 1, defaultValue: 1 },
+  { name: "presence_penalty", min: -2, max: 2, defaultValue: 0, chatOnly: true },
+  { name: "frequency_penalty", min: -2, max: 2, defaultValue: 0, chatOnly: true },
+];
+const IGNORED_EVENT_INTERVAL_MS = 60_000;
+const lastIgnoredEvent = new WeakMap();
+
+// 上游无法调整采样。只对类型、范围均合法的非默认值应用兼容策略。
+function samplingOverrides(record, responses, strict) {
+  const overrides = [];
+  for (const spec of SAMPLING_PARAMETERS) {
+    const { name, min, max, defaultValue, chatOnly } = spec;
+    const value = record[name];
+    if ((responses && chatOnly) || value === undefined) continue;
+    if (!Number.isFinite(value) || value < min || value > max)
+      throw invalid(`${name} 必须是 [${min}, ${max}] 范围内的有限数字`);
+    if (value !== defaultValue) overrides.push(spec);
+  }
+  if (strict && overrides.length) {
+    const { name, defaultValue } = overrides[0];
+    throw invalid(`Capy Agent 接口不支持自定义 ${name}（收到 ${record[name]}）；请去掉该参数或使用默认值 ${defaultValue}`);
+  }
+  return overrides.map(spec => spec.name);
+}
+
+function reportIgnoredParameters(logger, route, parameters) {
+  if (!parameters.length || typeof logger?.event !== "function") return;
+  const last = lastIgnoredEvent.get(logger) ?? new Map();
+  lastIgnoredEvent.set(logger, last);
+  const now = Date.now();
+  for (const parameter of parameters) {
+    const key = route + "/" + parameter;
+    if (last.get(key) > now - IGNORED_EVENT_INTERVAL_MS) continue;
+    last.set(key, now);
+    try {
+      logger.event("unsupported_parameter_ignored", { route, parameter, policy: "compat" });
+    } catch {} // 诊断失败不能影响已通过校验的请求。
   }
 }
 
@@ -34,35 +66,31 @@ function normalizeMaxTokens(value, label) {
 // - max_tokens / max_completion_tokens（Responses 为 max_output_tokens）：本地近似输出上限
 // - stop：本地文本停止序列
 // - response_format（Responses 为 text.format）：转成提示词约束（json_object / json_schema）
-// - n / logprobs / top_logprobs / logit_bias / seed / 非默认采样参数：明确 400 拒绝
-// - temperature/top_p/penalties 默认值、user：接受为无操作
+// - n > 1 / logprobs / top_logprobs / logit_bias / seed：明确 400 拒绝
+// - temperature/top_p/penalties：兼容模式记录忽略项，严格模式拒绝非默认值
 export function parseResponseOptions(body, options = {}) {
   const responses = options.responses === true;
   const record = isRecord(body) ? body : {};
   const result = { maxOutputTokens: undefined, stopSequences: [], responseFormat: undefined };
 
-  if (!responses && record.n !== undefined && record.n !== null) {
+  if (record.n !== undefined && record.n !== null) {
     const n = Number(record.n);
     if (!Number.isInteger(n) || n < 1)
       throw invalid("n 必须是正整数");
     if (n !== 1)
       throw invalid(`本插件只支持 n=1（收到 n=${n}）；Capy Agent 一次只返回一个回复`);
   }
-  if (!responses && record.logprobs !== undefined && record.logprobs !== null && record.logprobs !== false)
+  if (record.logprobs !== undefined && record.logprobs !== null && record.logprobs !== false)
     throw invalid("Capy Agent 接口不支持 logprobs/top_logprobs");
-  if (!responses && record.top_logprobs !== undefined && record.top_logprobs !== null)
+  if (record.top_logprobs !== undefined && record.top_logprobs !== null)
     throw invalid("Capy Agent 接口不支持 logprobs/top_logprobs");
-  if (!responses && isRecord(record.logit_bias) && Object.keys(record.logit_bias).length > 0)
+  if (record.logit_bias != null && (!isRecord(record.logit_bias) || Object.keys(record.logit_bias).length > 0))
     throw invalid("Capy Agent 接口不支持 logit_bias");
-  if (!responses && record.seed !== undefined && record.seed !== null)
+  if (record.seed !== undefined && record.seed !== null)
     throw invalid("Capy Agent 接口不支持 seed");
 
-  rejectNonDefault(record, "temperature", 1);
-  rejectNonDefault(record, "top_p", 1);
-  if (!responses) {
-    rejectNonDefault(record, "presence_penalty", 0);
-    rejectNonDefault(record, "frequency_penalty", 0);
-  }
+  const strict = options.strictParams === true || process.env.MAGPIE_CAPY_STRICT_PARAMS === "1";
+  result.ignoredParameters = samplingOverrides(record, responses, strict);
 
   const maxKey = responses ? "max_output_tokens" : record.max_completion_tokens != null ? "max_completion_tokens" : "max_tokens";
   if (record[maxKey] != null)
@@ -112,6 +140,7 @@ export function parseResponseOptions(body, options = {}) {
       throw invalid(`不支持的 response_format.type: ${type || "(空)"}`);
     }
   }
+  reportIgnoredParameters(options.logger, responses ? "responses" : "chat", result.ignoredParameters);
   return result;
 }
 

@@ -1,67 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
-import { isDeepStrictEqual as same } from "node:util";
 import { openSqliteDatabase } from "../platform/sqlite-adapter.mjs";
 import { FileConversationStore } from "./conversation-store.mjs";
+import { VERSION, indexBy, matchesSnapshot, reconcileSnapshot, validSnapshot } from "./snapshot-reconciler.mjs";
 
-const VERSION = 1;
 const SELECT_ROWS = `
   SELECT a.account_key, a.version, r.kind, r.row_key, r.payload
   FROM conversation_accounts AS a
   LEFT JOIN conversation_rows AS r ON r.account_key = a.account_key`;
-
-function indexBy(rows, key) {
-  const result = new Map();
-  for (const row of rows) {
-    const id = row?.[key];
-    if (!id || typeof id !== "string" || result.has(id)) throw new Error("invalid snapshot");
-    result.set(id, row);
-  }
-  return result;
-}
-
-// 与 FileConversationStore 的私有 reconcile 保持相同的三方合并规则。
-// 额外记录本地增删改，未改变的行即使已被其他实例删除也不会写回。
-function reconcile(base, next, disk, guard, max) {
-  const changes = [];
-  function mergeRows(kind, key, old, current, check) {
-    const local = indexBy(next[kind], key);
-    const result = new Map(current);
-    for (const id of new Set([...old.keys(), ...local.keys()])) {
-      const prev = old.get(id);
-      const row = local.get(id);
-      if (same(row, prev)) continue;
-      if (!same(prev, current.get(id))) throw new Error("snapshot conflict");
-      check(prev, row);
-      if (row) result.set(id, row);
-      else result.delete(id);
-      changes.push({ kind, id, row });
-    }
-    return result;
-  }
-
-  const loaded = indexBy(base.entries, "key");
-  const current = indexBy(disk.entries, "key");
-  const checkEntry = key => {
-    if (key && !same(loaded.get(key), current.get(key))) throw new Error("stale mapping");
-  };
-  checkEntry(guard);
-  const entries = mergeRows("entries", "key", loaded, current, (prev, row) => {
-    if (prev && (prev.jamId !== row?.jamId || prev.generation !== row?.generation)) {
-      const refs = snapshot => snapshot.responses.filter(r => r.entryKey === prev.key);
-      if (!same(refs(base), refs(disk))) throw new Error("references changed");
-    }
-  });
-  const responses = mergeRows("responses", "responseId", indexBy(base.responses, "responseId"),
-    indexBy(disk.responses, "responseId"), (prev, row) => {
-      checkEntry(prev?.entryKey);
-      checkEntry(row?.entryKey);
-    });
-  if (entries.size > max || responses.size > max) throw new Error("snapshot capacity");
-  for (const ref of responses.values())
-    if (!entries.has(ref.entryKey)) throw new Error("unbound response");
-  return changes;
-}
 
 function decode(rows) {
   const { account_key: accountKey, version } = rows[0];
@@ -166,8 +112,7 @@ export class SqliteConversationStore {
       try {
         const file = path.join(this.dir, name);
         const doc = JSON.parse(fs.readFileSync(file, "utf8"));
-        if (doc?.version !== VERSION || typeof doc.accountKey !== "string" || !doc.accountKey.trim()
-          || !Array.isArray(doc.entries) || !Array.isArray(doc.responses) || file !== this.#legacy.fileOf(doc.accountKey))
+        if (!validSnapshot(doc) || file !== this.#legacy.fileOf(doc.accountKey))
           continue;
         this.#import(doc);
       } catch {
@@ -213,16 +158,11 @@ export class SqliteConversationStore {
     }
   }
 
-  matches(accountKey, baseline, key, family, scope = key) {
+  matches(accountKey, baseline, key, family, scope) {
     if (!this.dir) return true;
     try {
       const current = this.readAccount(accountKey).entries;
-      const pick = rows => rows.find(row => row.key === key);
-      if (!same(pick(baseline), pick(current))) return false;
-      if (!family) return true;
-      const forks = rows => rows.filter(row => row.key === scope || row.forkOf === family)
-        .sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
-      return same(forks(baseline), forks(current));
+      return matchesSnapshot(baseline, current, key, family, scope);
     } catch {
       return false;
     }
@@ -238,7 +178,8 @@ export class SqliteConversationStore {
           disk = this.#legacy.readAccount(accountKey);
           this.#insert(accountKey, disk);
         }
-        this.#apply(accountKey, reconcile(base, next, disk, guard, max));
+        const { changes } = reconcileSnapshot(base, next, disk, guard, max);
+        this.#apply(accountKey, changes);
       });
     } catch {
       throw new Error("会话快照已变化或不可用，本次未保存");

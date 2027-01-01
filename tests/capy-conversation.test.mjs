@@ -2170,16 +2170,19 @@ test("ChatUseCase：工具调用提前关闭流后仍保留线程映射，下一
     },
   };
   const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
-  const { chat } = makeChat({ app, realtime: toolRealtime, conversations });
+  const { chat, publicApi } = makeChat({ app, realtime: toolRealtime, conversations });
   const run = { modelId: "m", conversation: { sessionId: "s1" } };
   const events = chat.stream(session, {
     model: "m",
     messages: [{ role: "user", content: "weather?" }],
     tools: [{ type: "function", function: { name: "weather", parameters: { type: "object" } } }],
   }, run);
-  const sniffed = await sniffToolPrefix(events, ["weather"], undefined, () => { run.toolCallDetected = true; });
+  const sniffed = await sniffToolPrefix(events, ["weather"]);
   assert.equal(sniffed.kind, "tool");
-  assert.equal(sniffed.calls[0].name, "weather");
+  assert.deepEqual(sniffed.calls, [{ id: "call_turn_0", name: "weather", arguments: JSON.stringify({ city: "x" }) }]);
+  assert.equal(run.toolCallDetected, true);
+  assert.equal(publicApi.calls, 0);
+  const [call] = sniffed.calls;
   const key = conversationKeyOf({
     accountKey: "user_1@org_1",
     orgId: "org_1",
@@ -2202,15 +2205,15 @@ test("ChatUseCase：工具调用提前关闭流后仍保留线程映射，下一
     model: "m",
     messages: [
       { role: "user", content: "weather?" },
-      { role: "assistant", content: "", toolCalls: [{ id: "call_1", name: "weather", arguments: "{\"city\":\"x\"}" }] },
-      { role: "tool", toolCallId: "call_1", name: "weather", content: "晴" },
+      { role: "assistant", content: "", toolCalls: sniffed.calls },
+      { role: "tool", toolCallId: call.id, name: call.name, content: "晴" },
     ],
     tools: [{ type: "function", function: { name: "weather", parameters: { type: "object" } } }],
   }, { modelId: "m", conversation: { sessionId: "s1" } }));
   assert.equal(calls.create.length, 1);
   assert.equal(calls.send.length, 1);
   assert.equal(calls.send[0].jamId, "jam_1");
-  assert.ok(calls.send[0].input.text.includes("[tool 结果] tool_call_id=call_1：晴"));
+  assert.ok(calls.send[0].input.text.includes(`[tool 结果] tool_call_id=${call.id}：晴`));
 });
 
 test("ChatUseCase：从带工具切到无工具时新建线程，避免沿用旧工具提示", async () => {

@@ -4,6 +4,7 @@ import { toolImagesByCall } from "./attachments.mjs";
 import { isPassiveUser } from "./turn-projection.mjs";
 import { forcedToolName, isBridgeableHandler, nativeToolCode, rewriteCapyTools } from "./tool-bridge.mjs";
 import { matchesSettledBatch, pendingBelongsTo, subscriptionFailureReason } from "./tool-recovery.mjs";
+import { sealToolCalls } from "./turn-finalize.mjs";
 
 const RESULT_PROGRESS = new Set(["delta", "final", "reasoning", "held_tool", "native_tool", "done", "failed", "error", "compact"]);
 
@@ -125,10 +126,11 @@ export function createToolBridgeLifecycle({
       hub.closeSession(jamId, session);
       session = null;
     }
-    finalizeThread(true, false, calls);
+    const sealedCalls = sealToolCalls(calls, run);
+    finalizeThread(true, false, sealedCalls);
     const context = hub.contextOf(jamId);
-    if (context) context.offeredCallIds = new Set(calls.map(call => call.id));
-    for (const call of calls) {
+    if (context) context.offeredCallIds = new Set(sealedCalls.map(call => call.id));
+    for (const call of sealedCalls) {
       const pending = context?.pending.get(call.id);
       if (pending) {
         pending.offered = true;
@@ -138,7 +140,7 @@ export function createToolBridgeLifecycle({
     }
     heldToolEmitted = true;
     turn.completedNormally = true;
-    yield { type: "tool", calls };
+    yield { type: "tool", calls: sealedCalls };
   }
 
   async function interruptThread() {
@@ -184,9 +186,9 @@ export function createToolBridgeLifecycle({
   };
 }
 
-function settleMatchedResults(hub, jamId, requestNo, matchedToolResults, deltaMessages, delivery) {
+export function settleMatchedResults(hub, jamId, requestNo, matchedToolResults, deltaMessages, delivery) {
   const newUserText = deltaMessages
-    .filter((message) => message.role === "user" && !isPassiveUser(message))
+    .filter((message, index) => message.role === "user" && !isPassiveUser(message, index, deltaMessages))
     .map((message) => textOfContent(message.content).trim())
     .filter(Boolean)
     .join("\n\n");

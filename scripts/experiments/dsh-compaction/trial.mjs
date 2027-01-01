@@ -1,16 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { FileConversationStore } from "../src/capy/adapters/capy/conversation-store.mjs";
-import { ChatUseCase } from "../src/capy/application/chat.mjs";
-import { hashDigests, messageDigestsOf, replyDigest } from "../src/capy/application/conversation.mjs";
-import { threadStateOf } from "../src/capy/application/thread-state.mjs";
-import { beginThreadTransition } from "../src/capy/application/thread-transition.mjs";
-import { parseClientTools, ToolBridgeHub } from "../src/capy/application/tool-bridge.mjs";
-import { PromptToolBridge } from "../src/capy/application/tools.mjs";
-import { buildPrompt } from "../src/capy/domain/chat.mjs";
-import { compareBranch, previousTurn } from "./dsh-compaction-evidence.mjs";
-import { recordCheckpoint, recordFollowUp, verifiedHistory } from "./dsh-compaction-history.mjs";
+import { FileConversationStore } from "../../../src/capy/adapters/capy/conversation-store.mjs";
+import { ChatUseCase } from "../../../src/capy/application/chat.mjs";
+import { hashDigests, messageDigestsOf, replyDigest } from "../../../src/capy/application/conversation.mjs";
+import { threadStateOf } from "../../../src/capy/application/thread-state.mjs";
+import { beginThreadTransition } from "../../../src/capy/application/thread-transition.mjs";
+import { parseClientTools, ToolBridgeHub } from "../../../src/capy/application/tool-bridge.mjs";
+import { PromptToolBridge } from "../../../src/capy/application/tools.mjs";
+import { buildPrompt } from "../../../src/capy/domain/chat.mjs";
+import { compareBranch, previousTurn } from "./evidence.mjs";
+import { recordCheckpoint, recordFollowUp, verifiedHistory } from "./history.mjs";
 
 // 仅供受控的离线回放。原轮与下轮使用相同的角色标签和新问题，超限时两边都不裁剪。
 const promptOf = messages => buildPrompt(messages, { allowTruncation: false, nonce: "offline-check" });

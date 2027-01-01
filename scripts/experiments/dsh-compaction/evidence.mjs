@@ -1,7 +1,7 @@
 import { isDeepStrictEqual as same } from "node:util";
-import { hashDigests, hashMessages, messageDigestsOf, replyDigest } from "../src/capy/application/conversation.mjs";
-import { declaredHistory } from "../src/capy/application/turn-history.mjs";
-import { textOfContent } from "../src/capy/domain/chat.mjs";
+import { hashDigests, hashMessages, messageDigestsOf, replyDigest } from "../../../src/capy/application/conversation.mjs";
+import { declaredHistory } from "../../../src/capy/application/turn-history.mjs";
+import { textOfContent } from "../../../src/capy/domain/chat.mjs";
 
 // 仅供离线回放。在 DSH 的 llm/stream 边界观察一次摘要调用，不从 HTTP 头或正文构造提交证明。
 // 每次只接受纯文本、无省略的直接替换。返回计数或失败分类，不返回会话数据。

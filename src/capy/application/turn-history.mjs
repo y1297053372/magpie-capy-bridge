@@ -2,7 +2,7 @@ import {
   ambiguousHistoryChange, findPrefixMismatch, hashDigests, memoryPrefix, replyDigest, rewindPointOf,
 } from "./conversation.mjs";
 import { verifiedPoints } from "./history-digest.mjs";
-import { inspectMessage, isRuntimeMemory } from "./turn-projection.mjs";
+import { inspectMessage, isPassiveUser, isRuntimeMemory, isUserPrompt } from "./turn-projection.mjs";
 import { hasValidCompactionTail, isCompactionSummaryMessage } from "./compaction-detect.mjs";
 export { isSnapshotOnly, isTurnUpdate } from "./turn-projection.mjs";
 
@@ -46,11 +46,9 @@ export function declaredHistory(messages, digests, canReconcile, hasToolReturn =
       const m = messages[i];
       if (m.toolCallId || m.toolCalls?.length) return;
       if (digests[i] === "system") continue;
-      if (m.role !== "user" || isCompactionSummaryMessage(m)) return;
-      const view = inspectMessage(m);
-      if (view.kind === "tool_image_echo") return;
-      if (view.kind !== "core" || view.snapshotOnly) continue;
-      if (question !== undefined) return;
+      // 仅跳过独立更新。摘要与工具图片仍是边界，不能把「摘要 + 问题」判成新会话。
+      if (m.role === "user" && ["snapshot", "turn_update", "clock_reminder"].includes(inspectMessage(m).kind)) continue;
+      if (question !== undefined || !isUserPrompt(m)) return;
       question = i;
     }
     return question;
@@ -58,10 +56,7 @@ export function declaredHistory(messages, digests, canReconcile, hasToolReturn =
 
   const onlyUsers = positions.every(i => messages[i].role === "user");
   const firstTurn = !hasToolReturn && onlyUsers && questionAtTail(0) !== undefined;
-  const onlySnapshots = onlyUsers && positions.every(i => {
-    const view = inspectMessage(messages[i]);
-    return view.kind !== "core" || view.snapshotOnly;
-  });
+  const onlySnapshots = onlyUsers && positions.every(i => isPassiveUser(messages[i]));
   function previousPrefix(entry, mismatch) {
     return (messages.length < entry.sentCount && mismatch?.role === "length")
       || ((firstTurn || messages.length < entry.sentCount) && entry.previousPrefixHash === hashDigests(digests));
@@ -137,7 +132,7 @@ export function declaredHistory(messages, digests, canReconcile, hasToolReturn =
         if (memory !== undefined) return { reason: "memory_tail" };
         memory = index;
       } else if (!projected.reminder && projected.kind !== "snapshot") {
-        if (question !== undefined || projected.snapshotOnly) return { reason: "memory_tail" };
+        if (question !== undefined || !isUserPrompt(message)) return { reason: "memory_tail" };
         question = index;
         continue;
       }
@@ -172,14 +167,14 @@ export function declaredHistory(messages, digests, canReconcile, hasToolReturn =
     }
     const length = messages.length - start;
     if (length < 1 || length > MAX_TAIL) return { reason: "tail_limit" };
-    const tail = messages.slice(start).map(inspectMessage);
-    if (tail.every(item => item.turnUpdate || item.kind === "snapshot")) return { reason: "snapshot_only" };
+    const tail = messages.slice(start);
+    if (!tail.some(isUserPrompt)) return { reason: "snapshot_only" };
     if (!ambiguousHistoryChange(entry, messages, digests, start)) return { kind: "reconciled", start, length };
     if (point) {
-      if (tail[0].turnUpdate) return { reason: "no_question" };
+      if (!isUserPrompt(tail[0])) return { reason: "no_question" };
       return { kind: "rewind", point, question: digests[start] };
     }
-    if (boundary && tail.some(item => item.memory)) return { reason: boundary.reason };
+    if (boundary && tail.some(isRuntimeMemory)) return { reason: boundary.reason };
     return { reason: verifiedPoints(entry)?.length ? "rewind_mismatch" : "no_rewind_points" };
   }
   // 问题可能排在更新之后。重复请求不能触发普通模式下的“只重发最后一条”。

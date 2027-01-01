@@ -1,15 +1,15 @@
 import { fork } from "node:child_process";
 import { isDeepStrictEqual as same } from "node:util";
-import { textOfContent } from "../src/capy/domain/chat.mjs";
-import { createCommitProbe, sameProjection } from "./dsh-compaction-evidence.mjs";
-import { captureSurface } from "./dsh-compaction-history.mjs";
-import { readPacket } from "./dsh-compaction-inbox.mjs";
-import { runShortCandidate, waitForModel } from "./dsh-compaction-trial.mjs";
-import { prepareResumption } from "./dsh-compaction-resume.mjs";
+import { textOfContent } from "../../../src/capy/domain/chat.mjs";
+import { createCommitProbe, sameProjection } from "./evidence.mjs";
+import { captureSurface } from "./history.mjs";
+import { readPacket } from "./inbox.mjs";
+import { runShortCandidate, waitForModel } from "./trial.mjs";
+import { prepareResumption } from "./resume.mjs";
 
 // 合成适配器独占子进程和 IPC，编号只用于本通道内的应答配对。失联后不重连或重放。
 function channel(timeoutMs) {
-  const child = fork(new URL("./dsh-compaction-inbox.mjs", import.meta.url), [], {
+  const child = fork(new URL("./inbox.mjs", import.meta.url), [], {
     execArgv: [], windowsHide: true, stdio: ["ignore", "ignore", "ignore", "ipc"],
     env: { MAGPIE_CAPY_STATE_DIR: process.env.MAGPIE_CAPY_STATE_DIR ?? "" },
   });

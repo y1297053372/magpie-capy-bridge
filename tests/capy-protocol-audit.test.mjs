@@ -475,13 +475,17 @@ for (const [key, responses] of [["max_tokens", false], ["max_completion_tokens",
   });
 }
 
-test("默认采样参数通过，非默认参数及非法 stop 明确拒绝，忽略空停止串", () => {
+test("严格模式拒绝非默认采样参数，兼容模式仍拒绝非法 stop 并忽略空停止串", () => {
   for (const responses of [false, true]) {
-    for (const body of [{ temperature: 0 }, { top_p: 0.9 }])
-      assert.throws(() => parseResponseOptions(body, { responses }), invalid);
+    for (const body of [{ temperature: 0 }, { top_p: 0.9 }]) {
+      assert.deepEqual(parseResponseOptions(body, { responses }).ignoredParameters, Object.keys(body));
+      assert.throws(() => parseResponseOptions(body, { responses, strictParams: true }), invalid400);
+    }
     assert.doesNotThrow(() => parseResponseOptions({ temperature: 1, top_p: 1 }, { responses }));
   }
-  for (const options of [{ n: 0 }, { n: 2 }, { seed: 0 }, { frequency_penalty: 1 }, { presence_penalty: 1 },
+  for (const options of [{ frequency_penalty: 1 }, { presence_penalty: 1 }])
+    assert.throws(() => parseResponseOptions(options, { strictParams: true }), invalid400);
+  for (const options of [{ n: 0 }, { n: 2 }, { seed: 0 },
     { stop: 0 }, { stop: ["stop", null] }, { stop: [["stop"]] }])
     assert.throws(() => parseResponseOptions(options), invalid);
   assert.deepEqual(parseResponseOptions({ n: 1, stop: ["", "end", "停止"] }).stopSequences, ["end", "停止"]);

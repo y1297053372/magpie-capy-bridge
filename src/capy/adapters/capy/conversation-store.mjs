@@ -4,8 +4,8 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual as same } from "node:util";
 import { StateFileLock } from "../platform/state-file-lock.mjs";
+import { VERSION, matchesSnapshot, reconcileSnapshot, validSnapshot } from "./snapshot-reconciler.mjs";
 
-const VERSION = 1;
 const PREFIX = "threads-";
 const SUFFIX = ".json";
 const REPLACE_DELAYS_MS = [1, 2, 4, 8, 16];
@@ -61,63 +61,6 @@ function safeName(accountKey) {
 
 function shortHash(value) {
   return createHash("sha256").update(String(value ?? "")).digest("hex").slice(0, 8);
-}
-
-function validSnapshot(doc) {
-  return doc?.version === VERSION && typeof doc.accountKey === "string" && !!doc.accountKey.trim()
-    && Array.isArray(doc.entries) && Array.isArray(doc.responses);
-}
-
-function indexBy(rows, key) {
-  const map = new Map();
-  for (const row of rows) {
-    const id = row?.[key];
-    if (!id || typeof id !== "string" || map.has(id)) throw new Error("invalid snapshot");
-    map.set(id, row);
-  }
-  return map;
-}
-
-// 比较本实例上次读写的版本与本次提交。仅将本机修改应用到锁内重读的快照。
-// 从未修改的旧行不能复活。响应引用还必须核对其目标会话，避免指向后来同键的线程。
-function mergeRows(before, next, disk, key, check = () => {}) {
-  const old = indexBy(before, key);
-  const local = indexBy(next, key);
-  const result = new Map(disk);
-  for (const id of new Set([...old.keys(), ...local.keys()])) {
-    const prev = old.get(id);
-    const row = local.get(id);
-    if (same(row, prev)) continue;
-    if (!same(prev, disk.get(id))) throw new Error("snapshot conflict");
-    check(prev, row);
-    if (row) result.set(id, row);
-    else result.delete(id);
-  }
-  return result;
-}
-
-function reconcile(base, next, disk, guard, max) {
-  const loaded = indexBy(base.entries, "key");
-  const current = indexBy(disk.entries, "key");
-  const checkEntry = key => {
-    if (key && !same(loaded.get(key), current.get(key))) throw new Error("stale mapping");
-  };
-  checkEntry(guard);
-  const entries = mergeRows(base.entries, next.entries, current, "key", (prev, row) => {
-    if (prev && (prev.jamId !== row?.jamId || prev.generation !== row?.generation)) {
-      const refs = snapshot => snapshot.responses.filter(r => r.entryKey === prev.key);
-      if (!same(refs(base), refs(disk))) throw new Error("references changed");
-    }
-  });
-  const responses = mergeRows(base.responses, next.responses, indexBy(disk.responses, "responseId"),
-    "responseId", (prev, row) => {
-      checkEntry(prev?.entryKey);
-      checkEntry(row?.entryKey);
-    });
-  if (entries.size > max || responses.size > max) throw new Error("snapshot capacity");
-  for (const ref of responses.values())
-    if (!entries.has(ref.entryKey)) throw new Error("unbound response");
-  return { entries: [...entries.values()], responses: [...responses.values()] };
 }
 
 export class FileConversationStore {
@@ -188,16 +131,11 @@ export class FileConversationStore {
     return doc;
   }
 
-  matches(accountKey, baseline, key, family, scope = key) {
+  matches(accountKey, baseline, key, family, scope) {
     if (!this.dir) return true;
     try {
       const current = this.readAccount(accountKey).entries;
-      const pick = rows => rows.find(row => row.key === key);
-      if (!same(pick(baseline), pick(current))) return false;
-      if (!family) return true;
-      const forks = rows => rows.filter(row => row.key === scope || row.forkOf === family)
-        .sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
-      return same(forks(baseline), forks(current));
+      return matchesSnapshot(baseline, current, key, family, scope);
     } catch {
       return false;
     }
@@ -214,7 +152,7 @@ export class FileConversationStore {
     let staged = false;
     try {
       const disk = this.readAccount(accountKey);
-      const merged = reconcile(base, next, disk, guard, max);
+      const { snapshot: merged } = reconcileSnapshot(base, next, disk, guard, max);
       if (!merged.entries.length && !merged.responses.length) {
         if (!lock.owns(owner)) throw new Error("lost lock");
         if (fs.existsSync(file)) snapshotIO("unlinkSync", file);

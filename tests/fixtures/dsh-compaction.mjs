@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { createCommitProbe, observeSummary } from "../../scripts/dsh-compaction-evidence.mjs";
-import { compactHeader, readPacket } from "../../scripts/dsh-compaction-inbox.mjs";
+import { createCommitProbe, observeSummary } from "../../scripts/experiments/dsh-compaction/evidence.mjs";
+import { compactHeader, readPacket } from "../../scripts/experiments/dsh-compaction/inbox.mjs";
 import {
   ConversationRegistry, hashDigests, hashMessages, messageDigestsOf, replyDigest, sentHistoryOf,
 } from "../../src/capy/application/conversation.mjs";

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { observeTurn } from "./dsh-compaction-turns.mjs";
+import { observeTurn } from "./turns.mjs";
 
 // 仅在离线脚本中挂载本机 AgentLoop 和重试插件。会话、投影存储、系统提示及模型由夹具提供。
 export async function replayTurns({ load, session, events, target, contextWindow, stream, compact, scenario, ask }) {

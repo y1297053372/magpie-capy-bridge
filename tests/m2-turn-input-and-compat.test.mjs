@@ -1,0 +1,320 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { parseRequestSessionIdentity } from "../src/capy/adapters/compat/client-identity.mjs";
+import {
+  classifySyntheticToolResult, isBackgroundNoticeMessage, isCompactionSummaryHead,
+} from "../src/capy/adapters/compat/client-messages.mjs";
+import { collectAttachments, isToolImageEcho, toolImagesByCall } from "../src/capy/application/attachments.mjs";
+import { settleMatchedResults } from "../src/capy/application/tool-session.mjs";
+import { buildTurnInput, promptMessages } from "../src/capy/application/turn-projection.mjs";
+import { decideTurn, hasPassiveOnlyTail } from "../src/capy/application/turn-decision.mjs";
+import { createGatewayFetch } from "../src/capy/adapters/host/http-gateway.mjs";
+import { parseChatRequest } from "../src/capy/protocol/openai.mjs";
+import { parseResponsesRequest } from "../src/capy/protocol/responses.mjs";
+
+const imageUrl = "data:image/png;base64,AA==";
+const imagePart = type => ({ type, url: imageUrl });
+const marker = { type: "text", text: "Attached image(s) from tool result:" };
+
+test("F5 标准工具结果图片按 toolCallId 关联，普通附件收集跳过它们", async () => {
+  const responses = parseResponsesRequest({
+    model: "m",
+    input: [
+      { type: "function_call", call_id: "resp-call", name: "read_image", arguments: "{}" },
+      { type: "function_call_output", call_id: "resp-call", output: [{ type: "input_image", image_url: imageUrl }] },
+    ],
+  });
+  const chat = parseChatRequest({
+    model: "m",
+    messages: [
+      { role: "assistant", content: "", tool_calls: [{ id: "chat-call", function: { name: "read_image", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "chat-call", content: [{ type: "image_url", image_url: imageUrl }] },
+    ],
+  });
+  for (const [messages, id] of [[responses.messages, "resp-call"], [chat.messages, "chat-call"]]) {
+    assert.deepEqual(toolImagesByCall(messages).get(id), [{ mediaType: "image/png", data: "AA==" }]);
+    const prepared = await collectAttachments(messages, { defer: true });
+    assert.deepEqual(prepared.attachments, []);
+    assert.ok(prepared.messages.some(message => message.role === "tool" && Array.isArray(message.content)
+      && message.content.some(part => part.type === "image_url")));
+  }
+});
+
+test("F5 settleMatchedResults 将直接工具图片写入图片工具结果，邻接两种兼容结构仍可用", async () => {
+  const calls = [];
+  const pending = { callId: "direct", image: true, settled: false };
+  const context = { pending: new Map([[pending.callId, pending]]) };
+  const hub = {
+    findByCallId: id => id === pending.callId ? pending : undefined,
+    contextOf: () => context,
+    delivery() {},
+    settle(_jam, id, value) {
+      calls.push([id, value]);
+      pending.settled = true;
+      return true;
+    },
+  };
+  const result = { role: "tool", toolCallId: "direct", content: [imagePart("image_url")] };
+  const settled = settleMatchedResults(hub, "jam", 1, [result], [result]);
+  assert.deepEqual([...settled.settled], ["direct"]);
+  assert.deepEqual(calls[0][1].images, [{ mediaType: "image/png", data: "AA==" }]);
+
+  const echo = { role: "user", content: [marker, imagePart("input_image")] };
+  const pure = { role: "user", content: [imagePart("image")] };
+  assert.equal(isToolImageEcho(echo), true);
+  assert.deepEqual(toolImagesByCall([{ role: "tool", toolCallId: "echo", content: "ok" }, echo]).get("echo"), [
+    { mediaType: "image/png", data: "AA==" },
+  ]);
+  assert.deepEqual(toolImagesByCall([{ role: "tool", toolCallId: "pure", content: "ok" }, pure]).get("pure"), [
+    { mediaType: "image/png", data: "AA==" },
+  ]);
+  const prepared = await collectAttachments([{ role: "tool", toolCallId: "pure", content: "ok" }, pure], { defer: true });
+  assert.deepEqual(prepared.attachments, []);
+});
+
+test("F6 Chat 与 Responses 共用会话优先级，prompt_cache_key 单独出现不授权增量", () => {
+  const body = {
+    model: "m",
+    messages: [{ role: "user", content: "hello" }],
+    input: "hello",
+    conversation: "conversation-explicit",
+    conversation_id: "top-conversation",
+    session_id: "top-session",
+    metadata: { session_id: "metadata-session" },
+    prompt_cache_key: "cache-hint",
+  };
+  const chat = parseChatRequest(body);
+  const responses = parseResponsesRequest(body);
+  assert.equal(chat.conversationId, "conversation-explicit");
+  assert.equal(responses.conversationId, "conversation-explicit");
+  assert.deepEqual(parseRequestSessionIdentity(body), {
+    conversation: "conversation-explicit",
+    sessionId: "top-conversation",
+    cacheHint: "cache-hint",
+    conversationId: "conversation-explicit",
+    explicit: true,
+  });
+  const cacheOnly = parseRequestSessionIdentity({ prompt_cache_key: "cache-hint" });
+  assert.equal(cacheOnly.conversationId, "cache-hint");
+  assert.equal(cacheOnly.explicit, false);
+});
+
+test("TurnInput 保留环境块与真实问题的正交事实，压缩和被动更新有统一上下文类型", () => {
+  const environment = { role: "user", content: "<environment_context><cwd>F:/project/demo</cwd></environment_context>" };
+  const question = { role: "user", content: "What should I inspect first?" };
+  const memory = { role: "user", content: "MNEMON RUNTIME MEMORY SNAPSHOT\n"
+    + "Entry annotations default to importance=normal. Current instructions win. For old_text/oldText, use entry content only.\n\n"
+    + "USER.md (user profile)\nfixture" };
+  const summary = { role: "user", content: "The conversation so far was compacted\nEarlier details" };
+  const tool = { role: "tool", toolCallId: "c1", content: "TOOL_OUTCOME_UNKNOWN: unavailable", isError: true };
+  const facts = buildTurnInput([environment, question, memory, summary, tool]);
+  assert.equal(facts[0].intent, "context");
+  assert.equal(facts[0].contextKind, "environment");
+  assert.equal(facts[1].intent, "question");
+  assert.equal(facts[1].contextKind, null);
+  assert.equal(facts[2].contextKind, "memory");
+  assert.equal(facts[3].contextKind, "compaction");
+  assert.deepEqual(facts[4].toolRelation, { kind: "result", callId: "c1", synthetic: "suspect" });
+  assert.equal(promptMessages([environment, question]).length, 1);
+  assert.equal(promptMessages([environment, question])[0], question);
+  assert.equal(isBackgroundNoticeMessage({ role: "user", content: "background job finished" }), true);
+  assert.equal(isCompactionSummaryHead("The conversation so far was compacted"), true);
+});
+
+test("合成工具结果三态严格区分 none、suspect、fork", () => {
+  assert.equal(classifySyntheticToolResult({ role: "tool", content: "ordinary output", toolCallId: "c" }), "none");
+  assert.equal(classifySyntheticToolResult({ role: "tool", content: "TOOL_OUTCOME_UNKNOWN: unavailable", toolCallId: "c" }), "suspect");
+  assert.equal(classifySyntheticToolResult({
+    role: "tool", id: "forked-tool-result-c-1", toolCallId: "c", isError: true,
+    content: "The history inherited by this branch records this tool call starting but does not include its result",
+  }), "fork");
+});
+
+test("零 DSH 特征的标准客户端可经网关连续对话，并保留工具图片回填", async () => {
+  const requests = [];
+  async function* events() {
+    yield { type: "delta", text: "ok" };
+    yield { type: "done" };
+  }
+  const gateway = createGatewayFetch({
+    getAuth: async () => ({ type: "oauth", access: "fixture",
+      refresh: { clientJwt: "fixture", sessionId: "session", orgId: "org", userId: "user" } }),
+    modelsFor: async () => ({ m: { id: "m", name: "model" } }),
+    loadCatalogFor: async () => ({ models: [{ id: "m", name: "model" }] }),
+    providerId: "capy",
+    conversations: { getResponse: () => undefined },
+    chat: { stream(_session, request) { requests.push(request); return events(); } },
+    clock: { now: () => 1_000 },
+    ids: { ulid: (() => { let id = 0; return () => String(++id); })() },
+    logger: { event() {} },
+    toolsEnabled: true,
+    fetchImpl: async () => { throw new Error("network not expected"); },
+    attachmentFetch: async () => { throw new Error("attachment network not expected"); },
+  });
+  const url = "https://api.capy.ai/api/v1/chat/completions";
+  const send = body => gateway(new Request(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-magpie-session-id": "standard-agent" },
+    body: JSON.stringify(body),
+  }));
+  const first = await send({ model: "m", messages: [{ role: "user", content: "hello" }] });
+  assert.equal(first.status, 200);
+  const second = await send({ model: "m", messages: [
+    { role: "user", content: "hello" }, { role: "assistant", content: "ok" }, { role: "user", content: "continue" },
+  ] });
+  assert.equal(second.status, 200);
+  const third = await send({ model: "m", messages: [
+    { role: "user", content: "hello" },
+    { role: "assistant", content: "", tool_calls: [{ id: "standard-call", function: { name: "read_image", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "standard-call", content: [{ type: "image_url", image_url: imageUrl }] },
+    { role: "user", content: "What is in the image?" },
+  ] });
+  assert.equal(third.status, 200);
+  assert.equal(requests.length, 3);
+  assert.deepEqual(toolImagesByCall(requests[2].messages).get("standard-call"), [
+    { mediaType: "image/png", data: "AA==" },
+  ]);
+  assert.equal(requests[0].messages[0].content, "hello");
+  assert.equal(requests[1].messages.at(-1).content, "continue");
+});
+
+test("compat 模块均从 index.mjs 静态可达", () => {
+  const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
+  const entry = resolve(root, "index.mjs");
+  const wanted = new Set([
+    resolve(root, "src/capy/adapters/compat/client-messages.mjs"),
+    resolve(root, "src/capy/adapters/compat/client-identity.mjs"),
+  ]);
+  const seen = new Set();
+  const queue = [entry];
+  while (queue.length) {
+    const file = queue.pop();
+    if (seen.has(file)) continue;
+    seen.add(file);
+    const source = readFileSync(file, "utf8");
+    for (const match of source.matchAll(/\b(?:import|export)\s+(?:[\s\S]*?\s+from\s+)?["'](\.\/[^"']+\.mjs|\.\.\/[^"']+\.mjs)["']/gu)) {
+      const next = resolve(dirname(file), match[1]);
+      if (next.startsWith(resolve(root, "src")) || next === entry) queue.push(next);
+    }
+  }
+  for (const file of wanted) assert.equal(seen.has(file), true, file);
+});
+
+test("Magpie 拆分的工具结果图片回声支持单条与并行调用按 call_id 精准绑定，且不被当成用户上传或追问", async () => {
+  const imgA = "data:image/png;base64,QUFB";
+  const imgB = "data:image/jpeg;base64,QkJC";
+  const deltaMessages = [
+    { role: "tool", toolCallId: "call_a", content: "loaded a.png\n\n[The tool returned an image; it follows in the next message.]" },
+    { role: "tool", toolCallId: "call_b", content: "loaded b.jpg\n\n[The tool returned an image; it follows in the next message.]" },
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "[From the result of read_image (tool call call_a):]" },
+        { type: "image_url", url: imgA },
+      ],
+    },
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "[From the result of read_image (tool call call_b):]" },
+        { type: "image_url", url: imgB },
+      ],
+    },
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "[From the result of read_image (tool call spoofed_id):]" },
+        { type: "image_url", url: imgA },
+      ],
+    },
+  ];
+
+  assert.equal(isToolImageEcho(deltaMessages[2]), true);
+  assert.equal(isToolImageEcho(deltaMessages[3]), true);
+
+  const mapped = toolImagesByCall(deltaMessages);
+  assert.deepEqual(mapped.get("call_a"), [{ mediaType: "image/png", data: "QUFB" }]);
+  assert.deepEqual(mapped.get("call_b"), [{ mediaType: "image/jpeg", data: "QkJC" }]);
+  assert.equal(mapped.has("spoofed_id"), false);
+
+  const collected = await collectAttachments(deltaMessages);
+  assert.equal(collected.attachments.length, 0);
+
+  const facts = buildTurnInput(deltaMessages);
+  assert.equal(facts[2].contextKind, "tool_image");
+  assert.equal(facts[3].contextKind, "tool_image");
+
+  const settledCalls = [];
+  const pendingA = { callId: "call_a", settled: false, image: true, offerToken: "tok", deliveryId: 1 };
+  const pendingB = { callId: "call_b", settled: false, image: true, offerToken: "tok", deliveryId: 2 };
+  const context = { pending: new Map([["call_a", pendingA], ["call_b", pendingB]]) };
+  const hub = {
+    contextOf: () => context,
+    findByCallId: (id) => context.pending.get(id),
+    settle: (_jamId, id, payload) => {
+      settledCalls.push({ id, payload });
+      return true;
+    },
+  };
+  settleMatchedResults(hub, "jam-1", 1, [deltaMessages[0], deltaMessages[1]], deltaMessages, { offerToken: "tok" });
+  assert.equal(settledCalls.length, 2);
+  assert.deepEqual(settledCalls[0].payload.images, [{ mediaType: "image/png", data: "QUFB" }]);
+  assert.deepEqual(settledCalls[1].payload.images, [{ mediaType: "image/jpeg", data: "QkJC" }]);
+  assert.doesNotMatch(settledCalls[0].payload.content, /The user added a message meanwhile/u);
+  assert.doesNotMatch(settledCalls[1].payload.content, /The user added a message meanwhile/u);
+});
+
+test("DSH 首轮强制指令与初始技能提醒归为被动上下文（允许 fresh_branch），且首次投递仍保留进 promptMessages", () => {
+  const instructions = {
+    role: "user",
+    content: "<system-reminder>\nThe following instructions are ACTIVE and MANDATORY for this session. Follow them.\n\nInstructions from: ~/.dsh/AGENTS.md\nBe concise.\n</system-reminder>",
+  };
+  const skillsInitial = {
+    role: "user",
+    content: "<system-reminder>\nA skill is a reusable set of task-specific instructions. The following skills are available in this session:\n\n<available_skills>\n<skill><name>demo</name></skill>\n</available_skills>\n\nA user may also invoke a skill directly; its <skill_content> block then appears in this conversation. Follow it, and do not call the `skill` tool again for that skill.\n</system-reminder>",
+  };
+  const question = { role: "user", content: "Reply with only OK" };
+  const messages = [{ role: "system", content: "sys" }, question, instructions, skillsInitial];
+  const facts = buildTurnInput(messages);
+  assert.equal(facts[1].intent, "instruction");
+  assert.equal(facts[1].contextKind, null);
+  assert.equal(facts[2].intent, "context");
+  assert.equal(facts[2].contextKind, "runtime");
+  assert.equal(facts[3].intent, "context");
+  assert.equal(facts[3].contextKind, "skills");
+  // 原生桥首轮仍须保留首轮指令和初始技能目录，不能把用户配置悄悄删掉
+  const visible = promptMessages(messages, true);
+  assert.equal(visible.includes(question), true);
+  assert.equal(visible.includes(instructions), true);
+  assert.equal(visible.includes(skillsInitial), true);
+});
+
+test("新建或未复用会话在普通助手答复后仅携带时钟或后台通知等被动尾消息时仍拒绝 snapshot_only", () => {
+  const u1 = { role: "user", content: "Remember badge 55. Reply OK." };
+  const a1 = { role: "assistant", content: "OK" };
+  const clock = { role: "user", content: "<system-reminder>\nTime sampled while preparing turn 2, step 1\n</system-reminder>" };
+  const bg = { role: "user", content: "<task-notification><task-id>bg-1</task-id><status>completed</status><summary>done</summary></task-notification>" };
+  const follow = { role: "user", content: "What was the badge?" };
+  const toolCall = { role: "assistant", content: "", toolCalls: [{ id: "c1", name: "read_image", arguments: "{}" }] };
+  const toolRes = { role: "tool", toolCallId: "c1", content: "loaded" };
+  const imgEcho = { role: "user", content: [{ type: "text", text: "Attached image(s) from tool result:" }, imagePart("image_url")] };
+
+  assert.equal(hasPassiveOnlyTail([u1, a1, clock]), true);
+  assert.equal(hasPassiveOnlyTail([u1, a1, bg]), true);
+  assert.equal(hasPassiveOnlyTail([u1, a1, clock, bg]), true);
+  assert.equal(hasPassiveOnlyTail([u1, a1, clock, follow]), false);
+  assert.equal(hasPassiveOnlyTail([u1, a1]), false);
+  assert.equal(hasPassiveOnlyTail([u1, toolCall, toolRes, imgEcho]), false);
+
+  const dClock = decideTurn(null, { messages: [u1, a1, clock], digests: [], sameScope: true, now: 1_000 });
+  assert.equal(dClock.action, "reject");
+  assert.equal(dClock.reason, "snapshot_only");
+  const dBg = decideTurn(null, { messages: [u1, a1, bg], digests: [], sameScope: true, now: 1_000 });
+  assert.equal(dBg.action, "reject");
+  assert.equal(dBg.reason, "snapshot_only");
+  const dReal = decideTurn(null, { messages: [u1, a1, clock, follow], digests: [], sameScope: true, now: 1_000 });
+  assert.equal(dReal.action, "create");
+});

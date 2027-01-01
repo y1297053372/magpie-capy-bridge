@@ -1,10 +1,10 @@
 import { lstatSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual as same } from "node:util";
-import { FileConversationStore } from "../src/capy/adapters/capy/conversation-store.mjs";
-import { hashDigests, hashMessages, replyDigest } from "../src/capy/application/conversation.mjs";
-import { textOfContent } from "../src/capy/domain/chat.mjs";
-import { previousTurn } from "./dsh-compaction-evidence.mjs";
+import { FileConversationStore } from "../../../src/capy/adapters/capy/conversation-store.mjs";
+import { hashDigests, hashMessages, replyDigest } from "../../../src/capy/application/conversation.mjs";
+import { textOfContent } from "../../../src/capy/domain/chat.mjs";
+import { previousTurn } from "./evidence.mjs";
 
 const digest = value => hashDigests([JSON.stringify(value)]);
 const isDigest = value => typeof value === "string" && /^[a-f0-9]{32}$/u.test(value);

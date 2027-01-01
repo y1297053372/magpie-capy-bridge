@@ -1,10 +1,12 @@
-import { digest } from "./history-digest.mjs";
+import { digest, validDigest } from "./history-digest.mjs";
 import { ownsBatch } from "./response-lineage.mjs";
 import { textOfContent } from "../domain/chat.mjs";
 import { CapyError, unconfirmedToolResult } from "../domain/errors.mjs";
 import { hashDigests, memoryPrefix, replyDigest, shiftedHistoryOffset } from "./conversation.mjs";
-import { classifyMessage, inspectMessage, isBackgroundNotice, isPassiveUser, isSnapshotOnly, isSystemRole, isToolContext, isToolImageEcho, standaloneClock } from "./turn-projection.mjs";
-import { isQuestion, isSyntheticToolResult } from "./sidechat-fork.mjs";
+import {
+  classifyMessage, isBackgroundNotice, isPassiveUser, isSyntheticToolResult,
+  isSystemRole, isToolContext, isToolImageEcho, isUserPrompt, standaloneClock,
+} from "./turn-projection.mjs";
 export { standaloneClock } from "./turn-projection.mjs";
 
 // 只取末批连续的工具结果。Responses 的并行 function_call 各占一条 assistant，
@@ -13,10 +15,10 @@ export function latestToolReturn(messages, entry) {
   let i = messages.length - 1;
   let userTail = false;
   let historyOnly = false;
-  const context = m => isSystemRole(m.role) || isToolContext(m);
+  const context = (m, index) => isSystemRole(m.role) || isToolContext(m, messages[index - 1]);
   while (i >= 0) {
     const message = messages[i];
-    if (!context(message)) {
+    if (!context(message, i)) {
       // 结果后已有答复但缺新问题，只能拒绝历史重放。答复后又有新问题则走普通续聊。
       if (message.role === "assistant" && !userTail) historyOnly = true;
       else if (message.role === "user" && !historyOnly) userTail = true;
@@ -30,13 +32,13 @@ export function latestToolReturn(messages, entry) {
     const message = messages[i];
     if (isSyntheticToolResult(message)) return null;
     if (message.role === "tool") results.push(message);
-    else if (!context(message)) break;
+    else if (!context(message, i)) break;
   }
   const calls = [];
   const end = i + 1;
   for (; i >= 0; i--) {
     const message = messages[i];
-    if (context(message)) continue;
+    if (context(message, i)) continue;
     if (message.role !== "assistant" || !message.toolCalls?.length) break;
     for (const call of message.toolCalls) calls.push(call.id);
   }
@@ -50,7 +52,7 @@ export function latestToolReturn(messages, entry) {
     const echo = { role: "assistant", content: body.content, toolCalls: groups.flatMap(m => m.toolCalls) };
     if (groups.every(m => !textOfContent(m.content ?? "") && !m.toolCallId) && replyDigest(echo) === entry.replyHash) {
       echoStart = start = i;
-      while (start && context(messages[start - 1])) start--;
+      while (start && context(messages[start - 1], start - 1)) start--;
     }
   }
   return { results: results.reverse(), calls, userTail, historyOnly, start, ...echoStart !== undefined ? { echoStart } : {} };
@@ -140,6 +142,44 @@ export function pendingBelongsTo(pending, context, delivery) {
     && offered.generation === pending.generation && offered.deliveryId === pending.deliveryId);
 }
 
+export function matchesHeldCheckpoint(entry, rootHash) {
+  const point = entry.toolRecovery;
+  return Boolean(entry.heldTool && !entry.recoveryAttempt && point && !point.invalid && !point.interrupted
+    && !point.timedOut && point.rootHash === rootHash && point.sentCount === entry.sentCount
+    && point.prefixHash === entry.prefixHash);
+}
+
+// 只读核对父桥。仅旧侧聊快照允许用已核实的整批调用编号代替不存在的 batchId。
+export function verifiedOffer(ctx, entry, fork) {
+  const { toolBridgeHub: hub, offersByEntry, bridgeClientRoot, reuse } = ctx;
+  const { jamId, toolRecovery: point } = entry;
+  if (!matchesHeldCheckpoint(entry, hashDigests([bridgeClientRoot])) || !validDigest(entry.replyHash)) return false;
+  const legacy = !point.batchId;
+  if (legacy) {
+    if (!fork || fork !== reuse.sidechat || point.count !== fork.ids.size || point.batchHash !== fork.batchHash) return false;
+  } else if (!ownsBatch(entry) || !["offered", "settling"].includes(point.state)) return false;
+  const context = hub.contextOf?.(jamId);
+  const offer = offersByEntry?.get(entry);
+  if (!context) {
+    if (reuse.hasPending(jamId) || reuse.hasReservation(jamId)) return false;
+    return legacy ? ![...fork.ids].some(id => hub.findByCallId?.(id)) : !offer;
+  }
+  if (context.closed || context.offeredCallIds?.size !== point.count || (context.clientRoot ?? "") !== bridgeClientRoot)
+    return false;
+  if (!legacy && (!offer?.proof || offer.hub !== hub || offer.jamId !== jamId || offer.proof.checkpoint !== point
+    || context.recoveryOffer?.cancelled || context.recoveryOffer?.entry !== entry
+    || !deliveryMatches(entry, context, { offer, ownerHash: entry.ownerHash, clientRoot: bridgeClientRoot }))) return false;
+  for (const id of fork?.ids ?? context.offeredCallIds) {
+    if (!context.offeredCallIds.has(id)) return false;
+    const pending = hub.findByCallId?.(id);
+    // 整批结算到答复之间，只有具备不可变交付证明的批次可缺少已结算的待办。
+    if (!legacy && point.state === "settling" && !pending && !context.pending.has(id)) continue;
+    if (!pending || pending.settled || pending.jamId !== jamId || pending !== context.pending.get(id)
+      || (!legacy && !pendingBelongsTo(pending, context, { offer }))) return false;
+  }
+  return true;
+}
+
 // 交付证据只属于当前实例。持久化核对点供独立恢复使用，不能用于接管原桥。
 export function rememberOffer(offersByEntry, hub, entry, calls, responseId, conversations) {
   conversations?.offerBridges?.set(entry, hub);
@@ -208,7 +248,7 @@ export function classifyLateToolReturn(entry, offer, messages, digests) {
   if (start <= 0 || !entry.replyHash || messages.some(isSyntheticToolResult)) return;
   const prefix = messages.slice(0, start);
   // 连续工具轮的上一份增量输入可能只有结果。仍需匹配整份输入、当前批次和完整答复。
-  if (!prefix.some(isQuestion) && !(entry.toolRecovery?.scope === "incremental" && ownsBatch(entry)
+  if (!prefix.some(isUserPrompt) && !(entry.toolRecovery?.scope === "incremental" && ownsBatch(entry)
     && prefix.some(m => m.role === "tool") && prefix.every(m => isSystemRole(m.role) || m.role === "tool"))) return;
   const calls = [], text = [], remaining = new Set(offer.ids), indexes = new Set();
   let results = false, notification = false;
@@ -230,9 +270,9 @@ export function classifyLateToolReturn(entry, offer, messages, digests) {
     }
     if (m.toolCalls?.length) return;
     if (isBackgroundNotice(m)) { notification = true; continue; }
-    if (classifyMessage(m) !== "core") continue;
+    if (classifyMessage(m, messages[i - 1]) !== "core") continue;
     if (m.role !== "user" || remaining.size) return;
-    if (isQuestion(m) && indexes.size < 16) indexes.add(i);
+    if (isUserPrompt(m, i, messages) && indexes.size < 16) indexes.add(i);
     else return;
   }
   if (remaining.size || calls.length !== offer.ids.size || new Set(calls.map(c => c.id)).size !== calls.length
@@ -256,12 +296,6 @@ export function canResumeOffer(entry, offer, { offersByEntry, hub, clientRoot, p
     && hub.invocations?.allTimedOut?.(entry.jamId, offer.ids));
 }
 
-function isRecoveryQuestion(message) {
-  if (message.role !== "user" || message.toolCallId || message.toolCalls?.length) return false;
-  const view = inspectMessage(message);
-  return view.kind === "core" && !view.snapshotOnly;
-}
-
 // 结果只用于核对整批编号。仅允许原线程接收结果之后的新问题，保留其原始附件下标。
 export function recoveryQuestions(offer, batch, messages, incremental, fullHistory = false) {
   if (!offer || !batch.userTail || batch.historyOnly || batch.results.some(isSyntheticToolResult)
@@ -273,7 +307,7 @@ export function recoveryQuestions(offer, batch, messages, incremental, fullHisto
   const indexes = new Set();
   const last = messages.lastIndexOf(batch.results.at(-1));
   for (let i = last + 1; i < messages.length; i++) {
-    if (isRecoveryQuestion(messages[i])) indexes.add(i);
+    if (isUserPrompt(messages[i], i, messages)) indexes.add(i);
   }
   // 完整历史还要区分批次不完整和仅有更新，原桥超时续聊则必须有具体问题。
   if (fullHistory || indexes.size) return indexes;
@@ -330,9 +364,10 @@ export function interruptedQuestions(prior, messages, digests, reject) {
     if (digests[i] === "system" || standaloneClock(m)) continue;
     if (m.role !== "user" || m.toolCalls?.length || m.toolCallId || isToolImageEcho(m) || indexes.size >= 16)
       reject("unexpected_tail");
-    if (isBackgroundNotice(m) || (isPassiveUser(m) && !isSnapshotOnly(m))) continue;
+    // 兼容失败后留下的空 user 占位，非空更新不参与恢复问题或附件选择。
+    if (isUserPrompt(m, i, messages)) question = true;
+    else if (textOfContent(m.content).trim() || !isPassiveUser(m, i, messages)) continue;
     indexes.add(i);
-    if (!isPassiveUser(m) && !isSnapshotOnly(m)) question = true;
   }
   if (!question) reject("no_question");
   return indexes;
@@ -361,7 +396,7 @@ export function recoveryInput(entry, batch, messages, digests, root, verifiedRoo
   if (!indexes.size) reject("no_question");
   const first = batch.echoStart ?? messages.findIndex((m, i) => i >= batch.start && m.role === "assistant" && m.toolCalls?.length);
   const prior = entry.sentHistory;
-  if (first <= 0 || !messages.slice(0, first).some(isRecoveryQuestion)) reject("missing_goal");
+  if (first <= 0 || !messages.slice(0, first).some(isUserPrompt)) reject("missing_goal");
   const prefixCount = digests.slice(0, first).filter(d => d !== "system").length;
   const inserted = prefixCount === prior.count + 1 ? insertedClockIndex(messages, digests, first, prior) : -1;
   const memoryShifted = allowHostRestart && prefixCount === prior.count - 1

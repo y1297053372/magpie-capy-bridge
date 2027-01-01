@@ -1453,7 +1453,7 @@ test("ChatUseCase：原生 execute 工具调用转成客户端 execute，并中�
   assert.equal(conversations.entries.size, 0)
   assert.deepEqual(events, [
     { type: "reasoning", text: "先想" },
-    { type: "tool", calls: [{ name: "execute", arguments: JSON.stringify({ code: "const r = await tools.shell({ command: \"ls\" }); return r.output;" }) }] },
+    { type: "tool", calls: [{ id: "call_turn_0", name: "execute", arguments: JSON.stringify({ code: "const r = await tools.shell({ command: \"ls\" }); return r.output;" }) }] },
   ])
 })
 
@@ -1500,7 +1500,7 @@ test("ChatUseCase：原生 read 工具调用转成客户端 execute 代码", asy
   }
   assert.equal(calls.interrupt, 1)
   assert.deepEqual(events, [
-    { type: "tool", calls: [{ name: "execute", arguments: JSON.stringify({ code: "return await tools.read({\"path\":\"a.txt\",\"offset\":1,\"limit\":10});" }) }] },
+    { type: "tool", calls: [{ id: "call_turn_0", name: "execute", arguments: JSON.stringify({ code: "return await tools.read({\"path\":\"a.txt\",\"offset\":1,\"limit\":10});" }) }] },
   ])
 })
 

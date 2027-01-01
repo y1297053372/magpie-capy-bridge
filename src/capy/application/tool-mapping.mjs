@@ -15,13 +15,22 @@ const SEARCH_ROOT = {
   value: (args, { root }) => resolveAgainstRoot(args.path ?? args.directory ?? args.cwd ?? root, root) || undefined,
 };
 
+// 只匹配规范化后的完整词元或连续词组，例如 load 不命中 upload。
+function terms(...words) {
+  return new RegExp(`(?:^|_)(?:${words.join("|")})(?:_|$)`, "u");
+}
+
+// 传输、重载和工单工具也可能只有 path 或 path + content，关键词和纯签名都要排除。
+const NON_FILE_OPERATIONS = ["upload", "download", "reload", "issue", "issues"];
+
 // 每个能力同时声明原生入口、历史 kind、兼容名称、参数签名和转换。
 // core 是必须能接收字符串的核心字段。fallback 只决定宽松声明的输出键，不作为识别证据。
 const CAPABILITY_SPECS = {
   shell: {
     kind: "run", handlers: ["bash", "shell", "powershell"],
-    aliases: ["execute_command", "exec_command", "shell_command", "run_command", "run_shell_command", "run_terminal_cmd", "shell_exec", "execute_bash", "terminal", "shell", "bash", "pwsh", "powershell", "exec", "command", "execute", "run"],
-    hit: /(exec|command|shell|bash|terminal|pwsh|powershell)/u, miss: /(read|write|edit|patch|list|glob|search)/u,
+    aliases: ["execute_command", "exec_command", "shell_command", "run_command", "run_shell_command", "run_terminal_cmd", "shell_exec", "execute_bash", "terminal", "shell", "bash", "pwsh", "powershell", "power_shell", "exec", "command", "execute", "run"],
+    hit: terms("exec", "execute", "command", "shell", "bash", "terminal", "pwsh", "powershell"),
+    miss: terms("read", "write", "edit", "patch", "list", "glob", "search"),
     powerShell: /^(?:pwsh|powershell)$/iu,
     windowsPowerShell: /^exec_command$/iu,
     fields: {
@@ -36,7 +45,8 @@ const CAPABILITY_SPECS = {
   read: {
     kind: "read", handlers: ["read", "file_read"],
     aliases: ["read_file", "file_read", "view_file", "read_text_file", "open_file", "cat", "read", "view"],
-    hit: /(read|cat|view|open|load|head|tail)/u, miss: /(write|save|create|edit|patch|replace|delete|remove)/u,
+    hit: terms("read", "cat", "view", "open", "load", "head", "tail"),
+    miss: terms("write", "save", "create", "edit", "patch", "replace", "delete", "remove", ...NON_FILE_OPERATIONS),
     fields: {
       path: FILE_PATH,
       offset: { keys: ["offset", "start_line", "startLine", "from"], fallback: "offset", type: "number",
@@ -48,7 +58,8 @@ const CAPABILITY_SPECS = {
   write: {
     kind: "write", handlers: ["write", "file_write"],
     aliases: ["write_file", "file_write", "create_file", "write_to_file", "save_file", "write_file_content", "write"],
-    hit: /(write|save|create|put|append)/u, miss: /(read|edit|patch|replace|delete|remove|list)/u,
+    hit: terms("write", "save", "create", "put", "append"),
+    miss: terms("read", "edit", "patch", "replace", "delete", "remove", "list", ...NON_FILE_OPERATIONS),
     fields: {
       path: FILE_PATH,
       content: { keys: ["content", "text", "file_text", "contents", "new_content", "data", "fileContent", "file_content", "newContent"],
@@ -62,7 +73,8 @@ const CAPABILITY_SPECS = {
   edit: {
     kind: "edit", handlers: ["edit"],
     aliases: ["edit_file", "replace_in_file", "str_replace_editor", "str_replace", "edit", "modify_file"],
-    hit: /(edit|replace|modify|update|str_replace)/u, miss: /(read|write|create|delete|remove|list)/u,
+    hit: terms("edit", "replace", "modify", "update", "str_replace"),
+    miss: terms("read", "write", "create", "delete", "remove", "list"),
     fields: {
       path: FILE_PATH,
       old: { keys: ["old_string", "oldString", "old_text", "oldText", "find", "search", "pattern", "old_str", "old"],
@@ -80,7 +92,8 @@ const CAPABILITY_SPECS = {
   patch: {
     kind: "patch", handlers: ["apply_patch"],
     aliases: ["apply_patch", "patch_file", "patch"],
-    hit: /(patch|diff)/u, miss: /(read|write|create|delete|remove|list)/u,
+    hit: terms("patch", "diff"),
+    miss: terms("read", "write", "create", "delete", "remove", "list"),
     fields: {
       patch: { keys: ["patch", "diff", "patch_text", "input", "patchText"], core: true, fallback: "patch",
         ambiguous: ["input"],
@@ -89,7 +102,7 @@ const CAPABILITY_SPECS = {
   },
   glob: {
     kind: "glob", handlers: ["glob"], aliases: ["glob", "glob_files", "find_files", "file_glob"],
-    hit: /glob|find_files/u, miss: /grep|content|delete|remove/u,
+    hit: terms("glob", "find_files"), miss: terms("grep", "ripgrep", "content", "delete", "remove"),
     fields: {
       pattern: { keys: ["pattern", "glob", "glob_pattern", "globPattern"], core: true, fallback: "pattern",
         ambiguous: ["pattern"], value: args => String(args.pattern ?? args.glob ?? "") },
@@ -98,7 +111,7 @@ const CAPABILITY_SPECS = {
   },
   grep: {
     kind: "grep", handlers: ["grep"], aliases: ["grep", "ripgrep", "search_files", "search_text"],
-    hit: /grep|search_text|search_content/u, miss: /glob|delete|remove/u,
+    hit: terms("grep", "ripgrep", "search_text", "search_content"), miss: terms("glob", "delete", "remove"),
     fields: {
       pattern: { keys: ["pattern", "regex", "query", "search_pattern", "searchPattern"], core: true, fallback: "pattern",
         ambiguous: ["pattern", "query"], value: args => String(args.pattern ?? args.regex ?? args.query ?? "") },
@@ -134,8 +147,8 @@ const REQUIRED_NONEMPTY = /(path|file|command|cmd|old|patch|query|name)/iu;
 
 function normalizeName(value) {
   return String(value ?? "")
-    .toLowerCase()
     .replace(/([a-z0-9])([A-Z])/gu, "$1_$2")
+    .toLowerCase()
     .replace(/[^a-z0-9]+/gu, "_")
     .replace(/^_+|_+$/gu, "");
 }
@@ -156,7 +169,7 @@ export const PROXY_TOOL_DEFINITION = {
     required: ["name"]
   }
 };
-const PROXY_NATIVE_NAMES = new Set(["read", "write", "edit", "apply_patch", "pwsh", "powershell", "bash", "shell", "read_image", "readimage", "execute"]);
+const PROXY_NATIVE_NAMES = new Set(["read", "write", "edit", "apply_patch", "pwsh", "powershell", "power_shell", "bash", "shell", "read_image", "readimage", "execute"]);
 
 export function isProxyToolName(name) {
   const value = String(name ?? "").trim();
@@ -204,11 +217,12 @@ export function parseClientTools(tools) {
     const name = typeof fn.name === "string" ? fn.name.trim() : "";
     if (!name)
       continue;
+    const parameters = fn.parameters ?? fn.inputSchema;
     out.push({
       name,
       description: typeof fn.description === "string" ? fn.description : "",
-      parameters: fn.parameters && typeof fn.parameters === "object" && !Array.isArray(fn.parameters)
-        ? fn.parameters
+      parameters: parameters && typeof parameters === "object" && !Array.isArray(parameters)
+        ? parameters
         : { type: "object", properties: {} }
     });
   }
@@ -380,7 +394,7 @@ export function matchClientTool(handler, params, clientTools) {
   if (spec === CAPABILITY_SPECS.image_read) return selectImageTool(clientTools);
   const candidates = clientTools.filter(tool =>
     !/^mcp__/iu.test(tool.name) && !isProxyToolName(tool.name) && !isImageToolName(tool.name)
-    && (tool.name !== CAPABILITY_SPECS.execute.name || BRIDGEABLE.has(handler) || handler === "powershell")
+    && (tool.name !== CAPABILITY_SPECS.execute.name || BRIDGEABLE.has(handler))
     && acceptsNativeArgs(tool, spec));
   const select = matches => matches.length === 1
     ? { tool: matches[0], kind: targetSpec(matches[0], spec).kind }
@@ -527,7 +541,11 @@ export function isPowerShellTool(tool) {
   const spec = CAPABILITY_SPECS.shell;
   if (spec.powerShell.test(name) || (process.platform === "win32" && spec.windowsPowerShell.test(name)))
     return true;
-  return /powershell/iu.test(String(tool?.description ?? "")) && !/\b(?:bash|posix|sh)\b/iu.test(name);
+  if (/\b(?:bash|posix|sh)\b/iu.test(name))
+    return false;
+  const description = String(tool?.description ?? "");
+  return /\b(?:powershell|pwsh)\b/iu.test(description)
+    && (process.platform === "win32" || !/\bon windows\b/iu.test(description));
 }
 
 // Capy 云端会给模型发起的每条 bash 命令前置一段 git 署名 guard：
@@ -681,7 +699,7 @@ function shellArguments(handler, args, tool, options, keys) {
 }
 
 function shellQuote(value) {
-  return `'${String(value ?? "").replaceAll("'", "'\\\"'\\\"'")}'`;
+  return `'${String(value ?? "").replaceAll("'", "'\\''")}'`;
 }
 
 function readRangeValue(value, fallback, maximum = 10_000) {
@@ -754,28 +772,67 @@ export function buildClientCall(handler, params, tool, options = {}) {
   return { call: { name: tool.name, arguments: JSON.stringify(args) } };
 }
 
-// 代理按客户端声明直接传参。先判断原始附件标识，再解析本地路径，不改写调用者的对象。
+// 代理信封和目标参数各允许一次字符串解码。省略参数兼容无参工具，显式非法值不能降为空调用。
+const PROXY_ARGUMENTS_MAX_BYTES = 1024 * 1024;
+export function parseProxyArguments(input = {}) {
+  if (typeof input === "string") {
+    if (input.length > PROXY_ARGUMENTS_MAX_BYTES || Buffer.byteLength(input) > PROXY_ARGUMENTS_MAX_BYTES)
+      return { error: "代理 arguments 超过 1 MiB 上限，本次调用未执行。" };
+    try {
+      input = JSON.parse(input);
+    } catch {
+      return { error: "代理 arguments 不是有效的 JSON，本次调用未执行。" };
+    }
+  }
+  if (!input || typeof input !== "object" || Array.isArray(input)
+      || (Object.getPrototypeOf(input) !== Object.prototype && Object.getPrototypeOf(input) !== null))
+    return { error: "代理 arguments 必须是 JSON 对象，本次调用未执行。" };
+  return { args: input };
+}
+
+// 代理只能按本机能力的完整别名改写路径。带服务前缀的名称、关键词和签名推断都不能授权改写。
+const LOCAL_PATH_TOOL_NAMES = new Set([
+  CAPABILITY_SPECS.read, CAPABILITY_SPECS.write, CAPABILITY_SPECS.edit, CAPABILITY_SPECS.patch,
+  CAPABILITY_SPECS.shell, CAPABILITY_SPECS.image_read, CAPABILITY_SPECS.glob, CAPABILITY_SPECS.grep,
+].flatMap(spec => spec.aliases));
+
+function isLocalPathTool(name) {
+  const key = normalizeName(name);
+  return /^[a-z0-9]+(?:[_-][a-z0-9]+)*$/iu.test(name)
+    && key !== CAPABILITY_SPECS.execute.name && LOCAL_PATH_TOOL_NAMES.has(key);
+}
+
+// 先判断原始附件标识，再解析本地路径，不改写调用者的对象。
 export function buildProxyCall(tool, input, context, worktreeRoot) {
-  const args = input && typeof input === "object" && !Array.isArray(input) ? { ...input } : {};
+  const parsed = parseProxyArguments(input);
+  if (parsed.error) return parsed;
+  const args = { ...parsed.args };
   const refusal = clientReadRefusal(tool.name, args, context);
   if (refusal)
     return { error: refusal };
-  const root = context.clientRoot || (typeof worktreeRoot === "string" ? worktreeRoot : "");
-  for (const key of ["path", "file_path", "workdir", "cwd"]) {
-    if (typeof args[key] === "string" && args[key].trim())
-      args[key] = key === "path" || key === "file_path"
-        ? mapClientPath(args[key], root)
-        : resolveAgainstRoot(args[key], root);
+  if (isLocalPathTool(tool.name)) {
+    const root = context.clientRoot || (typeof worktreeRoot === "string" ? worktreeRoot : "");
+    for (const key of ["path", "file_path", "workdir", "cwd"]) {
+      if (typeof args[key] === "string" && args[key].trim())
+        args[key] = key === "path" || key === "file_path"
+          ? mapClientPath(args[key], root)
+          : resolveAgainstRoot(args[key], root);
+    }
+    if (typeof args.patch === "string")
+      args.patch = rewritePatchPaths(args.patch, root);
   }
-  if (typeof args.patch === "string")
-    args.patch = rewritePatchPaths(args.patch, root);
   const missing = missingRequired(args, tool);
   if (missing)
     return { error: `调用 ${tool.name} 缺少必需参数 ${missing}。本次调用未执行，请先用 describe=true 查询参数结构，在 arguments 中补齐后再调用。` };
-  return {
-    call: { name: tool.name, arguments: JSON.stringify(args) },
-    originalPath: String(args.path ?? args.file_path ?? "")
-  };
+  const originalPath = args.path ?? args.file_path;
+  try {
+    return {
+      call: { name: tool.name, arguments: JSON.stringify(args) },
+      originalPath: typeof originalPath === "string" ? originalPath : ""
+    };
+  } catch {
+    return { error: "代理 arguments 无法编码为 JSON，请检查参数值和嵌套深度。本次调用未执行。" };
+  }
 }
 
 export function patchPaths(patchText) {

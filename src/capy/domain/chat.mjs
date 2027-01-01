@@ -84,15 +84,15 @@ function allocateTurnBudget(blocks, budget) {
     keep[index] = Math.min(keep[index], PROMPT_TRIM_CAP[blocks[index].kind] ?? PROMPT_TRIM_CAP.user);
   if (keep.reduce((sum, size) => sum + size, 0) <= available)
     return keep;
-  // DSH 会在真正的问题后面附上多条 user 快照。先留出该回合首条问题的空间，
-  // 再从尾部回填。只为最终保留的块计算分隔符，避免海量旧消息吃光预算。
-  let question = blocks.findLastIndex(block => block.kind === "user");
-  while (question > 0 && blocks[question - 1].kind === "user") question--;
-  const reserved = question >= 0 ? Math.min(sizes[question], PROMPT_TRIM_MIN, budget) : 0;
+  // 尾段连续用户输入中最早的一块优先保留，给末段首条真实提问留出空间，
+  // 再从尾部回填。只为最终保留的块计算分隔符，避免长历史吃光预算。
+  let tailQuestion = blocks.findLastIndex(block => block.kind === "user");
+  while (tailQuestion > 0 && blocks[tailQuestion - 1].kind === "user") tailQuestion--;
+  const reserved = tailQuestion >= 0 ? Math.min(sizes[tailQuestion], PROMPT_TRIM_MIN, budget) : 0;
   let remaining = budget - reserved;
   let kept = reserved > 0;
   for (let index = n - 1; index >= 0; index -= 1) {
-    const minimum = index === question ? reserved : 0;
+    const minimum = index === tailQuestion ? reserved : 0;
     const separator = kept && !minimum ? 2 : 0;
     const room = remaining - separator;
     if (room <= 0) {

@@ -1,14 +1,14 @@
 import { isDeepStrictEqual as same } from "node:util";
-import { FileConversationStore } from "../src/capy/adapters/capy/conversation-store.mjs";
-import { hashDigests, messageDigestsOf, replyDigest, sentHistoryOf } from "../src/capy/application/conversation.mjs";
-import { threadStateOf } from "../src/capy/application/thread-state.mjs";
-import { isTurnUpdate } from "../src/capy/application/turn-history.mjs";
-import { PROMPT_CHAR_LIMIT, textOfContent } from "../src/capy/domain/chat.mjs";
-import { sameProjection } from "./dsh-compaction-evidence.mjs";
-import { captureSurface } from "./dsh-compaction-history.mjs";
-import { readText } from "./dsh-compaction-inbox.mjs";
-import { captureTurn } from "./dsh-compaction-turns.mjs";
-import { creationGuard, waitForModel } from "./dsh-compaction-trial.mjs";
+import { FileConversationStore } from "../../../src/capy/adapters/capy/conversation-store.mjs";
+import { hashDigests, messageDigestsOf, replyDigest, sentHistoryOf } from "../../../src/capy/application/conversation.mjs";
+import { threadStateOf } from "../../../src/capy/application/thread-state.mjs";
+import { isTurnUpdate } from "../../../src/capy/application/turn-history.mjs";
+import { PROMPT_CHAR_LIMIT, textOfContent } from "../../../src/capy/domain/chat.mjs";
+import { sameProjection } from "./evidence.mjs";
+import { captureSurface } from "./history.mjs";
+import { readText } from "./inbox.mjs";
+import { captureTurn } from "./turns.mjs";
+import { creationGuard, waitForModel } from "./trial.mjs";
 
 const digest = value => hashDigests([JSON.stringify(value)]);
 const reject = reason => ({ reason });
