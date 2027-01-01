@@ -7,6 +7,11 @@
 
 （暂无）
 
+## 1.1.5 — 2027-01-01
+
+- 修复 DSH 主会话工具仍在执行时打开侧边对话遇到 503 或误回填主线程的问题。核验完整历史和继承占位结果后，侧边对话使用独立线程，首轮只做文字答复，后续可正常使用工具。
+- 修复上游逐调用显式取消过长等待工具（约 146–148 秒）后，客户端真实回填或后台任务通知持续返回 400「找不到对应的待处理调用」并形成死循环的问题：桥内区分 `settlementReason`（`client_result`/`upstream_cancel`/`tool_timeout`/`missing_result`/`declaration_changed`/`unregister`/`caller_abort`/`fail_all`）并保留有界终态记录；纯迟到回填和后台通知仅做本地确认（不重执行/不覆写取消终态），真实新追问经只读探测后创建独立文字恢复分支；后到 pending 保留不误杀；新增脱敏观测 `invocation_cancel` / `invocation_poll` / `late_tool_return` 及 `settled` 的 `settlementReason`；新增 53 项离线回归测试，file 与 SQLite 双后端全量语义测试均为 2,875 项通过。
+
 ## 1.1.4 — 2027-01-01
 
 - 修复无独立窗口 UUID 客户端（如 DSH 经 Magpie 按首句合成 `x-magpie-session`）用相同首句开全新首轮对话时撞上旧会话键被 400 拦死的问题：无 `assistant`/`tool` 历史且非精确回退前缀（或命中前代已退出宿主死记录）时，自动在同 `declaredScope` 下创建独立新分支线程，保留旧会话不覆盖且后续续聊按前缀精准路由。

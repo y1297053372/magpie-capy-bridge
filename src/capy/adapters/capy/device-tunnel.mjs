@@ -215,7 +215,7 @@ export class HeadlessDevice {
     for (const stream of this.streams.values())
       this.releaseStream(stream);
     for (const target of this.responses.values())
-      this.dropResponse(target);
+      this.dropResponse(target, "retire");
     this.resetStreams.clear();
     this.window = { credit: TUNNEL_CONNECTION_WINDOW, received: 0 };
   }
@@ -496,7 +496,7 @@ export class HeadlessDevice {
     this.rememberReset(streamId);
     const stream = this.streams.get(streamId);
     if (stream) this.releaseStream(stream);
-    this.dropResponse(target);
+    this.dropResponse(target, localReason === "incomplete request" ? "incomplete" : "reset");
     if (localReason) this.send(resetFrame(streamId, localReason), target.ws);
     // 仅归还半包尚未确认的接收字节。已写出的响应仍须等对端发连接 credit。
     if (stream && target.ws === this.ws) this.returnConnectionCredit(stream);
@@ -576,7 +576,7 @@ export class HeadlessDevice {
   }
   // streams 只保存正在收包的流。响应目标在收包结束后仍有效，直到回包或连接退役。
   openResponse(streamId) {
-    const target = { streamId, ws: this.ws, connectionId: this.connectionId, detach: null };
+    const target = { streamId, ws: this.ws, connectionId: this.connectionId, detach: null, state: "attached" };
     this.responses.set(streamId, target);
     return target;
   }
@@ -584,13 +584,14 @@ export class HeadlessDevice {
     if (target.deliveryId)
       this.toolBridge?.delivery?.(phase, { call: target.deliveryId, connection: target.connectionId });
   }
-  dropResponse(target) {
+  dropResponse(target, reason = "reset") {
     target.detach?.();
     this.endResponse(target, "dropped");
-    this.logger?.event?.("device_response_dropped", { connectionId: target.connectionId, streamId: target.streamId });
+    this.logger?.event?.("device_response_dropped", { connectionId: target.connectionId, streamId: target.streamId, reason });
   }
   endResponse(target, phase) {
     if (!this.responseIsOpen(target)) return;
+    target.state = phase === "written" ? "written" : "detached";
     this.responses.delete(target.streamId);
     const flow = target.flow;
     if (flow) {

@@ -607,6 +607,8 @@ test("层叠调用在写入前即被拦截，放弃线程按键丢弃或只标�
 
 test("复用交付按调用编号排序建立检查点，保留工具原顺序、当前根目录和响应归属", () => {
   const f = finalizer({ keepForTool: true, calls: heldCalls, returnBatch: {} });
+  const deliveries = new Map(heldCalls.map(({ id }, i) => [id, { generation: Symbol(), deliveryId: i + 1 }]));
+  f.context.pending = new Map([...deliveries].map(([id, proof]) => [id, { ...proof, callId: id, params: {} }]));
   f.finalize();
   const { entry, toolBridgeHub, offersByEntry } = f.ctx;
   const ids = new Set(["z", "a"]);
@@ -620,7 +622,7 @@ test("复用交付按调用编号排序建立检查点，保留工具原顺序�
   assert.equal(entry.replyHash, replyDigest({ role: "assistant", content: "答复", toolCalls: heldCalls }));
   assert.deepEqual(f.context.recoveryOffer, { entry, checkpoint: entry.toolRecovery, ids });
   assert.deepEqual(offersByEntry.get(entry), {
-    hub: toolBridgeHub, ids, clientRoot: "active", jamId: "jam", generation: 7,
+    hub: toolBridgeHub, ids, deliveries, clientRoot: "active", jamId: "jam", generation: 7,
     prefixHash: entry.prefixHash, sentCount: 3, responseId: "r",
   });
   assert.deepEqual(heldCalls.map(call => call.id), ["z", "a"]);

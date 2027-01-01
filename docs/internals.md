@@ -22,7 +22,7 @@
   - 其他边界包括 `adapters/host/magpie-auth.mjs`、`domain/{chat,errors,model,account,net,workspace,context-usage}.mjs`、`protocol/{openai,responses,sse}.mjs`、`observability/redact.mjs` 及 `src/{quota,credential,refresh-lock,usage-cache}.mjs`。
   - `src/capy/application/compaction-bridge.mjs` 管理本机压缩桥接的鉴权、发现文件、摘要与提交票据（§8.3）；可选脚本 `scripts/setup-dsh-compaction-bridge.mjs` 在 `DSH_HOME` 安装/卸载独立的 Cordis 发送端插件（§8.3）。
   - `src/capy/application/compaction-detect.mjs` 负责切换模式归一化、摘要头识别和工具配对与末轮问题校验（§8.4）。云端压缩事件与原线程续流见 §6.1。
-  - `src/` 下 96 个 `.mjs` 均可沿静态导入或再导出从 `index.mjs` 到达。含入口共 97 个生产模块。
+  - `src/` 下 97 个 `.mjs` 均可沿静态导入或再导出从 `index.mjs` 到达。含入口共 98 个生产模块。
   - 源码自检入口 `scripts/doctor.mjs` 用 `detectSqliteRuntime` 和 `resolveStoreBackend` 报告内置驱动能力与预计后端，不打开会话库或试写 WAL。状态目录只统计会话文件与缓存修改时间，仅从普通小文件 `desktop-version.json` 读取版本。默认对比公开清单，`--offline` 跳过网络，`--json` 输出结构化结果。自检和其他开发脚本均不进入 npm 发布清单。
 
 ## 2. HTTP 客户端画像
@@ -139,7 +139,7 @@
 |---|---|
 | `device-tunnel.mjs` | `HeadlessDevice` 管理握手、心跳、重连、收包、窗口和响应目标。`handleStream` 拼合正文并解析 JSON，将请求、目标和 `respond` 回调交给 `routeInvocation`。回调经 `finishResponse` 校验目标并向原连接发送。 |
 | `device-tunnel-frame.mjs` | `decodeTunnelControl` 校验 JSON 控制帧，序列化上限为 65536 字节。`encodeDataFrame` / `decodeDataFrame` 用 4 字节无符号大端流号标识二进制帧。流号为 0、空正文、超长分片和截断帧均解码为 `null`。`writeTunnelResponse` 按 `response`、正文分帧、`close` 的顺序发送，返回 `null` 表示等待额度，`false` 表示写入失败。 |
-| `invocation-router.mjs` | `routeInvocation` 统一处理隧道请求与已解析的调用。`/v1/git/capture` 返回空仓库列表。调用查询与取消先按作用域和 jam 查找，POST 执行请求由 `invocations.begin` 登记，仅新认领的调用进入 `dispatchInvocation`；携带 `wait`/`hold` 参数时单次等待封顶 `INVOCATION_MAX_WAIT_MS = 30000`，到期仍未完成则返回 `200 { status: "running" }`（不取消调用，不携带参数时保持原等待契约）；`mcp_sync` 合并核对 `params.jamId` 并在外层与参数冲突时拒绝。可用回调独立测试，无需连接 WebSocket。 |
+| `invocation-router.mjs` | `routeInvocation` 统一处理隧道请求与已解析的调用。`/v1/git/capture` 返回空仓库列表。调用查询与取消先按作用域和 jam 查找，POST 执行请求由 `invocations.begin` 登记，仅新认领的调用进入 `dispatchInvocation`；携带 `wait`/`hold` 参数时单次等待封顶 `INVOCATION_MAX_WAIT_MS = 30000`，到期仍未完成则返回 `200 { status: "running" }`（不取消调用，不携带参数时保持原等待契约）；`mcp_sync` 合并核对 `params.jamId` 并在外层与参数冲突时拒绝。取消和带 `wait`/`hold` 的轮询通过 `observeInvocation` 输出脱敏的 `invocation_cancel` / `invocation_poll` 事件（仅本地数字、布尔与窗口毫秒，不含路径或参数）。可用回调独立测试，无需连接 WebSocket。 |
 
 `dispatchInvocation` 先检查恢复限制。恢复首轮仅允许 `RECOVERY_ALLOWED_HANDLERS` 中的 `worktree_ensure`、`worktree_list`、`mcp_sync`。随后依次处理框架文件读取、开场探测、`routeMcpSync`、工具桥 `hold`、机器能力拒绝、内部长输出和机器工具执行。已匹配的探测未返回结果且原响应目标已失效时停止执行。已挂起的调用等待桥接结果，其他分支由调用登记表完成响应。查询和取消的防重边界见 §5.9。
 
@@ -285,6 +285,8 @@
 - 有效路径上的争锁、读取失败、未知版本、损坏记录或写入失败会阻止未确认登记的新执行，后续请求重新核对。路径类型不符（例如目标是目录）时保留本进程内存防重。每个登记表实例至多告警一次。缺少有效编号、摘要过期或被淘汰后不保证跨进程防重。
 - `failAll(jamId, message)` 只结算仍挂起的调用，追加一次 `UNRETURNED_TOOL_CAUTION`（「工具可能仍在客户端运行，不要盲目原样重试。请先检查目标文件、输出文件或相关进程状态。」）。本轮已交付但缺失结果的并行调用仍按原规则失败结算，提示先核实是否执行。后到且尚未交付的调用继续保留。
 - `unregister(jamId, message)` 先 `failAll`，清理计时器，标记 `closed`，并把非空工具表写入 `jamToolCache`。
+- **结算原因与有界终态**：`ToolBridgeHub.finish` 为每个终态记录本地枚举 `settlementReason`（`client_result`、`upstream_cancel`、`tool_timeout`、`missing_result`、`declaration_changed`、`unregister`、`caller_abort`、`fail_all` 等，其他值归一化）；`bridge_delivery` 的 `settled` 事件附带 `settlementReason`、`offered`、`pendingCount` 等匿名计数。`InvocationRegistry` 在沿用 30 分钟 TTL、256 条和 32 MiB 正文容量的结果缓存上提供 `terminalOf(jamId, callId)` 与 `cancelledBatch(jamId, deliveries, { markLate })`，仅保存/返回本地状态字段（`deliveryId`、`generation`、`settlementReason`、`offered`、`settledAt`、`invocationState`、`clientState`、`delivered`/`accepted`），不持久化原始工具参数、命令或结果正文。`invocation-router` 对取消与带 `wait`/`hold` 的轮询输出脱敏 `invocation_cancel`、`invocation_poll`；`device_response_dropped` 可附 `cause` 枚举。
+- **上游显式取消后的迟到回填恢复**：`tool-recovery.mjs` 的 `hasCancelledOffer` / `canResumeCancelledOffer` / `classifyLateToolReturn` 与 `turn-reuse.mjs` 的 `recoverCancelled` 处理整批已交付调用被上游 `POST /v1/invocations/\u003cid\u003e/cancel` 或逐项显式取消后的迟到回填。必须逐项核对原桥、generation、clientRoot、完整历史、交付集合与严格一一对应的真实回填（排除占位 `isSyntheticToolResult`），且本批全部处于 `upstream_cancel` 终态、无本批活跃 pending/订阅、后到 pending 保留不 `failAll`，且尚未消耗一次性恢复机会，并先只读探测原线程为 `idle`/`failed`。纯迟到回填与 DSH 后台任务自动通知（`source.kind === "tool-jobs"` 等）只做本地确认（记录 `late_tool_return` 事件，响应 `LATE_RETURN_NOTICE` 与 `done`），不消费一次性提问机会、不续订/不关闭原桥、不重执行或转发结果；真实新追问则认领独立的文字恢复分支（`recoveryTextOnly`），仅提交新增问题，不重放旧工具结果。显式取消终态不可被迟到结果覆盖，`tool-session` 在订阅确认后复核对象仍为当前有效 pending 才结算。与 `tool_timeout` 的本机超时恢复路径（`allTimedOut`/`canResumeOffer`）严格分离。
 
 ### 5.10 根目录选择与重定向
 
@@ -474,6 +476,15 @@ Responses 按账号和组织查找 `previous_response_id`。引用失效时，�
 
 - `application/turn-projection.mjs` 的 `classifyMessage` 将消息归为 `system`、`core`、`snapshot`、`tool_image_echo`、`turn_update` 或 `clock_reminder`。`projectMessages` 返回逐条 `classes`，以及分别对应正文、更新和时钟提醒的 `coreIndexes`、`updateIndexes`、`clockIndexes`。下标始终指向原消息，`sentCount` 和附件归属沿用原坐标。
 - `turn-history.mjs`、`turn-decision.mjs` 和 `tool-recovery.mjs` 共享 `inspectMessage` 或相应判定函数。全历史更新用 `isTurnUpdate`，工具批次识别和增量保留原有 `isSnapshotOnly` 判据。宿主换代恢复还用 `isTurnUpdate` 排除只有更新而没有新问题的输入。独立工作目录或日期快照的分类不扩大可省略的回填范围。工具历史仅可按 `standaloneClock` 规则略过独立的短时钟提醒，带时区及 elapsed 的完整帧仍参与核对。
+
+**DSH 侧边对话继承未闭合工具批次**
+
+- `prepareTurnReuse` 在计算 `incoming` 和 `nativeReturn` 之前调用 `sidechat-fork.mjs` 的 `inspectSidechat`。只检查 `role: tool`。Chat Completions 与 Responses 共用 `messageEvidence`，仅保留已知错误码、错误名、合成消息 ID、错误标志及必要的辅助来源。即使转换后只剩正文，仍可识别以 `The history inherited by this branch records this tool call starting but does not include its result` 或 `The history inherited by this branch has no record of this tool call starting` 开头的完整句子。
+- `TOOL_OUTCOME_UNKNOWN` / `ToolOutcomeUnknownError` 与 `TOOL_NOT_STARTED` / `ToolNotStartedError` 也见于崩溃修复。仅有这些字段时禁止结算。缺少模板时，须有与调用编号相符的 `forked-tool-result-<callId>-` 前缀及已知错误字段或错误标志。中断占位、信号冲突、混入真实结果、重复或缺失编号都拒收。`latestToolReturn`、`verifyToolReturn` 和超时恢复的 `recoveryQuestions` 也排除合成结果。用户引用模板不会触发识别。
+- 首轮要求原生桥和实时通道可用、有声明范围、完整历史、非增量、无 `previous_response_id`。合并 Responses 拆开的并行调用核对 `replyHash`。助手调用和占位结果须唯一且一一对应。按账号、组织、模型、目标、客户端目录、`heldTool`、`toolRecovery` 的 `batchHash/count/sentCount/prefixHash` 筛出唯一父记录，核对磁盘基线。已有声明只能匹配同族，新窗口使用不同声明时仍须唯一命中。若本机存在原桥，还要核对同 jam 的 `offeredCallIds`、待办对象与全局索引。
+- 已发非系统前缀必须精确匹配 `sentHistory`，或仅撤下一条用 `withoutMemory` 复核的旧记忆。空的 `memory-snapshot-retired` developer 项按系统项处理。占位批次之后须有一条明确的新用户问题。独立的 PTC 环境重置提醒（`ptc-mode`）、时间提醒、运行环境更新、新记忆、工具图片及系统项不充当问题。仅快照、后台任务通知和压缩摘要不能开分支。
+- `sidechatScope` 在一次同步读取内完成父记录核验，不取得父锁。由当前声明、账号、组织、模型、目标、目录摘要、调用批次摘要和侧边首问摘要派生独立声明键。相同声明下的不同问题各自取锁。只在子锁下创建并注册新 jam，核对返回编号。`ConversationRegistry.bindSidechat` 通过 `replaceJamIfCurrent` 将空占位和新响应引用一次提交，沿用版本 1 快照、容量和三方合并守卫。父线程在子线程创建期间可以正常回填。子分支没有父族的 `forkOf`，父线程推进后也能按子键独立复用。
+- 原始协议消息用于 `sentCount`、前缀、回声和附件下标。`sidechatMessages` 只向新线程发送文字背景和新问题，过滤历史调用、结果、工具图片和旧附件标记。首轮只上传新问题原下标上的附件，禁用强制调用，注册空工具表、`toolChoice: "none"` 和 `recoveryTextOnly`。后续完整历史须命中子分支前缀和答复或经核验的记忆换位，工具按子线程自身的声明和交付集合处理。缺失、重复或冲突时拒绝重建，不用原始继承历史轮换线程或生成压缩摘要。
 
 **会话键与复用判断**
 
@@ -848,7 +859,7 @@ Responses 按账号和组织查找 `previous_response_id`。引用失效时，�
 - 默认沿用普通会话规则。只有启用 §8.3 并匹配显式登记的摘要票据才隔离摘要。正文关键词和用途头不能代替票据。
 - `MAGPIE_CAPY_REALTIME=0` 同时关闭线程复用与原生工具桥主轨（回退旧 JSON 信封）。
 - `ToolBridgeHub` 类默认 `waitMs = 300000`，但 `index.mjs` 传入默认 `900000`。
-- CHANGELOG 0.4.1 的「621 pass / 45/45」是历史数字。当前门禁 10/10，语义测试 2822/2822。v1.1.0 新增 64 项回归，覆盖额度与自检、广告续跑与保活、工具回退和上游兼容处理。Capy Desktop `0.14.1` 定向适配新增 38 项回归，P0 云端压缩续流新增 32 项，P1 跨客户端压缩适配新增 55 项。短效 JWT 与原生工具阻断引导新增 35 项回归。R1–R4 在 2379 项基础上新增 114 项（线程状态与消息投影 52、设备帧与调用路由 9、流处理与工具映射 34、SQLite 存储 19）。阶段 21 后真机联调修复曾新增 2 项回归（`capy-device` ULID + 主目录回读、`capy-compaction-bridge` 运行期热开/热关），阶段 21 新增审查与直测 247 项（`capy-turn-reuse` 43 项、`capy-tool-session` +19 项、`capy-platform-audit` 101 项、`capy-domain-audit` 60 项、`capy-services-audit` 24 项），阶段 20 新增审查与直测 186 项（`capy-turn-prompt-rotation` 48 项、`capy-protocol-audit` 62 项、`capy-adapters-audit` 68 项、`capy-stage15-19-audit` 8 项），阶段 15C–19 新增测试 351 项。从 v0.4.1 至今删除了 29 个模板遗留测试文件。
+- CHANGELOG 0.4.1 的「621 pass / 45/45」是历史数字。当前门禁 10/10，语义测试 2875/2875，含 DSH 侧边对话隔离与合成工具结果识别（27 项）及显式取消终态/迟到回填恢复（26 项）新增回归。v1.1.0 新增 64 项回归，覆盖额度与自检、广告续跑与保活、工具回退和上游兼容处理。Capy Desktop `0.14.1` 定向适配新增 38 项回归，P0 云端压缩续流新增 32 项，P1 跨客户端压缩适配新增 55 项。短效 JWT 与原生工具阻断引导新增 35 项回归。R1–R4 在 2379 项基础上新增 114 项（线程状态与消息投影 52、设备帧与调用路由 9、流处理与工具映射 34、SQLite 存储 19）。阶段 21 后真机联调修复曾新增 2 项回归（`capy-device` ULID + 主目录回读、`capy-compaction-bridge` 运行期热开/热关），阶段 21 新增审查与直测 247 项（`capy-turn-reuse` 43 项、`capy-tool-session` +19 项、`capy-platform-audit` 101 项、`capy-domain-audit` 60 项、`capy-services-audit` 24 项），阶段 20 新增审查与直测 186 项（`capy-turn-prompt-rotation` 48 项、`capy-protocol-audit` 62 项、`capy-adapters-audit` 68 项、`capy-stage15-19-audit` 8 项），阶段 15C–19 新增测试 351 项。从 v0.4.1 至今删除了 29 个模板遗留测试文件。
 
 ### 13.3 参考源
 

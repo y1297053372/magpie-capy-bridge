@@ -1,6 +1,6 @@
 import { CapyError, missingFinalReply, toOpenAiError } from "../domain/errors.mjs";
 import { encodeSseKeepalive } from "./sse.mjs";
-import { completeText, createDeltaReader, normalizeUsage, outputCalls, streamEvent, stringifyToolValue } from "./openai.mjs";
+import { completeText, createDeltaReader, messageEvidence, normalizeUsage, outputCalls, streamEvent, stringifyToolValue } from "./openai.mjs";
 
 function isRecord(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -115,7 +115,7 @@ function convertInput(input) {
         toolCallId: callId,
         name: typeof item.name === "string" && item.name ? item.name : "tool",
         content: outputText(item.output),
-        ...item.isError === true || item.is_error === true ? { isError: true } : {},
+        ...messageEvidence("tool", item),
       });
       continue;
     }
@@ -130,7 +130,7 @@ function convertInput(input) {
         content: convertContent(item.content),
         ...typeof item.name === "string" ? { name: item.name } : {},
         ...typeof item.tool_call_id === "string" ? { toolCallId: item.tool_call_id } : {},
-        ...role === "tool" && (item.isError === true || item.is_error === true) ? { isError: true } : {},
+        ...messageEvidence(role, item),
       });
     }
   }

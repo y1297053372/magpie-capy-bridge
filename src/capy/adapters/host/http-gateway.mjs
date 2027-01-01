@@ -6,6 +6,7 @@ import { estimateTokens, estimateTokensOfMessages } from "../platform/token-esti
 import { collectAttachments } from "../../application/attachments.mjs"
 import { withFreshJwt } from "../../application/session-jwt.mjs"
 import { latestToolReturn } from "../../application/tool-recovery.mjs"
+import { isSyntheticToolResult } from "../../application/sidechat-fork.mjs"
 import { redirectFrameworkReadStream } from "../../application/framework-reads.mjs"
 import { applyResponseOptions, parseResponseOptions, responseFormatDirective } from "../../application/request-options.mjs"
 import { guardRegionRefusalStream } from "../../application/response-guards.mjs"
@@ -344,7 +345,8 @@ function outputEvents(events, request, run, responseOptions, { toolsEnabled, log
   let stream = guardRegionRefusalStream(sanitizeMessageUserStream(events))
   if (toolsEnabled && request.tools?.length) {
     const allowedNames = request.tools.map(tool => tool.function.name)
-    const toolLimits = learnToolLimits(request.messages)
+    const inherited = request.messages.findLastIndex(isSyntheticToolResult)
+    const toolLimits = learnToolLimits(inherited < 0 ? request.messages : request.messages.slice(inherited + 1))
     if (toolLimits.size > 0) logger.event("tool_limits_learned", { limits: [...toolLimits] })
     const sniffed = sniffToolStream(stream, allowedNames, undefined, () => {
       if (!run.recoveryTextOnly) run.toolCallDetected = true
@@ -399,6 +401,8 @@ async function handleCompletion(deps, { session, input, init, route, signal, isR
   const directive = responseFormatDirective(responseOptions.responseFormat)
   if (directive) request.responseDirective = directive
   const messages = sanitizeMessageUserMessages(request.messages)
+  if ((body.previous_response_id || (isResponses && request.conversationId)) && messages.some(isSyntheticToolResult))
+    throw unconfirmedToolResult("侧边对话不能借用原会话的响应引用或增量输入。")
   const workDir = decodeHeaderPath(requestHeader(input, init, "x-magpie-work-dir"))
   const clientWorkDir = clientWorkDirOf(input, init, messages)
   const promptTokens = estimateTokensOfMessages(messages)
@@ -437,6 +441,7 @@ async function handleCompletion(deps, { session, input, init, route, signal, isR
     ...(model?.ads === true ? { adsModel: true } : {}),
     conversation: request.conversationId ? { ...conversation, conversationId: request.conversationId } : conversation,
     ...(previousEntry ? { reuseEntry: previousEntry } : {}),
+    ...(body.previous_response_id ? { hasPreviousResponseId: true } : {}),
     ...(isResponses && (request.conversationId || request.previousResponseId) ? { deltaInput: true } : {}),
     ...(compaction ? { compaction } : {}),
     ...(!compaction?.summary && isResponses && request.store !== false ? { responseId } : {}),

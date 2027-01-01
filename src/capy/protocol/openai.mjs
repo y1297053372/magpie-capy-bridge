@@ -39,6 +39,26 @@ export function parseChatRequest(body) {
     ...conversationId ? { conversationId } : {}
   };
 }
+// 只保留核对合成结果和辅助消息所需的字段，不透传任意错误对象或来源数据。
+export function messageEvidence(role, value) {
+  if (role === "user" && ["ptc-mode", "tool-jobs", "memory-snapshot-retired"].includes(value.source?.kind))
+    return { source: { kind: value.source.kind } };
+  if (role !== "tool") return {};
+  const { id, error } = value;
+  const code = error?.code ?? value.errorCode ?? value.error_code ?? value.code;
+  const name = error?.name ?? value.errorName ?? value.error_name;
+  const evidence = {
+    ...["TOOL_OUTCOME_UNKNOWN", "TOOL_NOT_STARTED"].includes(code) ? { code } : {},
+    ...["ToolOutcomeUnknownError", "ToolNotStartedError"].includes(name) ? { name } : {},
+  };
+  return {
+    ...value.isError === true || value.is_error === true ? { isError: true }
+      : value.isError === false || value.is_error === false ? { isError: false } : {},
+    ...typeof id === "string" && /^(forked|interrupted)-tool-result-/u.test(id) ? { id } : {},
+    ...evidence.code || evidence.name ? { error: evidence } : {},
+  };
+}
+
 function parseMessage(value) {
   if (!isRecord(value))
     throw invalid("messages 里有非对象项");
@@ -53,7 +73,7 @@ function parseMessage(value) {
     content,
     ...typeof value.name === "string" ? { name: value.name } : {},
     ...typeof value.tool_call_id === "string" ? { toolCallId: value.tool_call_id } : {},
-    ...role === "tool" && (value.isError === true || value.is_error === true) ? { isError: true } : {},
+    ...messageEvidence(role, value),
     ...toolCalls ? { toolCalls } : {}
   };
 }

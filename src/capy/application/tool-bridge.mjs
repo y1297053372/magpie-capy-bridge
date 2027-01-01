@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { InvocationRegistry } from "./invocations.mjs";
+import { InvocationRegistry, settlementReason } from "./invocations.mjs";
 import { JamSession } from "./jam-session.mjs";
 import {
   PROXY_TOOL_NAME, buildClientCall, buildProxyCall, clientReadRefusal, forcedToolName,
@@ -118,7 +118,7 @@ export class ToolBridgeHub {
     return ++this.requestSerial;
   }
   // 编号仅在本次桥实例有效。连接写入没有服务端确认帧，不能据此宣称上游已接收。
-  delivery(phase, { call, request, connection, count, elapsedMs } = {}) {
+  delivery(phase, { call, request, connection, count, elapsedMs, reason, offered, pendingCount } = {}) {
     try {
       this.logger?.event?.("bridge_delivery", {
         host: this.host, phase, confirmed: null,
@@ -127,6 +127,8 @@ export class ToolBridgeHub {
         ...Number.isSafeInteger(connection) ? { connection } : {},
         ...Number.isSafeInteger(count) ? { count } : {},
         ...Number.isSafeInteger(elapsedMs) ? { elapsedMs } : {},
+        ...phase === "settled" ? { settlementReason: settlementReason(reason), offered: offered === true } : {},
+        ...Number.isSafeInteger(pendingCount) ? { pendingCount } : {},
       });
     } catch {} // 观测失败不能改变交付结果。
   }
@@ -431,7 +433,8 @@ export class ToolBridgeHub {
       if (!tool || context.toolChoice === "none" || (forced && forced !== name)
           || pending.clientRoot !== context.clientRoot
           || !isDeepStrictEqual(tool.parameters, pending.clientParameters)) {
-        this.finish(pending, failureResult("客户端工具声明、工作目录或调用限制已变化，本次调用未交付。请检查当前可用工具。"));
+        this.finish(pending, failureResult("客户端工具声明、工作目录或调用限制已变化，本次调用未交付。请检查当前可用工具。"),
+          { reason: "declaration_changed" });
         continue;
       }
       ready.push(pending.call);
@@ -549,6 +552,7 @@ export class ToolBridgeHub {
   enqueue(context, pending) {
     const { callId, call } = pending;
     pending.deliveryId = ++this.callSerial;
+    pending.clientState = "queued";
     this.delivery("queued", { call: pending.deliveryId });
     pending.clientRoot = context.clientRoot;
     context.pending.set(callId, pending);
@@ -558,11 +562,23 @@ export class ToolBridgeHub {
     this.scheduleBatch(context);
     return { held: true, callId };
   }
-  finish(pending, result) {
+  finish(pending, result, { reason = "tool_failure" } = {}) {
     if (!pending || pending.settled)
       return;
     const context = this.contexts.get(pending.jamId);
+    pending.offered = pending.offered === true || context?.offeredCallIds?.has(pending.callId) === true;
+    if (reason === "upstream_cancel" && pending.offered && context?.recoveryOffer?.ids.has(pending.callId))
+      context.recoveryOffer.cancelled = true;
     context?.pending.delete(pending.callId);
+    if (context && !pending.offered) {
+      // 未交付就取消的项不应把参数留在待投递队列里。
+      context.roundCalls = context.roundCalls.filter(item => item.callId !== pending.callId);
+      context.pendingEvents = context.pendingEvents.filter(event => {
+        if (event.type !== "held_tool") return true;
+        event.calls = event.calls.filter(call => call.id !== pending.callId);
+        return event.calls.length > 0;
+      });
+    }
     if (context && context.pending.size === 0 && context.toolTimer) {
       clearTimeout(context.toolTimer);
       context.toolTimer = null;
@@ -570,8 +586,9 @@ export class ToolBridgeHub {
       this.scheduleToolTimer(context);
     }
     this.pendingByCall.delete(pending.callId);
-    this.delivery("settled", { call: pending.deliveryId, elapsedMs: Math.max(0, this.now() - pending.createdAt) });
-    if (this.invocations.complete(pending, ok(result)) && !pending.completion.accepted)
+    this.delivery("settled", { call: pending.deliveryId, elapsedMs: Math.max(0, this.now() - pending.createdAt),
+      reason, offered: pending.offered, pendingCount: context?.pending.size });
+    if (this.invocations.complete(pending, ok(result), { reason }) && !pending.completion.accepted)
       this.delivery("buffered", { call: pending.deliveryId });
   }
   waitForInvocation(invocationId, respond, owner) {
@@ -585,7 +602,7 @@ export class ToolBridgeHub {
     if (!pending || pending.jamId !== jamId)
       return false;
     if (pending.image) {
-      this.finish(pending, shapeImageResult(pending.originalPath, result));
+      this.finish(pending, shapeImageResult(pending.originalPath, result), { reason: "client_result" });
       return true;
     }
     const exitCode = Number(result?.exitCode);
@@ -599,17 +616,17 @@ export class ToolBridgeHub {
       shellFallback: pending.readFallback === true,
     });
     this.appendNewToolsNotice(jamId, shaped);
-    this.finish(pending, shaped);
+    this.finish(pending, shaped, { reason: "client_result" });
     return true;
   }
-  fail(jamId, toolCallId, message) {
+  fail(jamId, toolCallId, message, { reason = "tool_failure" } = {}) {
     const pending = this.pendingByCall.get(toolCallId);
     if (!pending || pending.jamId !== jamId)
       return false;
-    this.finish(pending, failureResult(message));
+    this.finish(pending, failureResult(message), { reason });
     return true;
   }
-  failAll(jamId, message) {
+  failAll(jamId, message, { reason = "fail_all" } = {}) {
     const context = this.contexts.get(jamId);
     if (!context)
       return 0;
@@ -617,7 +634,7 @@ export class ToolBridgeHub {
     const baseText = String(message ?? "工具桥已关闭").trim() || "工具桥已关闭";
     const text = baseText.includes(UNRETURNED_TOOL_CAUTION) ? baseText : `${baseText} ${UNRETURNED_TOOL_CAUTION}`;
     for (const pending of [...context.pending.values()]) {
-      this.finish(pending, failureResult(text));
+      this.finish(pending, failureResult(text), { reason });
       count += 1;
     }
     return count;
@@ -626,7 +643,7 @@ export class ToolBridgeHub {
     const context = this.contexts.get(jamId);
     if (!context)
       return;
-    this.failAll(jamId, message);
+    this.failAll(jamId, message, { reason: "unregister" });
     if (context.batchTimer) {
       clearTimeout(context.batchTimer);
       context.batchTimer = null;
@@ -647,7 +664,7 @@ export class ToolBridgeHub {
     this.contexts.delete(jamId);
   }
   cancel(jamId, message = "调用方已取消") {
-    this.failAll(jamId, message);
+    this.failAll(jamId, message, { reason: "caller_abort" });
     this.unregister(jamId, message);
     this.closeSession(jamId);
   }
@@ -695,7 +712,7 @@ export class ToolBridgeHub {
     // 只有原桥确实尝试交付过的调用，才能用于诊断客户端迟到回填。
     if (this.contexts.get(pending.jamId)?.offeredCallIds?.has(pending.callId))
       pending.timedOutAfterMs = this.waitMs;
-    this.finish(pending, failureResult(toolTimeoutMessage(this.waitMs, label)));
+    this.finish(pending, failureResult(toolTimeoutMessage(this.waitMs, label)), { reason: "tool_timeout" });
   }
   handleTimeout(jamId) {
     const context = this.contexts.get(jamId);

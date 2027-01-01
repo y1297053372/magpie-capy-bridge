@@ -7,8 +7,9 @@ import {
   streamCompactionSummary, threadState, waitForIdle,
 } from "./thread-ops.mjs";
 import { messageDigestsOf } from "./conversation.mjs";
-import { latestToolReturn, recoverStaleHeldTool, verifyToolReturn } from "./tool-recovery.mjs";
+import { LATE_RETURN_NOTICE, latestToolReturn, recoverStaleHeldTool, verifyToolReturn } from "./tool-recovery.mjs";
 import { prepareTurnReuse } from "./turn-reuse.mjs";
+import { isSyntheticToolResult } from "./sidechat-fork.mjs";
 import { beginThreadTransition } from "./thread-transition.mjs";
 import { prepareContextRotation, rotationConfigOf } from "./context-rotation.mjs";
 import { buildTurnPrompt, filterSuppliedFiles, selectAttachmentScope } from "./turn-prompt.mjs";
@@ -111,6 +112,7 @@ async function* prepareAttachments(ctx, preflightFiles) {
     while (attachmentTypes.size > 256) attachmentTypes.delete(attachmentTypes.keys().next().value);
   };
   const { selectedIndexes, deltaStart } = selectAttachmentScope({
+    sidechat: reuse.sidechat,
     messages: request.messages, deltaMessages, reused: reuse.reused, interruptedRecovery, timedOutRecovery, historyRecovery, memoryTurn,
   });
   const uploadRange = async (start, end) => {
@@ -295,6 +297,8 @@ export class ChatUseCase {
   }
   async* streamTurn(session, request, run, acquire, release, preflightFiles, compaction) {
     if (compaction?.summary) {
+      if (request.messages.some(isSyntheticToolResult))
+        throw new CapyError("invalid_request", "侧边对话继承的工具历史无法直接用于摘要");
       yield* this.streamCompactionSummary(session, request, run, preflightFiles, run.modelId ?? request.model);
       return;
     }
@@ -312,6 +316,16 @@ export class ChatUseCase {
       resolveTarget: this.resolveTarget.bind(this), readThreadDetail: this.readThreadDetail.bind(this),
       threadState: this.threadState.bind(this), offersByEntry: this.offersByEntry, timeoutInterrupts: this.timeoutInterrupts,
     });
+    if (reuse.localConfirmation) {
+      if (preflightFiles) yield ATTACHMENTS_READY;
+      reuse.checks.checkRecoverySource(reuse.acquired.entry);
+      reuse.cancelledRecovery.offer.acknowledged = true;
+      run.historyKind = "late_tool_return";
+      release();
+      yield { type: "delta", text: LATE_RETURN_NOTICE };
+      yield { type: "done" };
+      return;
+    }
     const continuation = Boolean(reuse.returnBatch?.results.length);
     const ctx = {
       chat: this, options: this.options, session, request, run, withJwt, account, modelId, adsModel, compaction,

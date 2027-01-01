@@ -11,12 +11,14 @@ import { verifiedPoints } from "./history-digest.mjs";
 import { isToolImageEcho } from "./turn-projection.mjs";
 import { resolveCompactionSwitchMode } from "./compaction-detect.mjs";
 import {
-  canResumeOffer, interruptedInput, latestToolReturn, recoverStaleHeldTool,
+  canResumeCancelledOffer, canResumeOffer, classifyLateToolReturn, hasCancelledOffer, interruptedInput,
+  latestToolReturn, recoverStaleHeldTool,
   recoveryInput, recoveryQuestions, repeatedToolReturn,
   verifyRecoveryRoot, verifyToolReturn,
 } from "./tool-recovery.mjs";
 import { isContextOnly, decideTurn, hasInterruptedTurn, needsReuseProbe } from "./turn-decision.mjs";
 import { HISTORY_RECOVERY_INSTRUCTION } from "./turn-prompt.mjs";
+import { inspectSidechat, sidechatScope } from "./sidechat-fork.mjs";
 
 const PROBE_TIMEOUT_MS = 6000;
 
@@ -131,10 +133,17 @@ function createReuseChecks(ctx) {
   const checkRecoverySource = (candidate) => {
     assertCurrent(candidate);
     checkDisk();
-    if (hasPending(candidate.jamId) || timeoutInterrupts.has(candidate.jamId)
-      || toolBridgeHub.contextOf?.(candidate.jamId) || toolBridgeHub.sessionOf?.(candidate.jamId)
-      || hasReservation(candidate.jamId))
+    if (hasPending(candidate.jamId) || timeoutInterrupts.has(candidate.jamId) || hasReservation(candidate.jamId)
+      || toolBridgeHub.sessionOf?.(candidate.jamId))
       throw threadUnavailable("pending");
+    const late = reuse.cancelledRecovery;
+    if (late) {
+      if (!reuse.acquired?.isCurrent?.() || declaredKey() !== reuse.key
+        || (run.currentClientRoot && run.currentClientRoot() !== bridgeClientRoot)
+        || !canResumeCancelledOffer(candidate, late.offer, {
+          hub: toolBridgeHub, offersByEntry, clientRoot: bridgeClientRoot, claim: late.claim,
+        })) throw unconfirmedToolResult();
+    } else if (toolBridgeHub.contextOf?.(candidate.jamId)) throw threadUnavailable("pending");
   };
   const checkInterruptedSource = candidate => {
     checkRecoverySource(candidate);
@@ -331,6 +340,7 @@ async function reusePrevious(ctx, candidate) {
 
   assertCurrent(candidate);
   checkRecoveryRoot(ctx, candidate);
+  if (hasCancelledOffer(ctx.toolBridgeHub, candidate)) throw unconfirmedToolResult();
   // previous_response_id 允许纯增量，也兼容带已发前缀的完整输入。
   const offset = candidate.sentCount > 0 && hashDigests(reuse.inputDigests().slice(0, candidate.sentCount)) === candidate.prefixHash
     ? candidate.sentCount : incoming ? shiftedHistoryOffset(reuse.inputDigests(), candidate.sentHistory) : -1;
@@ -404,6 +414,10 @@ function selectConversation(ctx) {
     allowShort: (toolBridgeActive && toolBridge) || Boolean(resultJam),
     clientWorkDir: bridgeClientRoot || (resultJam && toolBridgeHub.contextOf?.(resultJam)?.clientRoot),
   });
+  if (reuse.sidechat) {
+    if (weak) throw unconfirmedToolResult();
+    key = sidechatScope(ctx, key);
+  }
   if (key && weak) {
     reuse.derived = derivedHistory(key, request.messages, inputDigests());
     key = options.conversations.keyForDerived(reuse.derived, hasPending, resultJam);
@@ -459,7 +473,7 @@ function claimCompaction(ctx, candidate, sameScope) {
 function planConversation(ctx, candidate, sameScope) {
   const { options, request, run, incoming, nativeReturn, toolBridgeHub, compaction, reuse } = ctx;
   const { history, derived, inputDigests, hasPending, checks: { historyBlocked } } = reuse;
-  claimCompaction(ctx, candidate, sameScope);
+  if (!reuse.sidechat) claimCompaction(ctx, candidate, sameScope);
   if (compaction?.claim) return { action: "compact" };
   const compactionSwitchMode = resolveCompactionSwitchMode(options.compactionSwitchMode);
   const plan = decideTurn(candidate, {
@@ -468,6 +482,20 @@ function planConversation(ctx, candidate, sameScope) {
     deltaInput: run.deltaInput, toolReturn: nativeReturn ? incoming : null, now: options.clock.now(),
   });
   const { invalid } = plan;
+  if (reuse.sidechat) {
+    // 子支仅允许新建或在已核对的原始前缀后续发。禁止在缺失、重放或换支时整段重建。
+    if (reuse.sidechat.opening) {
+      if (plan.action !== "create" || toolChoiceRequiresCall(request.toolChoice)) throw unconfirmedToolResult();
+      reuse.toolBridgeActive = true;
+      run.recoveryTextOnly = true;
+    } else if (!sameScope || plan.action !== "reuse" || !["matched", "system_shift", "memory_shift"].includes(plan.kind)) {
+      throw unconfirmedToolResult();
+    } else if (!candidate.heldTool && plan.kind !== "memory_shift") {
+      const echo = request.messages[inputDigests().findIndex((d, i) => i >= plan.start && d !== "system")];
+      if (!candidate.replyHash || replyDigest(echo) !== candidate.replyHash) throw unconfirmedToolResult();
+    }
+    plan.missing = "reject";
+  }
   if (invalid) {
     const { reason, prefixMatch, mismatch } = invalid;
     options.logger?.event?.("reuse_invalid", {
@@ -581,6 +609,64 @@ async function recoverTools(ctx, candidate, plan, { allowHostRestart = false } =
   run.recoveryTextOnly = true;
 }
 
+// 显式取消后原桥仍在。仅给同一交付批次做本地确认，或认领一个独立、只读原线程的文字分支。
+async function recoverCancelled(ctx, candidate, sameScope, prepareDevice) {
+  const { options, request, run, reuse, toolBridgeHub: hub, offersByEntry, bridgeClientRoot } = ctx;
+  const offer = offersByEntry.get(candidate);
+  const observe = (decision, notification = false) => {
+    try {
+      options.logger?.event?.("late_tool_return", {
+        host: hub.host, count: offer?.ids.size ?? 0, settlementReason: "upstream_cancel", decision, notification,
+      });
+    } catch {}
+  };
+  if (!sameScope || !reuse.declaredScope || reuse.sidechat || run.deltaInput || run.reuseEntry
+    || request.previousResponseId || run.hasPreviousResponseId || options.nativeBridgePrimary === false
+    || !reuse.useHeadless || !candidate.useHeadless || !offer || candidate.recoveryAttempt) {
+    observe("scope_rejected");
+    throw unconfirmedToolResult();
+  }
+  const input = classifyLateToolReturn(candidate, offer, request.messages, reuse.inputDigests());
+  if (!input) {
+    observe("history_rejected");
+    throw unconfirmedToolResult();
+  }
+  const { indexes, notification } = input;
+  const check = () => reuse.checks.checkRecoverySource(candidate);
+  reuse.cancelledRecovery = { offer };
+  try {
+    check();
+    if (indexes.size) {
+      if (toolChoiceRequiresCall(request.toolChoice) || run.files?.length
+        || !options.conversations.canRecover(candidate, run.responseId)) throw unconfirmedToolResult();
+      const prompt = buildPrompt(Array.from(indexes, i => request.messages[i]), {
+        toolInstruction: [ctx.responseDirective, "上游已取消之前的工具请求。", HISTORY_RECOVERY_INSTRUCTION].filter(Boolean).join("\n"),
+        nonce: options.ids.uuid(), allowTruncation: false,
+      });
+      if (prompt === null) throw unconfirmedToolResult();
+      await prepareDevice();
+      check();
+      const state = await reuse.probeState(candidate, undefined, true, true);
+      if (!["idle", "failed"].includes(state)) throw threadUnavailable(state);
+      check();
+      reuse.historyRecovery = { indexes, prompt, state };
+      reuse.entry = candidate;
+      reuse.historyKind = "recovered";
+      reuse.toolBridgeActive = true;
+    } else {
+      // 自动通知和纯回填不消耗一次性提问机会，也不注册、续订或关闭原桥。
+      reuse.localConfirmation = true;
+    }
+    if (!canResumeCancelledOffer(candidate, offer, { hub, offersByEntry, clientRoot: bridgeClientRoot, markLate: true }))
+      throw unconfirmedToolResult();
+  } catch (error) {
+    observe("blocked", notification);
+    throw error;
+  }
+  run.recoveryTextOnly = true;
+  observe(indexes.size ? "question" : "acknowledge", notification);
+}
+
 function prepareReuseInput(ctx, candidate, plan, sameScope) {
   const { options, run, request, promptInstruction, reuse } = ctx;
   const { historyBlocked, checkMemorySource } = reuse.checks;
@@ -670,7 +756,7 @@ async function applyConversationPlan(ctx, candidate, plan, sameScope, prepareDev
     }
   } else if (state === "missing") {
     return dropForRebuild(ctx, candidate, plan, deltaConversation);
-  } else if (!invalid && state === "busy" && recoverStaleHeldTool(options, key, candidate, reuse.hasReservation)) {
+  } else if (!reuse.sidechat && !invalid && state === "busy" && recoverStaleHeldTool(options, key, candidate, reuse.hasReservation)) {
     reuse.selfHealed = true;
     return dropForRebuild(ctx, candidate, plan, deltaConversation);
   } else {
@@ -725,6 +811,8 @@ async function reuseConversation(ctx) {
     if (candidate.jamId) checkRecoveryRoot(ctx, candidate);
     const sameScope = candidate.accountKey === account && candidate.orgId === session.orgId
       && candidate.modelId === modelId && candidate.targetKey === targetKey;
+    if (hasCancelledOffer(ctx.toolBridgeHub, candidate))
+      return recoverCancelled(ctx, candidate, sameScope, prepareDevice);
     const plan = planConversation(ctx, candidate, sameScope);
     await applyConversationPlan(ctx, candidate, plan, sameScope, prepareDevice, deltaConversation);
   }
@@ -743,13 +831,17 @@ export async function prepareTurnReuse({
   const hasPending = (jamId) => Boolean(toolBridgeHub?.hasPending?.(jamId) || toolBridgeHub?.pendingFor?.(jamId)?.length);
   // 设备请求可能已在隧道登记，但尚未进入工具桥队列。
   const hasReservation = jamId => toolBridgeHub?.invocations?.hasPendingForJam?.(jamId);
-  const incoming = toolBridgeHub && realtimeClient ? latestToolReturn(request.messages) : null;
+  const sidechat = inspectSidechat(request.messages);
+  if (sidechat && (run.deltaInput || run.reuseEntry || request.previousResponseId || !options.conversations
+    || options.reuseEnabled === false || !toolBridgeHub || !realtimeAvailable || options.nativeBridgePrimary === false))
+    throw unconfirmedToolResult();
+  const incoming = !sidechat?.opening && toolBridgeHub && realtimeClient ? latestToolReturn(request.messages) : null;
   const nativeReturn = incoming && options.nativeBridgePrimary !== false;
   if (nativeReturn && !incoming.userTail && !realtimeAvailable)
     throw new CapyError("upstream_unavailable", "Capy 实时通道暂时不可用，请稍后重试");
   let digests = compaction?.digests;
   const reuse = {
-    hasPending, hasReservation,
+    hasPending, hasReservation, sidechat,
     inputDigests: () => (digests ??= messageDigestsOf(request.messages)),
     toolBridgeActive: Boolean(toolBridgeHub && realtimeAvailable && Array.isArray(request.tools)),
     reuseAllowed: Boolean(options.conversations && options.reuseEnabled !== false && realtimeAvailable),
@@ -777,7 +869,7 @@ export async function prepareTurnReuse({
   if (interruptedRecovery) reuse.historyKind = "after_tool_error";
   if (timedOutRecovery) reuse.checks.recheckRecovery(entry);
   const switchClaim = compaction?.claim;
-  const historyComplete = !switchClaim && !reuse.autoCompactionSwitch && !historyRecovery && !incremental
+  const historyComplete = !sidechat && !switchClaim && !reuse.autoCompactionSwitch && !historyRecovery && !incremental
     && !(reuse.rewind && entry.heldTool && request.messages.some(m => m.role === "tool"))
     && !run.uploadFiles && !run.fileEntries?.length && !run.files?.length
     && (!reused || (entry.rotationHistoryComplete === true && matchedPrefix

@@ -1,5 +1,9 @@
 import { buildDeltaPrompt, buildPrompt, fitPromptText, textOfContent } from "../domain/chat.mjs";
 import { CapyError } from "../domain/errors.mjs";
+import { sidechatMessages } from "./sidechat-fork.mjs";
+import { classifyMessage } from "./turn-projection.mjs";
+
+const SIDECHAT_INSTRUCTION = "这是独立的侧边对话。继承的工具操作可能已执行，结果未知。请只用文字回答新问题，不要调用工具、重放旧操作或断言操作已经完成。";
 
 export const HISTORY_RECOVERY_INSTRUCTION = "先前的工具操作可能已经生效，结果未确认。不要重复执行，也不要声称已完成。历史只供参考。本轮禁止使用工具，请用文字说明已知进度和不确定之处，回答新增问题。目标不清楚时只询问必要信息。";
 export const HISTORY_RECOVERY_NOTICE = "\n\n（对话已恢复。上次工具操作可能已生效，请先核实结果，避免重复执行。）";
@@ -25,7 +29,7 @@ export function extractUserFollowupText(messages) {
 export function buildTurnPrompt({
   request, run, reused, entry, deltaMessages, continuation, historyKind, transition,
   interruptedRecovery, timedOutRecovery, compactionNotice, nativeBridgePrimary,
-  toolHash, toolInstruction, promptInstruction, turnInstruction, ids,
+  toolHash, toolInstruction, promptInstruction, turnInstruction, ids, sidechat,
 }) {
   let prompt = "";
   if (reused && !continuation) {
@@ -58,7 +62,15 @@ export function buildTurnPrompt({
     }
   }
   if (!reused) {
-    prompt = transition?.prompt ?? buildPrompt(request.messages, { toolInstruction: promptInstruction, nonce: ids.uuid() });
+    if (sidechat) {
+      if (!sidechat.opening) throw new CapyError("invalid_request", "无法确认侧边对话的原线程，已停止重建");
+      prompt = buildPrompt(sidechatMessages(request.messages, sidechat), {
+        toolInstruction: [turnInstruction, SIDECHAT_INSTRUCTION].filter(Boolean).join("\n"), nonce: ids.uuid(), allowTruncation: false,
+      });
+      if (prompt === null) throw new CapyError("invalid_request", "侧边对话文字历史过长，请另开会话并补充必要背景");
+    } else {
+      prompt = transition?.prompt ?? buildPrompt(request.messages, { toolInstruction: promptInstruction, nonce: ids.uuid() });
+    }
   }
   if (compactionNotice && reused)
     prompt = `${compactionNotice}${prompt ? `\n\n${prompt}` : ""}`;
@@ -72,8 +84,17 @@ export function buildTurnPrompt({
 
 // 附件按原始下标选取，不能用剥离回声后的长度。恢复和记忆换位可以选择不连续的消息。
 export function selectAttachmentScope({
-  messages, deltaMessages, reused, interruptedRecovery, timedOutRecovery, historyRecovery, memoryTurn,
+  messages, deltaMessages, reused, interruptedRecovery, timedOutRecovery, historyRecovery, memoryTurn, sidechat,
 }) {
+  if (sidechat?.opening) return { selectedIndexes: new Set([sidechat.question]), deltaStart: sidechat.question };
+  if (sidechat) {
+    const deltaStart = memoryTurn?.indexes[0] ?? messages.length - deltaMessages.length;
+    const selectedIndexes = new Set();
+    for (let i = deltaStart; i < messages.length; i++) {
+      if (messages[i].role === "user" && classifyMessage(messages[i]) === "core") selectedIndexes.add(i);
+    }
+    return { selectedIndexes, deltaStart };
+  }
   const selectedIndexes = interruptedRecovery?.indexes ?? timedOutRecovery?.indexes ?? historyRecovery?.indexes
     ?? (memoryTurn && new Set(memoryTurn.indexes));
   const deltaStart = selectedIndexes ? selectedIndexes.values().next().value

@@ -370,9 +370,12 @@ test("整批工具回填后流报错，交付错误前已在原锁内保存中�
   });
   ctx.continuation = true;
   ctx.recheckReturn = () => log.push("recheck");
+  const { pending } = ctx.track.toolBridgeHub.contextOf(entry.jamId);
+  pending.set(id, { callId: id, jamId: entry.jamId, settled: false });
+  ctx.track.toolBridgeHub.findByCallId = callId => pending.get(callId);
   ctx.track.toolBridgeHub.settle = (jam, callId) => {
     log.push("settle");
-    return jam === entry.jamId && callId === id;
+    return jam === entry.jamId && callId === id && pending.delete(callId);
   };
   assert.deepEqual((await stream.next()).value, { type: "error", error });
   assert.equal(entry.heldTool, false);

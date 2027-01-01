@@ -68,7 +68,7 @@ function bindNew(ctx, event, patch) {
   } = ctx;
   const bindKey = key || (event.bindResponse && run.responseId ? `resp:${run.responseId}` : "");
   if (!bindKey || !conversations) return;
-  const current = conversations.get(bindKey);
+  const current = ctx.sidechat ? acquired?.entry : conversations.get(bindKey);
   if (current && (phaseOfEntry(current).phase === THREAD_PHASE.RETIRED || !(current.generation <= startGeneration))) return;
 
   // 失败时最后一条消息没有确认，条数、前缀和历史摘要必须使用同一截断位置。
@@ -80,6 +80,12 @@ function bindNew(ctx, event, patch) {
     sentHistory: derived || incremental ? undefined : sentHistoryOf(messages, msgDigests, bridgeClientRoot),
     derived: derived?.snapshot,
   };
+  if (ctx.sidechat) {
+    if (event.failed) return;
+    const child = conversations.bindSidechat(acquired, initial, run.responseId);
+    if (!child) throw new CapyError("upstream_unavailable", "未能保存独立的侧边对话，已保留原会话");
+    return child;
+  }
   if (current && acquired && !acquired.busy && current === acquired.entry)
     return conversations.bindIfCurrent(bindKey, current, initial) ? current : undefined;
   return conversations.bind(bindKey, initial);
@@ -111,9 +117,9 @@ function commitTurn(ctx, event, result) {
   if (event.type === "deliver" && reuseAllowed && key && !bound)
     throw new CapyError("invalid_request", "会话已被其他请求更新，未交付本轮工具。请先核对执行状态");
   if (!bound) return;
-  if (event.type === "deliver") rememberOffer(offersByEntry, toolBridgeHub, bound, calls, run.responseId);
+  if (event.type === "deliver") rememberOffer(offersByEntry, toolBridgeHub, bound, calls, run.responseId, conversations);
   else offersByEntry.delete(bound);
-  if (event.bindResponse && run.responseId)
+  if (event.bindResponse && run.responseId && !ctx.sidechat?.opening)
     conversations?.bindResponse(run.responseId, bound);
 }
 
@@ -162,7 +168,7 @@ export function finalizeTurnThread(ctx) {
       return transition.finish(thread?.id, {
         completed: turn.completedNormally, abandoned: event.failed || turn.abandonThread, ...result,
       }, bound => {
-        if (event.type === "deliver") rememberOffer(offersByEntry, toolBridgeHub, bound, calls, run.responseId);
+        if (event.type === "deliver") rememberOffer(offersByEntry, toolBridgeHub, bound, calls, run.responseId, ctx.conversations);
         if (attachmentTypes.size) attachmentTypesByEntry.set(bound, attachmentTypes);
       });
     }

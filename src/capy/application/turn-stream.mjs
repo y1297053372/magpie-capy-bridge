@@ -11,6 +11,7 @@ import { createNativeToolTracker, createToolBridgeLifecycle } from "./tool-sessi
 import { finalizeTurnThread } from "./turn-finalize.mjs";
 import { HISTORY_RECOVERY_INSTRUCTION, HISTORY_RECOVERY_NOTICE } from "./turn-prompt.mjs";
 import { missingRecoveryThread } from "./turn-reuse.mjs";
+import { hashDigests } from "./conversation.mjs";
 
 function isAdsBlocked(error) {
   return isAdsNotLoadedError(error) || error?.detail === "ads_not_loaded" || error?.code === "ads_not_loaded"
@@ -52,7 +53,7 @@ function registerTools(ctx, jamId, recovery) {
       [], HISTORY_RECOVERY_INSTRUCTION, bridgeClientRoot, attachmentTypes);
   } else if (toolBridgeActive) {
     if (reuse.reused && !continuation)
-      toolBridgeHub.failAll(jamId, "调用方没有回传工具结果，请重新发起。");
+      toolBridgeHub.failAll(jamId, "调用方没有回传工具结果，请重新发起。", { reason: "missing_result" });
     chat.registerBridgeContext(jamId, session, request, clientTools, nativeToolBlockReason, bridgeClientRoot, attachmentTypes);
   } else if (toolBridge) {
     options.nativeToolGuard?.block(jamId, nativeToolBlockReason);
@@ -65,7 +66,7 @@ function registerTools(ctx, jamId, recovery) {
 async function replaceMissingThread(ctx) {
   const { options, run, reuse, release, request, track } = ctx;
   const { entry, key, historyKind, timedOutRecovery, interruptedRecovery } = reuse;
-  if (historyKind === "memory_shift") throw threadUnavailable("missing");
+  if (historyKind === "memory_shift" || reuse.sidechat) throw threadUnavailable("missing");
   if (timedOutRecovery || interruptedRecovery || entry?.recoveryRootHash) throw missingRecoveryThread();
   const dropped = key && options.conversations?.dropIfCurrent(key, entry);
   if (!key && entry) entry.dropped = true;
@@ -142,8 +143,11 @@ function checkTransition(ctx, jamId) {
     checkRecoverySource(entry);
     if (!entry.toolRecovery && !toolBridgeHub.invocations.legacyRecoveryReady()) rejectRecovery(entry, "legacy_ledger");
     if (!device?.id || deviceId !== device.id) throw threadUnavailable("offline");
+    if (reuse.cancelledRecovery && (hasPending(jamId) || reuse.hasReservation(jamId)
+      || toolBridgeHub.contextOf(jamId) || toolBridgeHub.sessionOf(jamId))) throw threadUnavailable("pending");
     if (options.conversations.hasJam(jamId) || !options.conversations.claimRecovery(entry, run.responseId, jamId))
       rejectRecovery(entry, "claim_failed");
+    if (reuse.cancelledRecovery) reuse.cancelledRecovery.claim = hashDigests([jamId]);
   }
   if (hasPending(sourceJamId) || jamId === sourceJamId || options.conversations.hasJam(jamId))
     throw new CapyError("upstream_unavailable", "原线程状态已变化，无法轮换");
@@ -156,9 +160,18 @@ async function createThread(ctx) {
   const jamId = `jam_${options.ids.ulid()}`;
   ctx.requestJamId = jamId;
   const requestId = options.ids.ulid();
+  const sidechat = reuse.sidechat?.opening;
   const create = async (promptVariant) => {
     if (transition) checkTransition(ctx, jamId);
-    registerTools(ctx, jamId, historyRecovery);
+    if (sidechat) {
+      reuse.checks.assertCurrent(reuse.acquired.entry);
+      reuse.checks.checkDisk();
+      if (options.conversations.hasJam(jamId) || reuse.hasPending(jamId) || reuse.hasReservation(jamId)
+        || ctx.track.toolBridgeHub.contextOf?.(jamId) || ctx.track.toolBridgeHub.sessionOf?.(jamId)
+        || (run.currentClientRoot && run.currentClientRoot() !== ctx.track.bridgeClientRoot))
+        throw new CapyError("upstream_unavailable", "无法确认独立的侧边线程或工作目录");
+    }
+    registerTools(ctx, jamId, historyRecovery || sidechat);
     if (useHeadless && workspace?.kind === "linked" && workspace.root)
       options.device.bindWorkspace?.(session, jamId, workspace.root);
     try {
@@ -181,14 +194,17 @@ async function createThread(ctx) {
         ...files.length > 0 ? { files } : {},
         ...promptVariant ? { promptVariant } : {}
       };
-      const created = await withJwt(run.signal, jwt => options.app.createJam(jwt, session.orgId, input,
-        run.signal, session.clientId, historyRecovery || switchClaim ? { retry: false } : undefined));
-      if ((historyRecovery || switchClaim) && created?.id !== jamId)
+      const created = await withJwt(run.signal, jwt => {
+        if (reuse.cancelledRecovery) reuse.checks.checkRecoverySource(entry);
+        return options.app.createJam(jwt, session.orgId, input,
+          run.signal, session.clientId, historyRecovery || switchClaim || sidechat ? { retry: false } : undefined);
+      });
+      if ((historyRecovery || switchClaim || sidechat) && created?.id !== jamId)
         throw new CapyError("upstream_unavailable", "恢复返回的线程与请求不符，已保留原会话");
       return created;
     } catch (error) {
       if (ctx.toolBridgeActive) ctx.track.toolBridgeHub.unregister(jamId, "创建线程失败");
-      if (ctx.track.toolBridge || historyRecovery) options.nativeToolGuard?.unblock(jamId);
+      if (ctx.track.toolBridge || historyRecovery || sidechat) options.nativeToolGuard?.unblock(jamId);
       throw error;
     }
   };
@@ -227,7 +243,8 @@ async function dispatchThread(ctx) {
   if (thread.primaryMachine.kind !== "device") {
     throw new CapyError("upstream_unavailable", "Capy 没有把线程放到设备（返回了云端机器）");
   }
-  run.historyKind = switchClaim ? "compacted" : transition?.kind ?? (!reused ? "new" : continuation ? "tool" : historyKind);
+  run.historyKind = reuse.sidechat?.opening ? "sidechat" : switchClaim ? "compacted"
+    : transition?.kind ?? (!reused ? "new" : continuation ? "tool" : historyKind);
   run.onThread?.(thread);
   if (run.signal?.aborted) {
     if (continuation) throw new DOMException("Aborted", "AbortError");
@@ -467,7 +484,7 @@ async function* finishRealtime(ctx, event) {
     yield await failureEvent(ctx, toolChoiceMiss());
     return;
   }
-  const notice = run.recoveryTextOnly && !responseDirective ? HISTORY_RECOVERY_NOTICE : "";
+  const notice = run.recoveryTextOnly && !ctx.reuse.sidechat && !responseDirective ? HISTORY_RECOVERY_NOTICE : "";
   ctx.replyText += notice;
   turn.completedNormally = true;
   bridge.finishBridge();
@@ -824,7 +841,7 @@ async function* attemptTurn(ctx) {
     // 已受理的消息只重开原订阅，不能重复建线程、投递、回填或释放租约。
     ctx.bridge?.detachAbort();
     ctx.bridge?.finishBridge();
-    registerTools(ctx, ctx.thread.id, ctx.reuse.historyRecovery || ctx.reuse.interruptedRecovery);
+    registerTools(ctx, ctx.thread.id, ctx.reuse.historyRecovery || ctx.reuse.interruptedRecovery || ctx.reuse.sidechat?.opening);
   }
   ctx.upstreamEnded = false;
   yield* consumeStream(ctx);

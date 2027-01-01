@@ -30,6 +30,8 @@ function reminderKind(raw) {
   const body = frame.slice("<system-reminder>\n".length, -"\n</system-reminder>".length);
   if (/<\/?system-reminder\s*>/iu.test(body)) return;
   if (body === SESSION_CLEARED) return "runtime";
+  if (/^This session has a fresh persistent PTC environment for `[^`\n]{1,256}`\. Recreate variables and object handles before using them\. Check files and completed external actions before repeating work\.(?: The parent session has its own environment\.)?$/u.test(body))
+    return "ptc-mode";
   // pi-ai 会把不支持中途 system 的路由上的独立 MCP 撤销通知包装为 user。
   if (/^The earlier instructions supplied by MCP server "(?:[^"\\\r\n]|\\["\\/bfnrt]|\\u[\da-fA-F]{4}){1,256}" no longer apply\.$/u.test(body))
     return "mcp";
@@ -86,7 +88,8 @@ export function inspectMessage(message) {
   const raw = textOfContent(content ?? "");
   const text = raw.trim();
   const single = isSingleUserText(message);
-  const reminder = single ? reminderKind(raw) : undefined;
+  const reminder = single ? reminderKind(raw)
+    ?? (message.source?.kind === "ptc-mode" ? "ptc-mode" : undefined) : undefined;
   const snapshotOnly = snapshotText(text);
   const mixed = Array.isArray(content) && content.length > 1;
   const turnUpdate = Boolean(reminder) || (!mixed && snapshotOnly && !text.includes("</system-reminder>"));

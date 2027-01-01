@@ -105,7 +105,8 @@ export function createToolBridgeLifecycle({
     // 只清理上轮已交付却未回传的调用。迟到的并行调用仍要留给下一次交付。
     for (const pending of hub.pendingFor(jamId)) {
       if (!settled.has(pending.callId) && deliveredCallIds.has(pending.callId)) {
-        hub.fail(jamId, pending.callId, "客户端返回了同批其他工具的结果，但缺少本次调用的结果。工具可能已执行，请先检查文件或进程状态，避免重复操作。");
+        hub.fail(jamId, pending.callId, "客户端返回了同批其他工具的结果，但缺少本次调用的结果。工具可能已执行，请先检查文件或进程状态，避免重复操作。",
+          { reason: "missing_result" });
         if (pending.completion?.delivered === false) unwritten.push(pending.completion);
       }
     }
@@ -123,8 +124,14 @@ export function createToolBridgeLifecycle({
     finalizeThread(true, false, calls);
     const context = hub.contextOf(jamId);
     if (context) context.offeredCallIds = new Set(calls.map(call => call.id));
-    for (const call of calls)
-      hub.delivery?.("offered", { request: requestNo, call: context?.pending.get(call.id)?.deliveryId });
+    for (const call of calls) {
+      const pending = context?.pending.get(call.id);
+      if (pending) {
+        pending.offered = true;
+        pending.clientState = "offered";
+      }
+      hub.delivery?.("offered", { request: requestNo, call: pending?.deliveryId });
+    }
     heldToolEmitted = true;
     turn.completedNormally = true;
     yield { type: "tool", calls };
@@ -189,6 +196,9 @@ function settleMatchedResults(hub, jamId, requestNo, matchedToolResults, deltaMe
       : "";
     const pending = hub.findByCallId?.(message.toolCallId);
     hub.delivery?.("matched", { request: requestNo, call: pending?.deliveryId });
+    // 前一项的同步响应也可能触发下一项取消。每次写回都核实同一个活对象。
+    if (!pending || pending.settled || hub.contextOf(jamId)?.pending.get(message.toolCallId) !== pending
+      || hub.findByCallId(message.toolCallId) !== pending) throw unconfirmedToolResult();
     const images = pending?.image ? pendingImages.get(message.toolCallId) ?? [] : [];
     const accepted = hub.settle(jamId, message.toolCallId, {
       content: `${content}${suffix}`,

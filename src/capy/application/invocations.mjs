@@ -17,6 +17,14 @@ const LEDGER_VERSION = 1;
 const DEFAULT_TTL_MS = 30 * 60_000;
 const DEFAULT_MAX_RECORDS = 256;
 const SETTLEMENT_RETRY_MS = [25, 100, 400];
+const REASONS = new Set([
+  "client_result", "upstream_cancel", "tool_timeout", "missing_result", "declaration_changed",
+  "unregister", "caller_abort", "fail_all", "tool_failure", "device_result",
+]);
+
+export function settlementReason(reason) {
+  return REASONS.has(reason) ? reason : "tool_failure";
+}
 
 function digest(parts) {
   return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
@@ -360,6 +368,33 @@ export class InvocationRegistry {
     }
     return remaining.size === 0;
   }
+  // 与防重结果共用同一代次、TTL 和容量。只投影元数据，不向恢复层暴露信封或签名。
+  terminalOf(jamId, callId) {
+    if (!jamId || !callId) return;
+    const cutoff = this.now() - this.ttl;
+    for (const item of this.results.values()) {
+      if (item.jamId !== jamId || item.callId !== callId || item.at <= cutoff) continue;
+      const { deliveryId, generation, settlementReason, offered, invocationState, clientState, delivered, accepted } = item;
+      return { jamId, callId, deliveryId, generation, settlementReason, offered, settledAt: item.at,
+        invocationState, clientState, delivered, accepted };
+    }
+  }
+  // 整批核对成功后才允许标记迟到。该标记不延长 TTL，也不改变上游终态或写回状态。
+  cancelledBatch(jamId, deliveries, { markLate = false } = {}) {
+    if (!jamId || !deliveries?.size || this.hasPendingForJam(jamId)) return false;
+    const cutoff = this.now() - this.ttl;
+    const matched = new Map();
+    for (const item of this.results.values()) {
+      if (item.jamId !== jamId || item.at <= cutoff || !deliveries.has(item.callId)) continue;
+      const expected = deliveries.get(item.callId);
+      if (matched.has(item.callId) || !item.offered || item.settlementReason !== "upstream_cancel"
+        || !item.generation || item.generation !== expected.generation || item.deliveryId !== expected.deliveryId) return false;
+      matched.set(item.callId, item);
+    }
+    if (matched.size !== deliveries.size) return false;
+    if (markLate) for (const item of matched.values()) item.clientState = "late_returned";
+    return true;
+  }
   lookup(invocationId, { scope = "", jamId = "" } = {}) {
     this.prune();
     if (!invocationId)
@@ -416,7 +451,7 @@ export class InvocationRegistry {
   }
   begin(jamId, { scope = "", invocationId, handler, params, respond }, target) {
     const id = typeof invocationId === "string" && invocationId.trim() ? invocationId : "";
-    const entry = { scope, jamId, invocationId: id, respond, waiters: [], settled: false };
+    const entry = { scope, jamId, invocationId: id, respond, waiters: [], settled: false, invocationState: "pending" };
     if (id) {
       entry.key = JSON.stringify([scope, jamId, id]);
       entry.generation = Symbol();
@@ -445,11 +480,17 @@ export class InvocationRegistry {
     this.pending.delete(entry.key);
     this.ledger?.release(entry.ledgerKey);
   }
-  complete(entry, envelope) {
+  complete(entry, envelope, { reason = "device_result" } = {}) {
     if (entry.settled || (entry.key && this.pending.get(entry.key) !== entry))
       return false;
     entry.settled = true;
-    const result = entry.completion = { accepted: false, delivered: false };
+    entry.settlementReason = settlementReason(reason);
+    entry.invocationState = reason === "upstream_cancel" ? "cancelled" : reason === "tool_timeout" ? "timed_out" : "completed";
+    if (reason === "client_result") entry.clientState = "returned";
+    const result = entry.completion = {
+      accepted: false, delivered: false, offered: entry.offered === true,
+      settlementReason: entry.settlementReason, invocationState: entry.invocationState, clientState: entry.clientState,
+    };
     if (entry.key) {
       if (this.pending.get(entry.key) === entry)
         this.pending.delete(entry.key);

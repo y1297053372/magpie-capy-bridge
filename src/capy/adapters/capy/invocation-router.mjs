@@ -35,6 +35,18 @@ export function recoveryDecision(deps, jamId, handler) {
 
 export const INVOCATION_MAX_WAIT_MS = 30_000;
 
+function observeInvocation(deps, target, event, fields) {
+  try {
+    const host = deps.toolBridge?.host;
+    const connectionId = target.connectionId ?? deps.connectionId;
+    (deps.logger ?? deps.toolBridge?.logger)?.event?.(event, {
+      .../^[a-f0-9]{8}$/u.test(host) ? { host } : {},
+      ...Number.isSafeInteger(connectionId) ? { connectionId } : {},
+      ...fields,
+    });
+  } catch {} // 观测不能改变取消或流控结果。
+}
+
 function invocationWaitMs(path, method) {
   const queryAt = path.indexOf("?");
   if (queryAt < 0) return;
@@ -45,12 +57,12 @@ function invocationWaitMs(path, method) {
     return Number.isFinite(value) && value >= 0 ? Math.min(value, INVOCATION_MAX_WAIT_MS) : 0;
   };
   const wait = parseParam("wait");
-  if (method === "GET" && query.has("wait")) return wait;
-  return wait || parseParam("hold");
+  const waitMs = method === "GET" && query.has("wait") ? wait : wait || parseParam("hold");
+  return { method, wait: query.has("wait"), hold: query.has("hold"), waitMs };
 }
 
 // 每条流只拥有自己的响应挂载。轮询到期既不取消调用，也不释放防重占位。
-function responseEmitter(deps, req, target) {
+function responseEmitter(deps, req, target, window) {
   let emitted, timer, detach, release;
   let closed = false;
   let deferred = false;
@@ -65,6 +77,14 @@ function responseEmitter(deps, req, target) {
     if (closed) return false;
     close();
     emitted = { status, payload };
+    if (window) {
+      // 同一调用同一方法只记录第一次 running，终态响应仍可独立核对。
+      const running = payload?.status === "running";
+      if (!running || !pollEntry?.polled?.has(window.method)) {
+        if (running && pollEntry) (pollEntry.polled ??= new Set()).add(window.method);
+        observeInvocation(deps, target, "invocation_poll", { ...window, running });
+      }
+    }
     // 无回调的直接调用只能取到路由返回前的同步响应。
     return typeof responder === "function" ? responder(status, payload) : !deferred;
   };
@@ -77,7 +97,10 @@ function responseEmitter(deps, req, target) {
       detach();
     };
   };
-  const poll = (waitMs, dispatch) => {
+  let pollEntry;
+  const poll = (entry, dispatch) => {
+    pollEntry = entry;
+    const waitMs = window?.waitMs;
     if (closed || !detach || waitMs === undefined) return dispatch;
     const running = () => {
       if (closed) return;
@@ -263,7 +286,10 @@ export async function routeInvocation(deps, req = {}) {
   const pathname = directInvocation ? "/v1/invocations" : String(req.path ?? "");
   const method = directInvocation ? "POST" : String(req.method ?? "POST").toUpperCase();
   const target = req.target ?? {};
-  const emitter = responseEmitter(deps, req, target);
+  const { invocationId, cancel } = decodeInvocationId(pathname, method);
+  const window = !cancel && pathname.startsWith("/v1/invocations") && ["GET", "POST"].includes(method)
+    ? invocationWaitMs(String(req.path ?? ""), method) : undefined;
+  const emitter = responseEmitter(deps, req, target, window);
   const { emit } = emitter;
   const reply = (envelope) => emit(200, envelope);
 
@@ -276,21 +302,27 @@ export async function routeInvocation(deps, req = {}) {
     return { handled: true, response: emitter.emitted };
   }
 
-  const { invocationId, cancel } = decodeInvocationId(pathname, method);
-  const waitMs = invocationWaitMs(String(req.path ?? ""), method);
   const outerJamId = String(req.jamId ?? jamIdOf(req.headers ?? {})).trim();
   const scope = deps.invocationScope ?? "";
   if (invocationId && (method === "GET" || cancel)) {
     const found = deps.invocations.lookup(invocationId, { scope, jamId: outerJamId });
+    if (cancel) {
+      const { entry } = found;
+      observeInvocation(deps, target, "invocation_cancel", {
+        hit: Boolean(entry), conflict: Boolean(found.conflict), offered: entry?.offered === true,
+        settled: entry?.settled === true,
+        ...Number.isSafeInteger(entry?.deliveryId) ? { call: entry.deliveryId } : {},
+      });
+    }
     if (found.conflict)
       emit(409, { error: "ambiguous invocation" });
     else if (!found.entry)
       emit(404, { error: "invocation not found" });
     else if (!cancel) {
       emitter.attach(deps.invocations.wait(found.entry, reply, target));
-      emitter.poll(waitMs);
-    } else if (found.entry.callId && deps.toolBridge?.fail?.(found.entry.jamId, found.entry.callId,
-      "调用已取消，客户端可能仍在执行。请检查文件或进程状态，不要盲目原样重试。"))
+      emitter.poll(found.entry);
+    } else if (!found.entry.settled && found.entry.callId && deps.toolBridge?.fail?.(found.entry.jamId, found.entry.callId,
+      "调用已取消，客户端可能仍在执行。请检查文件或进程状态，不要盲目原样重试。", { reason: "upstream_cancel" }))
       reply({ status: "cancelled" });
     else
       emit(409, { error: "invocation is already complete or cannot be cancelled" });
@@ -335,7 +367,7 @@ export async function routeInvocation(deps, req = {}) {
     });
   }
   // 先执行同步短路，再开始本流的等待。异步探针和机器工具运行期间同样可以返回 running。
-  const pending = emitter.poll(waitMs, dispatch);
+  const pending = emitter.poll(claim.entry, dispatch);
   if (pending) await pending;
   return emitter.outcome();
 }

@@ -1,6 +1,8 @@
+import { textOfContent } from "../domain/chat.mjs";
 import { CapyError, unconfirmedToolResult } from "../domain/errors.mjs";
 import { hashDigests, memoryPrefix, replyDigest, shiftedHistoryOffset } from "./conversation.mjs";
-import { isSnapshotOnly, isSystemRole, isToolImageEcho, isTurnUpdate, standaloneClock } from "./turn-projection.mjs";
+import { classifyMessage, isSnapshotOnly, isSystemRole, isToolImageEcho, isTurnUpdate, standaloneClock } from "./turn-projection.mjs";
+import { isQuestion, isSyntheticToolResult } from "./sidechat-fork.mjs";
 export { standaloneClock } from "./turn-projection.mjs";
 
 // 只取末批连续的工具结果。Responses 的并行 function_call 各占一条 assistant，
@@ -25,6 +27,7 @@ export function latestToolReturn(messages) {
   const results = [];
   for (; i >= 0; i--) {
     const message = messages[i];
+    if (isSyntheticToolResult(message)) return null;
     if (message.role === "tool") results.push(message);
     else if (!context(message)) break;
   }
@@ -54,7 +57,7 @@ export function verifyToolReturn(hub, entry, batch, incremental) {
   const context = hub.contextOf?.(entry.jamId);
   const offered = context?.offeredCallIds;
   const echoed = new Set(batch.calls);
-  if (batch.historyOnly || batch.start !== 0)
+  if (batch.historyOnly || batch.start !== 0 || batch.results.some(isSyntheticToolResult))
     throw unconfirmedToolResult("返回的工具结果与其他轮次的消息混在一起，无法确定所属轮次。");
   if (!incremental && !echoed.size)
     throw unconfirmedToolResult("对话历史中缺少与结果对应的助手工具调用。");
@@ -75,7 +78,7 @@ export function verifyToolReturn(hub, entry, batch, incremental) {
     if (seen.has(id)) throw unconfirmedToolResult("同一批工具结果中的调用编号重复。");
     if (!offered.has(id) || (echoed.size && !echoed.has(id)))
       throw rejection("返回结果的调用编号与本轮工具调用不匹配。");
-    if (!context.pending.has(id) || hub.findByCallId(id) !== context.pending.get(id))
+    if (!context.pending.has(id) || context.pending.get(id)?.settled || hub.findByCallId(id) !== context.pending.get(id))
       throw rejection("当前工具桥已找不到对应的待处理调用，可能已结算或已取消。");
     seen.add(id);
   }
@@ -83,16 +86,91 @@ export function verifyToolReturn(hub, entry, batch, incremental) {
 }
 
 // 交付证据只属于当前实例。持久化核对点供独立恢复使用，不能用于接管原桥。
-export function rememberOffer(offersByEntry, hub, entry, calls, responseId) {
+export function rememberOffer(offersByEntry, hub, entry, calls, responseId, conversations) {
+  conversations?.offerBridges?.set(entry, hub);
   const ids = new Set(calls.map(call => call.id));
   const context = hub.contextOf(entry.jamId);
+  const deliveries = new Map();
+  for (const id of ids) {
+    const pending = context?.pending?.get(id);
+    if (pending?.generation && pending.deliveryId)
+      deliveries.set(id, { generation: pending.generation, deliveryId: pending.deliveryId });
+  }
   if (context && entry.toolRecovery)
     context.recoveryOffer = { entry, checkpoint: entry.toolRecovery, ids };
   offersByEntry.set(entry, {
-    hub, ids, clientRoot: context?.clientRoot,
+    hub, ids, deliveries, clientRoot: context?.clientRoot,
     jamId: entry.jamId, generation: entry.generation, prefixHash: entry.prefixHash,
     sentCount: entry.sentCount, responseId,
   });
+}
+
+export const LATE_RETURN_NOTICE = "上游已取消这批工具请求。已核对迟到回填，未重新执行或转发结果。请核实实际执行状态，如需继续请提出新问题。";
+
+// 只用于拦截，不能授权恢复。即使终态到期，也不能把旧回填和本地确认回声当普通追问发送。
+export function hasCancelledOffer(hub, entry) {
+  return entry.heldTool && hub?.contextOf?.(entry.jamId)?.recoveryOffer?.cancelled === true;
+}
+
+export function canResumeCancelledOffer(entry, offer, { hub, offersByEntry, clientRoot, claim, markLate = false }) {
+  const context = hub?.contextOf?.(entry.jamId);
+  const point = entry.toolRecovery;
+  const proof = context?.recoveryOffer;
+  if (!entry.heldTool || entry.dropped || entry.recoveryAttempt !== claim || !offer || offer.hub !== hub
+    || offer !== offersByEntry.get(entry) || offer.jamId !== entry.jamId || offer.generation !== entry.generation
+    || offer.sentCount !== entry.sentCount || offer.prefixHash !== entry.prefixHash || !entry.sentHistory
+    || !context || context.closed || context.clientRoot !== clientRoot || offer.clientRoot !== clientRoot
+    || !proof?.cancelled || proof.entry !== entry || proof.ids !== offer.ids || proof.checkpoint !== point
+    || !point || point.invalid || point.timedOut || point.interrupted
+    || !matchesSettledBatch(entry, offer.ids, context.offeredCallIds ?? new Set(), () => clientRoot)
+    || offer.deliveries.size !== offer.ids.size || context.pending.size || hub.sessionOf(entry.jamId)) return false;
+  for (const id of offer.ids) {
+    if (!context.offeredCallIds.has(id) || !offer.deliveries.has(id) || hub.findByCallId(id)) return false;
+  }
+  return hub.invocations.cancelledBatch(entry.jamId, offer.deliveries, { markLate });
+}
+
+function backgroundNotice(message) {
+  return message.source?.kind === "tool-jobs"
+    || /^(?:<system-reminder>\s*)?(?:<task[-_]notification\b|<background[-_]task\b|background (?:job|task)\b|job_list$)/iu
+      .test(textOfContent(message.content).trim());
+}
+
+// 从已核对的非系统前缀向后读，兼容 Responses 分开的 assistant 文本与并行调用。
+// 本地确认可以随下一次通知一起出现。除此之外的答复、占位、乱序和混批均拒收。
+export function classifyLateToolReturn(entry, offer, messages, digests) {
+  const start = shiftedHistoryOffset(digests, entry.sentHistory);
+  if (start <= 0 || !entry.replyHash || !messages.slice(0, start).some(isQuestion)
+    || messages.some(isSyntheticToolResult)) return;
+  const calls = [], text = [], remaining = new Set(offer.ids), indexes = new Set();
+  let results = false, notification = false;
+  for (let i = start; i < messages.length; i++) {
+    const m = messages[i];
+    if (m.role === "tool") {
+      if (m.toolCalls?.length || !remaining.delete(m.toolCallId)) return;
+      results = true;
+      continue;
+    }
+    if (m.toolCallId) return;
+    if (m.role === "assistant") {
+      if (!results) {
+        text.push(textOfContent(m.content ?? ""));
+        calls.push(...m.toolCalls ?? []);
+      } else if (remaining.size || !offer.acknowledged || indexes.size || m.toolCalls?.length
+        || textOfContent(m.content) !== LATE_RETURN_NOTICE) return;
+      continue;
+    }
+    if (m.toolCalls?.length) return;
+    if (classifyMessage(m) !== "core") continue;
+    if (m.role !== "user" || remaining.size) return;
+    if (backgroundNotice(m)) notification = true;
+    else if (isQuestion(m) && indexes.size < 16) indexes.add(i);
+    else return;
+  }
+  if (remaining.size || calls.length !== offer.ids.size || new Set(calls.map(c => c.id)).size !== calls.length
+    || calls.some(c => !offer.ids.has(c.id))
+    || replyDigest({ role: "assistant", content: text.join(""), toolCalls: calls }) !== entry.replyHash) return;
+  return { indexes, notification };
 }
 
 // 每次复核都重读交付引用、原桥和整批超时记录。调用方另查锁、磁盘及正在进行的中断。
@@ -110,7 +188,8 @@ export function canResumeOffer(entry, offer, { offersByEntry, hub, clientRoot, p
 
 // 结果只用于核对整批编号。仅允许原线程接收结果之后的新问题，保留其原始附件下标。
 export function recoveryQuestions(offer, batch, messages, incremental, fullHistory = false) {
-  if (!offer || !batch.userTail || batch.historyOnly || (!fullHistory && batch.start !== 0)) return;
+  if (!offer || !batch.userTail || batch.historyOnly || batch.results.some(isSyntheticToolResult)
+    || (!fullHistory && batch.start !== 0)) return;
   const complete = ids => ids.length === offer.ids.size && new Set(ids).size === ids.length
     && ids.every(id => id && offer.ids.has(id));
   if ((!incremental || batch.calls.length) && !complete(batch.calls)) return;
@@ -285,7 +364,7 @@ export function recoverStaleHeldTool(options, key, entry, hasReservation) {
   }
   if (!dropped)
     return false;
-  options.toolBridge?.failAll?.(jamId, "上次工具调用未完成回传，已自动释放并重新发起。");
+  options.toolBridge?.failAll?.(jamId, "上次工具调用未完成回传，已自动释放并重新发起。", { reason: "missing_result" });
   options.toolBridge?.closeSession?.(jamId);
   options.toolBridge?.unregister?.(jamId, "工具调用已超时释放");
   if (jamId)

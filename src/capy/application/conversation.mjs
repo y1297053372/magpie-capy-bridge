@@ -133,6 +133,13 @@ function exitedOwner(entry, registry) {
     && registry.isOwnerExited(entry.ownerPid) === true);
 }
 
+// 其他宿主的活跃父桥只能凭存活的持有进程保守保护。此证据不能用来接管调用。
+function foreignHeld(entry, registry) {
+  return entry?.heldTool === true && !entry.hostClosed && !entry.recoveryAttempt && !entry.toolRecovery?.timedOut
+    && Number.isSafeInteger(entry.ownerPid) && entry.ownerPid > 0 && entry.ownerPid <= 0x7fffffff
+    && entry.ownerPid !== registry.pid && !exitedOwner(entry, registry);
+}
+
 function normalizeEntry(raw, accountKey, now, ttlMs) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw))
     return null;
@@ -225,6 +232,7 @@ export class ConversationRegistry {
   savedAccounts = new Map();
   loadedRows = new WeakMap();
   persistedHeld = new WeakSet();
+  offerBridges = new WeakMap();
   responses = new Map;
   ttlMs;
   max;
@@ -284,7 +292,7 @@ export class ConversationRegistry {
       if (rawEntries.length === 0 && rawResponses.length === 0)
         dirtyAccounts.add(accountKey);
       for (const raw of rawEntries) {
-        const entry = normalizeEntry(raw, accountKey, now, this.ttlMs);
+        const entry = normalizeEntry(raw, accountKey, now, foreignHeld(raw, this) ? Infinity : this.ttlMs);
         if (!entry) {
           dirtyAccounts.add(accountKey);
           continue;
@@ -308,7 +316,7 @@ export class ConversationRegistry {
           continue;
         }
         const lastUsed = Number.isFinite(Number(raw.lastUsed)) ? Number(raw.lastUsed) : entry.lastUsed;
-        if (now - lastUsed > this.ttlMs) {
+        if (now - lastUsed > this.ttlMs && !this.activeOffer(entry)) {
           dirtyAccounts.add(accountKey);
           continue;
         }
@@ -374,11 +382,19 @@ export class ConversationRegistry {
     return saved;
   }
 
+  activeOffer(entry) {
+    if (!entry?.heldTool || entry.dropped) return false;
+    const hub = this.offerBridges.get(entry);
+    if (!hub) return foreignHeld(entry, this);
+    return Boolean(hub.hasPending?.(entry.jamId) || hub.invocations?.hasPendingForJam?.(entry.jamId)
+      || hub.sessionOf?.(entry.jamId));
+  }
+
   sweep() {
     const now = this.now();
     const affected = new Set();
     for (const [key, entry] of this.entries) {
-      if (!entry.busy && now - entry.lastUsed > this.ttlMs) {
+      if (!entry.busy && now - entry.lastUsed > this.ttlMs && !this.activeOffer(entry)) {
         entry.dropped = true;
         this.entries.delete(key);
         this.notifyEvict(entry);
@@ -387,7 +403,7 @@ export class ConversationRegistry {
       }
     }
     for (const [responseId, record] of this.responses) {
-      if (record.entry?.dropped || now - record.lastUsed > this.ttlMs) {
+      if (record.entry?.dropped || (now - record.lastUsed > this.ttlMs && !this.activeOffer(record.entry))) {
         this.responses.delete(responseId);
         if (record.entry?.accountKey)
           affected.add(record.entry.accountKey);
@@ -404,7 +420,7 @@ export class ConversationRegistry {
       let oldestKey = "";
       let oldest = Infinity;
       for (const [key, entry] of this.entries) {
-        if (entry.busy)
+        if (entry.busy || this.activeOffer(entry))
           continue;
         if (entry.lastUsed < oldest) {
           oldest = entry.lastUsed;
@@ -423,7 +439,10 @@ export class ConversationRegistry {
       this.entries.delete(oldestKey);
     }
     while (this.responses.size > this.max) {
-      const oldest = this.responses.keys().next().value;
+      let oldest;
+      for (const [id, record] of this.responses) {
+        if (!this.activeOffer(record.entry)) { oldest = id; break; }
+      }
       if (oldest === undefined)
         break;
       const record = this.responses.get(oldest);
@@ -437,6 +456,29 @@ export class ConversationRegistry {
   get(key) {
     this.sweep();
     return this.entries.get(key);
+  }
+
+  // 侧边窗口可能更换声明。已有同族时限定在本族，新声明只接受全表唯一的交付核对点。
+  // 纯读，不取得父租约、不触发淘汰。
+  sidechatParent(scope, matches) {
+    const family = digest(scope);
+    let parent, bound = false;
+    for (const entry of this.entries.values()) {
+      if (entry.dropped) continue;
+      if (entry.key === scope || entry.forkOf === family) bound = true;
+      if (!entry.jamId || this.now() - entry.lastUsed > this.ttlMs || !matches(entry)) continue;
+      if (parent) return;
+      parent = entry;
+    }
+    if (parent && (!bound || parent.key === scope || parent.forkOf === family)) return parent;
+  }
+
+  // 只替换本次持有的空占位。响应引用和新映射同一次提交，冲突时由原有守卫回滚。
+  bindSidechat(lease, patch, responseId) {
+    if (!lease?.isCurrent() || lease.entry.jamId || this.entries.size > this.max
+      || (responseId && (this.responses.has(responseId) || this.responses.size >= this.max))) return;
+    const { key } = lease.entry;
+    if (this.replaceJamIfCurrent(key, lease.entry, patch.jamId, patch, responseId)) return this.entries.get(key);
   }
 
   // 同一个显式会话可保留多条独立线程。只按完整的非系统前缀选支，不按最近使用时间猜测。
