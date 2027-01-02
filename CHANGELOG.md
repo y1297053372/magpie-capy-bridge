@@ -3,20 +3,17 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 每个版本记录新增、修复与升级注意；历史条目保留当时名称。
 
-## 未发布
+## 1.3.0 — 2027-01-02
 
-- 真机多 Agent 联调修复：修复 `auth.usage`（`scope: "usage"`）吞掉 Clerk 换票 401 导致多账号池持续向失效账号派流的问题（现在明确 `isAuthError` 立即清理旧缓存并上报 `signIn: "expired"`，瞬态 503/429 仍正常查余额）；`history-digest.mjs` 规范化有效 JSON 工具实参对象键顺序、`tool-mapping.mjs` 对声明了 `replace_all` 的 `edit` 工具补齐默认 `false`，修复 Anthropic/Go 网关重排 JSON 键序与 Claude Code Zod 默认值在带尾随消息回填时触发误报 `409 echo_mismatch` 的问题。
-- 收敛双流交付状态机与控制面生命周期（Phase 3）：`stream.mjs` 导出显式八阶段交付状态机（`DELIVERY_PHASE` / `createDeliveryState`）与不可变 `DeliveryOutcome`，由 `turn-stream.mjs` 统一 Realtime 与 Public SSE 的正文、工具、广告续订、压缩等待、失败与取消终态裁决，并补齐工具交付证明拒写时的本轮引用撤回；`response-guards.mjs` 对四类控制帧（`reasoning`/`keepalive`/`usage`/`compact`）保持透传不解除地区拒绝前缀等待；`realtime-events.mjs` 抽离 `createMessageDelivery` 解耦 `message_user` 交付状态机；`catalog.mjs` 抽离 `ModelCatalogService` 显式区分 `models`/`usage` 证据分级并阻止磁盘快照或旧可见缓存复活已下线模型；`http-gateway.mjs` 抽离 `RuntimeLifecycle` 与 `decorateHistoryTruncated`，集中管理宿主 `retireHost`（热重载排空不提前关闭在途资源）、幂等 `dispose()`、延迟清理定时器清理及历史裁剪展示装饰。
-- 收敛工具能力契约与不可变调用计划（`ToolDescriptor` / `CallPlan`）：从 `CAPABILITY_SPECS` 单源派生工具名单，修复 Shell 方言否定描述与图片文本化描述（UTF-8/Base64）误判，严格图片签名在直接 MCP/代理中共用输出约束，新工具超 40 个按批次续报不再吞漏，并以通用文件交付能力选择替代对 `present` 名称的硬编码。
-- 收敛回合决策器与状态迁移（不可变冻结 `TurnPlan`）：宿主关闭状态迁移唯一收口至 `thread-fsm.mjs` 的 `planReusedPatch`，移除 `turn-reuse.mjs` 依据错误字符串反推分支授权的 `BRANCH_MISMATCHES` 改判，显式拆分 `branchReason` 与 `allowTrim`，并统一单根与存在无关兄弟分支时的切模型选支行为。
+- **Phase 0–3 架构收敛与多 Agent 真机联调**（file 与 SQLite 双后端全量语义测试均达 **3,524 项**通过，较 1.2.1 新增 136 项）：
 - 统一消息事实层（`CanonicalTurnInput`）：网关在附件预处理后一次性生成规范化只读消息事实（`run.turnInput`），工作目录、合成工具结果、分支隔离、压缩尾部、历史投影、模型切换窗口与工具恢复全链路复用同一事实源，消除各层重复解析与判据漂移；下沉纯图片回声与截短记忆快照判据至兼容层，解除 `turn-projection` 对 `attachments` 的依赖。
 - 消除 `scripts/setup-dsh-compaction-bridge.mjs` 中 658 行手工复制的主桥算法副本，改为安装期直接从 8 个纯生产 `.mjs` 模块确定性内联打包生成独立零依赖 CJS，彻底根除压缩桥与主插件双端摘要漂移。
-- 修复普通用户正文夹带 `<environment_context><cwd>` 或目录文本覆盖有效工作目录头的问题，目录提取仅接受独立环境快照与规范运行时提醒。
-- 修复工具结果后紧邻远程图片或附带真实追问的图片回声被双丢或误剥离的问题，Chat 与 Responses 统一文本块归一化并保留工具 `inputSchema`。
-- 修复覆盖写误匹配追加工具、`from/to` 分页范围倒挂、Shell 读回退遗漏 `filePath` 与假全文件摘要、`apply_patch` 缺 `input` 解析以及显式 `isError: false` 被正文错误模板推翻的问题，交付封存参数与目标约束复核保持一致。
-- 修复工具结果尾随切模型通知或运行环境更新时断流失去中断恢复资格、旧快照缺 `firstPrompt` 误开分支，以及带前置客户端提示的 Claude 压缩摘要未命中 `auto` 自动切换的问题。
-- 修复公开流累计短帧回退导致重复正文与落盘摘要失配、公开流回退绕过 `tool_choice=required` 或空/丢弃流错误提交响应引用、`keepalive` 破坏地区拒绝守卫，以及陈旧 App 缓存复活已下线免费模型的问题。
-- `scripts/setup-dsh-mcp-on-demand.mjs` 安装期与运行时统一使用 YAML 结构遍历，并在无 `yaml` 依赖环境下提供结构化子集解析兜底。
+- 收敛工具能力契约与不可变调用计划（`ToolDescriptor` / `CallPlan`）：从 `CAPABILITY_SPECS` 单源派生工具名单，修复 Shell 方言否定描述与图片文本化描述（UTF-8/Base64）误判，严格图片签名在直接 MCP/代理中共用输出约束，新工具超 40 个按批次续报不再吞漏，并以通用文件交付能力选择替代对 `present` 名称的硬编码。
+- 收敛回合决策器与状态迁移（不可变冻结 `TurnPlan`）：宿主关闭状态迁移唯一收口至 `thread-fsm.mjs` 的 `planReusedPatch`，移除 `turn-reuse.mjs` 依据错误字符串反推分支授权的 `BRANCH_MISMATCHES` 改判，显式拆分 `branchReason` 与 `allowTrim`，并统一单根与存在无关兄弟分支时的切模型选支行为。
+- 收敛双流交付状态机与控制面生命周期：`stream.mjs` 导出显式八阶段交付状态机（`DELIVERY_PHASE` / `createDeliveryState`）与不可变 `DeliveryOutcome`，由 `turn-stream.mjs` 统一 Realtime 与 Public SSE 的正文、工具、广告续订、压缩等待、失败与取消终态裁决，并补齐工具交付证明拒写时的本轮引用撤回；`response-guards.mjs` 对四类控制帧（`reasoning`/`keepalive`/`usage`/`compact`）保持透传不解除地区拒绝前缀等待；`realtime-events.mjs` 抽离 `createMessageDelivery` 解耦 `message_user` 交付状态机；`catalog.mjs` 抽离 `ModelCatalogService` 显式区分 `models`/`usage` 证据分级并阻止磁盘快照或旧可见缓存复活已下线模型；`http-gateway.mjs` 抽离 `RuntimeLifecycle` 与 `decorateHistoryTruncated`，集中管理宿主热重载排空（不提前关闭在途资源）、幂等 `dispose()`、延迟清理定时器清理及历史裁剪展示装饰。
+- 真机联调修复：修复 `auth.usage`（`scope: "usage"`）吞掉 Clerk 换票 401 导致多账号池持续向失效账号派流的问题（现在明确 `isAuthError` 立即清理旧缓存并上报 `signIn: "expired"`，瞬态 503/429 仍正常查余额）；`history-digest.mjs` 规范化有效 JSON 工具实参对象键顺序、`tool-mapping.mjs` 对声明了 `replace_all` 的 `edit` 工具补齐默认 `false`，修复 Anthropic/Go 网关重排 JSON 键序与 Claude Code Zod 默认值在带尾随消息回填时触发误报 `409 echo_mismatch` 的问题。
+- 在插件登录界面与 README 中补充三种登录方式的会话隔离说明：明确「浏览器登录」使用独立临时配置窗口生成独立 Clerk 会话、适合多账号共存不互顶，「本机导入」和「Cookie 登录」与来源端共用会话、在原端退出/切号会同步令导入账号 401。
+- 修复普通用户正文夹带 `<environment_context><cwd>` 或目录文本覆盖有效工作目录头、工具结果后紧邻远程图片或附带追问图片回声被误丢、覆盖写误匹配追加工具、`from/to` 分页范围倒挂、Shell 读回退遗漏 `filePath` 与假全文件摘要、`apply_patch` 缺 `input` 解析、显式 `isError: false` 被正文错误模板推翻、工具结果尾随切模型通知断流失去恢复资格、旧快照缺 `firstPrompt` 误开分支、带前置客户端提示的 Claude 压缩摘要未命中 `auto` 切换、公开流累计短帧回退重复正文、以及 `setup-dsh-mcp-on-demand.mjs` 无 `yaml` 依赖环境解析兜底等问题。
 
 ## 1.2.1 — 2027-01-02
 

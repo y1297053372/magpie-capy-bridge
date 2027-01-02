@@ -433,7 +433,7 @@ Chat 和 Responses 的流式编码器用 `encodeSseKeepalive()` 发送 `: keepal
 
 ### 6.3 原生 `message_user` 交付
 
-`realtime-events.mjs` 导出 `createMessageDelivery`，由 `realtime-client.mjs` 在每条订阅内实例化，按调用编号保存参数片段、待确认正文与已结算状态（`pending`/`confirmed`/`discarded`/`text_only`）。普通 `text-delta` 即时转发。只有实际发出的文字计入 `emittedText`、回合正文和快照。同一段正文与最终文字一致时不重复，已流出前缀时只补后缀。工具前的进度保留，后续独立答复可继续输出。
+`realtime-events.mjs` 导出 `createMessageDelivery`，由 `realtime-client.mjs` 为每次实时流监听创建独立实例，按调用编号保存参数片段、待确认正文与终态（`pending`/`confirmed`/`discarded`/`text_only`）。普通 `text-delta` 直接透传。只有实际输出的文字计入 `emittedText`、回合正文和快照。同一段正文与最终文字一致时不重复，已输出前缀时只补后缀。工具前的进度保留，后续独立答复可继续输出。
 
 `stream.mjs` 导出 `DELIVERY_PHASE`（`preparing`/`dispatched`/`streaming`/`waiting_compaction`/`waiting_ads`/`completed`/`failed`/`cancelled`）、`isStreamControl` 与 `createDeliveryState`，产出不可变 `DeliveryOutcome`，由 `turn-stream.mjs` 统一驱动 Realtime 与 Public SSE 的终态裁决、提交尝试与成功终态分离，以及工具交付证明拒写时的本轮引用撤回（`revokeUndeliveredResponse`）。`response-guards.mjs` 通过 `isStreamControl` 对 `reasoning`/`keepalive`/`usage`/`compact` 四类控制帧保持原样透传而不解除地区拒绝前缀等待。
 

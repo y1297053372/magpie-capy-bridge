@@ -447,7 +447,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
       methods: [
         {
           type: "oauth",
-          label: "从本机 Capy 客户端导入（只登录，不需要运行桌面端）",
+          label: "从本机 Capy 客户端导入（单账号快捷，与桌面端共用会话）",
           async authorize() {
             const probe = login.login("local").then((session) => authRecordOf(session))
             probe.catch(() => {})
@@ -457,6 +457,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
               method: "auto",
               instructions:
                 "正在读取本机 Capy 登录信息，不需要启动桌面端。\n"
+                + "【会话提示】本方式与本机 Capy 桌面端共用同一登录会话；后续若在桌面端退出或切换账号，该导入账号会随之失效（401）。如需登录多个 Capy 账号或避免切号掉线，请改用「浏览器登录」。\n"
                 + CAPY_SETUP_REMINDER,
               async callback() {
                 try {
@@ -470,7 +471,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
         },
         {
           type: "oauth",
-          label: "浏览器登录（Google / GitHub / Passkey / 邮箱）",
+          label: "浏览器登录（推荐 / 多账号隔离：Google / GitHub / Passkey / 邮箱）",
           async authorize() {
             const controller = new AbortController()
             const probe = login.login("browser", controller.signal).then((session) => authRecordOf(session))
@@ -480,7 +481,8 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
               opened: true,
               method: "auto",
               instructions:
-                "已打开 Capy 官方登录页，请完成登录，成功后会自动读取登录信息，不需要复制内容。\n"
+                "已打开独立临时浏览器窗口完成 Capy 官方登录，成功后会自动读取登录信息并关闭临时配置，不需要复制内容。\n"
+                + "【会话提示】本方式创建独立会话，与本机 Capy 桌面端及日常浏览器互不影响；后续在桌面端或常用浏览器退出/切换账号不会令此处掉线（仅受 Capy/Clerk 自身会话有效期或全设备登出影响）。\n"
                 + CAPY_SETUP_REMINDER,
               close: () => controller.abort(),
               async callback(_value, callbackOptions = {}) {
@@ -528,6 +530,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
               method: "auto",
               instructions:
                 "正在用你提供的 Cookie 登录…\n"
+                + "【会话提示】本方式与所复制 Cookie 的浏览器会话共享同一 Clerk 会话；请勿在该浏览器中点击退出登录，否则此处会话会同步失效。\n"
                 + CAPY_SETUP_REMINDER,
               async callback() {
                 try {

@@ -27,7 +27,7 @@
 - `docs/internals.md`：协议与实现参考，必须与代码同步。
 - `scripts/`：`check.mjs`（品牌/元数据门禁 + 全量测试）、`doctor.mjs`（只读自检，支持 `--offline`、`--json`）、`privacy-scan.mjs`（提交前脱敏扫描）、`setup-dsh-mcp-on-demand.mjs`（可选的 DSH on-demand MCP 补丁）、`setup-dsh-compaction-bridge.mjs`（可选的 DSH 压缩桥接 Cordis 插件安装/卸载脚本）、`check-dsh-compaction.mjs`（离线压缩回放入口，8 个实验模块归档于 `scripts/experiments/dsh-compaction/`）、`npm-name.mjs`、`publish-npm.mjs`。
 - `assets/capy-icon.png`：图标源文件（512×512 PNG）。
-- `registry-entry.json`、`package.json`：插件元数据（版本 `1.2.1`，`magpie.maxConcurrency = 2`）。
+- `registry-entry.json`、`package.json`：插件元数据（版本 `1.3.0`，`magpie.maxConcurrency = 2`）。
 - `CHANGELOG.md`：保留历史记录（顶部「未发布」节 + 各版本），不要为了改文档而改写历史条目。
 
 ## 常用命令

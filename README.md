@@ -2,14 +2,14 @@
 
 **CapyBridge** 将 [Capy AI](https://capy.ai) 接入 [Magpie](https://usemagpie.ai) 本地网关，通用适配各类 OpenAI 兼容客户端与 AI 编程助手（深度实测 DSH、Claude Code、Codex、OpenCode，也支持 Cline 等其他接入 Magpie 的 Agent），让客户端透明调用 Capy 模型与本机工具。
 
-当前版本 **1.2.1** · 供应商显示名 **Capy** · provider id `capy` · [常用配置](#常用配置) · [常见问题](#常见问题faq) · [更新记录](./CHANGELOG.md)
+当前版本 **1.3.0** · 供应商显示名 **Capy** · provider id `capy` · [常用配置](#常用配置) · [常见问题](#常见问题faq) · [更新记录](./CHANGELOG.md)
 
 ### 为什么选 CapyBridge
 
 - **原生设备隧道 + 原生工具协议 + `bridge` 占位 MCP 动态桥接**：不靠提示词角色扮演、不靠代码块劫持、不把工具表硬塞进主轨提示词。基础命令/读写/编辑直走 Capy 原生工具通道；任意客户端的全部扩展工具、子代理、搜索工具与自定义 MCP（含中途动态解锁的工具）均通过 `mcp_sync` 与常驻代理 `capy_bridge_call` 原样透传，最大程度保留模型原生工具调用精度。
 - **全链路双向压缩体系**：① 通用识别 DSH、Claude Code、Codex、OpenCode 等客户端的 `/compact` 摘要，核对历史与工具状态后两阶段安全自动换短线程（免装脚本、默认开启）；② Capy 云端触发自动压缩时按投递回执守住边界并限时等待续流，不误中断不重复发消息；③ 可选 DSH 深度双向压缩桥接，严格隔离压缩摘要不污染主线程。
 - **一次配置，通配全部 Agent**：同一套 Capy 登录与配置，同时服务 DSH、Claude Code、Codex、OpenCode、Cline 等所有接入 Magpie 的客户端，由 Magpie 统一多账号负载均衡与额度路由。
-- **长会话支持**涵盖 SQLite WAL 持久化、跨 Agent 分支隔离与回退、记忆更新、宿主重启后的工具回填核对、短效 JWT 自动续票和 Capy `0.14.1` 流控。当前有 **3,368 项**离线回归测试。
+- **长会话支持**涵盖 SQLite WAL 持久化、跨 Agent 分支隔离与回退、记忆更新、宿主重启后的工具回填核对、短效 JWT 自动续票和 Capy `0.14.1` 流控。当前有 **3,524 项**离线回归测试。
 
 这是面向 Capy 和 Magpie 的**非官方插件**，基于 [wengchengjian/magpie-capy-desktop](https://github.com/wengchengjian/magpie-capy-desktop)（MIT，0.3.18）二次开发，优先适配 DSH。详见[来源声明](./NOTICE.md)。
 
@@ -45,9 +45,9 @@ magpie plugin list
 
 | 方式 | 操作 |
 | --- | --- |
-| 本机导入（Windows） | 先在本机 Capy 桌面端登录一次。导入时只读登录信息，无需保持桌面端运行。 |
-| 浏览器登录 | 优先打开你的系统默认 Chromium 系浏览器（如 Edge、Chrome、Brave、Vivaldi 等）临时窗口完成官方登录，非 Chromium 默认浏览器时回退到本机已安装的 Chromium 浏览器，登录完成后自动返回。 |
-| Cookie 登录（无头环境） | 第一框填发往 `clerk.capy.ai` 的完整 Cookie 请求头，须含 `__client`。第二框填 `capy.ai` 的 `__session` 值或 Clerk 会话 ID。只在本机登录框填写。 |
+| 本机导入（Windows） | 先在本机 Capy 桌面端登录一次。导入时只读登录信息，无需保持桌面端运行。**注意**：此方式与本机 Capy 桌面端共用同一 Clerk 会话，后续在桌面端退出或切换账号会导致已导入账号 401 失效；多账号场景请改用「浏览器登录」。 |
+| 浏览器登录（推荐） | 优先打开你的系统默认 Chromium 系浏览器（如 Edge、Chrome、Brave、Vivaldi 等）**独立临时配置窗口**完成官方登录（非 Chromium 默认浏览器时回退到本机已安装的 Chromium 浏览器），登录后自动返回并清理临时目录。每次登录生成独立 Clerk 会话，与 Capy 桌面端及日常浏览器互不干扰，适合多账号长期共存。 |
+| Cookie 登录（无头环境） | 第一框填发往 `clerk.capy.ai` 的完整 Cookie 请求头，须含 `__client`。第二框填 `capy.ai` 的 `__session` 值或 Clerk 会话 ID。只在本机登录框填写。**注意**：与来源浏览器共用同一会话，请勿在该浏览器中点击退出。 |
 
 插件会在所选组织创建名为 `CapyBridge` 的 API 密钥。运行 `magpie provider models capy` 查看账号目录，确认要用的模型带有 `free` 标记。
 
@@ -245,7 +245,7 @@ Magpie 插件选项界面目前仅支持布尔开关，日常常用开关如下�
 | 现象 | 建议操作 |
 | --- | --- |
 | 目录为空或客户端找不到模型 | 先用 `magpie provider models capy` 核对登录与完整 ID，再用对应的 `magpie models` 命令检查客户端可见范围。 |
-| 401 登录失效 | 插件最多复用短效 Clerk JWT 35 秒，能读到过期时间就提前 20 秒停止复用。会话请求遇到鉴权过期会换票重试一次。仍报错时重新登录 Capy。 |
+| 401 登录失效 | 插件最多复用短效 Clerk JWT 35 秒，能读到过期时间就提前 20 秒停止复用。会话请求遇到鉴权过期会换票重试一次；额度检查检测到 Clerk 401 也会直接上报登录失效。若通过「本机导入」或「Cookie 登录」并在桌面端/原浏览器退出或切号，原会话会被 Clerk 立即撤销——多账号请改用「浏览器登录」以获得独立会话；Clerk 会话自然到期后同样只需重新登录。 |
 | 403 `region_unsupported` | 核对当前出口地区和代理分流。所在地区不支持广告模型时，选用当地可用的非广告模型。 |
 | 403 `ads_not_loaded` | 在官方网页或桌面端打开原线程，等广告卡片加载。可开启 `wait-on-ads` 自动尝试续跑，或改用非广告模型。已输出内容、正在回填工具或新线程尚未受理时不会自动重投。 |
 | 403 `AccountSuspended` | 账号已暂停，插件会暂停设备配对尝试 60 秒。请到 Capy 查看账号状态或申诉。 |
@@ -362,7 +362,7 @@ try {
 exit $exitCode
 ```
 
-`check.mjs` 包含 9 项品牌与元数据检查和全量语义测试（当前 3388 项，1.2.0 发布时为 3062 项）。修复请附回归测试，详见 [维护约定](./AGENTS.md)。[反馈问题](https://github.com/y1297053372/magpie-capy-bridge/issues) 时请附 Magpie 和插件版本、模型 ID、复现步骤、出口地区与脱敏报错，勿附凭据、原始日志或状态文件。
+`check.mjs` 包含 9 项品牌与元数据检查和全量语义测试（当前 3524 项，1.2.1 发布时为 3388 项）。修复请附回归测试，详见 [维护约定](./AGENTS.md)。[反馈问题](https://github.com/y1297053372/magpie-capy-bridge/issues) 时请附 Magpie 和插件版本、模型 ID、复现步骤、出口地区与脱敏报错，勿附凭据、原始日志或状态文件。
 
 ## 参考源与许可
 
