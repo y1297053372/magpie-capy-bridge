@@ -3,6 +3,15 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 每个版本记录新增、修复与升级注意；历史条目保留当时名称。
 
+## 1.3.1 — 2027-01-02
+
+- **重构 Capy 登录后配置检测与 Magpie 窗口内原生引导**（file 与 SQLite 双后端全量语义测试均达 **3,552 项**通过，较 1.3.0 新增 28 项）：
+  - 移除三种登录方式 `instructions` 中的冗长配置提醒，登录过程专注登录步骤与会话隔离说明；
+  - 新增 `CapyAppClient` 三个只读配置查询接口（`listMcpServers`、`listMyCompactAt`、`listCompactAt`）与 `src/capy/application/setup-guide.mjs`（`createLoginSetupWizard` + Magpie 原生 `method.ask`）：通过「本机导入」或「浏览器登录」（45 秒无缝自动等待 + 慢登录优雅续等防 60 秒超时）完成登录后，自动核对当前账号/组织的 `bridge` 占位 stdio MCP 与模型 `Compact at`（`> 400,000`）；两项均已配齐时零额外步骤直接完成登录，缺失时直接在 **Magpie 原生登录弹窗内** 展示实时检测状态、缺失原因与 3 个原生按钮（「前往 GitHub README 查看图文步骤 ↗」仅在点击时打开浏览器、「我已配好，重新检测」、「稍后配置，直接完成登录」）；查询超时等未知状态按组织最多兜底提示一次（`setup-guide-shown.json` v2），自动跳过无头/CI/SSH/测试/Cookie 登录与刷新，保留直接调用 `authorize()` 的向后兼容并接入 `dispose()` 立即中止在途任务；
+  - 在 Magpie 的 Capy 供应商顶部选项新增默认开启的「登录后自动检测 Capy 端配置并提醒」（`setup-guide`）开关，同时支持环境变量 `MAGPIE_CAPY_SETUP_GUIDE=0` 覆盖关闭；
+  - 优化登录收尾延迟：`browser-login.mjs` 临时浏览器配置目录改用异步延迟清理（消除 Windows `EBUSY` 同步卡顿 ~600–1000ms），`login.mjs` 并行拉取 `/me` 与 `/organizations` 并以内存 `WeakMap`（`loginJwtOf`）把刚换出的短效 JWT 复用给紧随其后的配置实查，省去二次 Clerk 换票往返。
+  - 优化 `auth.usage` 账号状态展示：调整顺序为「余额/免费模型 → 未配齐提醒 → 无头设备 → Token」（长串 Token 放末尾），仅在缺失时按需展示「占位 MCP」/「压缩上限」提醒、配齐后自动隐藏保持多账号列表清爽（与余额并发只读核对、2 秒限时、查询失败静默省略）；并将「无头设备」窗口装配移至 SWR 缓存读取之后，设备连接与 MCP 同步状态变化可即时刷新。
+
 ## 1.3.0 — 2027-01-02
 
 - **Phase 0–3 架构收敛与多 Agent 真机联调**（file 与 SQLite 双后端全量语义测试均达 **3,524 项**通过，较 1.2.1 新增 136 项）：

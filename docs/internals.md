@@ -14,7 +14,7 @@
   - 本地会话由 `conversation.mjs` 的 `ConversationRegistry` 管理。`response-lineage.mjs` 记录执行者、响应节点和工具批次归属。`domain/thread-fsm.mjs` 推导阶段和写入补丁。`turn-projection.mjs` 提供正交的 `buildTurnInput` 事实、`isUserPrompt`、`isPassiveUser` 与消息分类，`history-digest.mjs` 计算摘要，`turn-history.mjs` 核对全历史，`turn-decision.mjs` 决定动作，`turn-reuse.mjs` 执行取锁、复核、恢复与压缩接续（含 `activitySnapshot`）。`turn-prompt.mjs` 筛选附件并拼装提示词，`context-rotation.mjs` 处理预警与轮换，`turn-finalize.mjs` 的 `sealToolCalls` 与 `commitTurn` 及 `thread-transition.mjs` 负责工具封存和原线程或候选线程的原子提交（§5.14、§8）。
   - `tool-recovery.mjs` 负责回填归属、恢复输入和失效映射清理。`chat.mjs` 继续导出 `latestToolReturn` 和 `recoverStaleHeldTool`。`tool-session.mjs` 管理本轮订阅、结果结算、工具交付、原生通知和掉线探测。`JamSession` 管理订阅确认与事件队列，`ToolBridgeHub` 持有上下文、挂起调用及响应目标。
   - `tool-mapping.mjs` 负责能力匹配、路径与补丁改写、PowerShell 包装和代理入参构建。`tool-result-shaper.mjs` 负责错误推断、7:3 截断、图片和原生结果信封整形。`invocations.mjs` 管理调用登记、防重、等待方和重载交付证明，`tool-outputs.mjs` 管理内存长输出。
-  - 其他应用模块包括 `catalog.mjs`、`app-free-models.mjs`、`usage.mjs`、`request-options.mjs`、`attachments.mjs`、`tools.mjs`、`tool-sniff.mjs`、`workspace-target.mjs`、`login.mjs`、`stream.mjs`、`minimal-gate.mjs`、`native-tool-guard.mjs`、`response-guards.mjs`、`tool-limits.mjs`、`framework-reads.mjs`、`bootstrap-probes.mjs`、`thread-state.mjs`、`device.mjs` 和 `key-hash.mjs`。
+  - 其他应用模块包括 `catalog.mjs`、`app-free-models.mjs`、`usage.mjs`、`setup-guide.mjs`、`request-options.mjs`、`attachments.mjs`、`tools.mjs`、`tool-sniff.mjs`、`workspace-target.mjs`、`login.mjs`、`stream.mjs`、`minimal-gate.mjs`、`native-tool-guard.mjs`、`response-guards.mjs`、`tool-limits.mjs`、`framework-reads.mjs`、`bootstrap-probes.mjs`、`thread-state.mjs`、`device.mjs` 和 `key-hash.mjs`。
   - `src/capy/adapters/capy/` 中，`realtime-client.mjs` 管理实时连接、心跳、鉴权续期与退避，`realtime-events.mjs` 解码事件。设备连接、帧协议与设备调用路由分别在 `device-tunnel.mjs`、`device-tunnel-frame.mjs`、`invocation-router.mjs`（§4）。`device-host-info.mjs` 提供宿主信息、工作区、状态目录和 `FileSecretStore`，`device-machine-tools.mjs` 执行机器能力检查及受限读写。
   - 会话存储入口是 `adapters/capy/store-factory.mjs`。`sqlite-conversation-store.mjs` 与 `conversation-store.mjs` 提供两种后端，底层分别使用 `adapters/platform/sqlite-adapter.mjs` 和 `state-file-lock.mjs`（§8）。
   - Capy 适配层还包括 `app-client.mjs`、`public-client.mjs`、`endpoints.mjs`、`client-version.mjs`、`machine-capability.mjs`、`machine-path.mjs`、`browser-login.mjs`、`local-login.mjs`、`cookie-login.mjs`、`clerk-client.mjs` 和 `model-snapshot-store.mjs`。
@@ -26,7 +26,7 @@
   - `src/capy/adapters/compat/client-messages.mjs` 集中客户端兼容方言：合成工具结果三态（`none`/`suspect`/`fork`）、图片占位与回声文本、运行时记忆、提醒分类、日期/环境快照、后台通知和压缩摘要头。`client-identity.mjs` 集中请求头读取、Chat/Responses 共用的请求体会话身份与客户端能力解析，以及排除 `assistant` 与 `tool` 的客户端工作目录提取。
   - `src/capy/adapters/capy/snapshot-reconciler.mjs` 为文件与 SQLite 两个会话后端共享版本 1 快照校验、索引、容量淘汰计划、三方合并和 `matchesSnapshot`（§8）。
   - `scripts/check-dsh-compaction.mjs` 是离线回放入口，8 个实验模块归档在 `scripts/experiments/dsh-compaction/{evidence,history,inbox,loop,relay,resume,trial,turns}.mjs`（§8.2）。
-  - `src/` 下 102 个 `.mjs` 均可沿静态导入或再导出从 `index.mjs` 到达。含入口共 103 个生产模块。
+  - `src/` 下 103 个 `.mjs` 均可沿静态导入或再导出从 `index.mjs` 到达。含入口共 104 个生产模块。
   - 源码自检入口 `scripts/doctor.mjs` 用 `detectSqliteRuntime` 和 `resolveStoreBackend` 报告内置驱动能力与预计后端，不打开会话库或试写 WAL。状态目录只统计会话文件与缓存修改时间，仅从普通小文件 `desktop-version.json` 读取版本。默认对比公开清单，`--offline` 跳过网络，`--json` 输出结构化结果。自检和其他开发脚本均不进入 npm 发布清单。
 
 ## 2. HTTP 客户端画像
@@ -952,7 +952,7 @@ Magpie 可能在旧宿主输出期间启动新宿主。旧宿主先保存会话�
   - 余额 ≤ 0 时，余额窗口为 `used: 100`。若有免费模型，该窗口加 `notModels: freeModelIds`，另建 `used: 0`、`models: freeModelIds` 的「免费模型」窗口，不继承余额的 `resetsAt`。
   - 无有效余额且有免费模型时显示 `plan: "Free (Ads)"` 和「免费/广告模型可用」。混合目录用 `models` 限定到免费模型。缺少免费依据时保留旧版「未返回余额 · 免费模型可用」余额窗口，`used: 0`。
 - `Token` 与「无头设备」均为 `used: 0`、`aside: true`，不参与路由。提供目录信息时仅通过 `unit: "tokens"` 标明单位，旧调用保留显示文本后缀。未连接设备提示「未连接 · 对话时自动连接」。已连接设备在同步观测为 `synced` 时追加「MCP 已同步」，为 `missing` 时追加「未检测到 MCP 同步（请在 Capy 配 bridge 占位 MCP）」，`unknown` 或未传状态时保持旧文案。读取失败时不向空窗口列表追加设备提示。
-- 签到：Capy 无每日签到，插件不暴露 `auth.checkin` 钩子，避免 Magpie 供应商页面显示无效签到开关。
+- 签到与实时设备/配置状态：Capy 无每日签到，插件不暴露 `auth.checkin` 钩子。`fetchUsage` 在 2 秒上限内与目录/余额并发调用 `inspectCapySetup`（复用 `chat.sessionJwt` 短效缓存，失败静默省略），通过 `withSetupWindows` 仅对未配齐项在「无头设备」与 `Token` 前附加 `aside: true` 的「占位 MCP」/「压缩上限」提醒（配齐自动隐藏）。`auth.usage` 在 SWR 命中与回读之后按实时 `device.peek` 与 `toolBridge.mcpSyncOverview()` 将「无头设备」插入 `Token` 之前，避免设备或 MCP 同步状态变化在 60 秒缓存窗口内滞后，最终顺序为「余额/免费模型 → 未配齐项 → 无头设备 → Token」。
 - usage 解析：realtime `step-finish`/`finish` 的 usage 解析 `inputTokens`/`outputTokens`/`cacheReadTokens`/`cacheWriteTokens`（兼容 `cacheWriteInputTokens`、`cache_creation_input_tokens`、`cache_write_tokens`、`cacheWrite` 等命名）/`reasoningTokens` 及常见别名，并以 `GET /app/orgs/{org}/jams/{jam}/events/context-usage` 的真实 `usedTokens` 覆盖 prompt tokens；Chat Completions 输出 `prompt_tokens_details.cached_tokens` / `cache_write_tokens` 与 `completion_tokens_details.reasoning_tokens`；Responses 输出 `input_tokens_details.cached_tokens` / `cache_write_tokens` 与 `output_tokens_details.reasoning_tokens`。
 - `tokenCount` 接受非负安全整数和十进制整数字符串，区分真实 0 与缺字段、null、空白、布尔值等无效值。`usageFromRecord` 也接受仅含推理或缓存明细的记录。`RealtimeClient` 用 `generationUsage` 记录本次生成的步骤数、各字段出现次数和累计值，遇到 `start`、`turn-start`、`run-start` 或处理完 `finish` 后重置。`step-start` 不重置。每个有效 `step-finish` 立即上报，空步骤只计步骤数。
 - `finish` 只补本次生成从未出现的字段。对部分步骤漏报的输出、缓存写入、推理，额外补合计超过已报总和的差额，不倒扣。已逐步完整上报的字段即使为零也不覆盖。非空补差作为独立 usage 事件计入 `realtimeSamples`。`recordUsage` 对输入和缓存读取保留最后一次有效值，对输出、缓存写入、推理累加。Chat 与 Responses 的流式和非流式共用 `http-gateway.mjs` 中 `createUsageEnricher` 返回的 `enrichUsage`，按终态线程占用、实时输入、本地估算依次选取，不叠加缓存读写。
@@ -978,6 +978,7 @@ Magpie 可能在旧宿主输出期间启动新宿主。旧宿主先保存会话�
 ### 10.4 登录完成与刷新
 
 - 登录完成后用 Clerk 换出的 session JWT 调 `/app/me`、`/app/organizations`，再 `POST /app/orgs/{orgId}/api-keys` 生成 API key（`capy_` 前缀）。
+- 登录后配置实查与 Magpie 原生登录向导（`setup-guide.mjs` + `app-client.mjs`）：三种登录方式 `instructions` 仅保留登录步骤与会话隔离提示。在 `auth.options` 顶部新增默认开启的 `setup-guide` 开关（受 `MAGPIE_CAPY_NO_SETUP_POPUP` / `MAGPIE_CAPY_SETUP_GUIDE` 覆盖）。`"local"` 与 `"browser"` 实现 Magpie 原生 `method.ask(inputs)` 向导（由 `createLoginSetupWizard` 编排）：先完成登录（`"browser"` 单步自动等待最多 45 秒，超时不中断后台浏览器并优雅切换至续等/重开步骤以避开 Magpie 60 秒单步超时），再并发只读调用 `GET /orgs/{orgId}/mcp-servers`、`GET /orgs/{orgId}/me/models/compact-at`、`GET /orgs/{orgId}/models/compact-at`（均 `maxRetries: 0`，5 秒上限）并由 `evaluateCapySetup` 核对 `bridge` 占位 stdio MCP（`enabled: true`、`transport: "stdio"`、`projectId: null`）与 `Compact at > 400_000`：两项均已配齐时直接返回 `null` 静默完成登录；任一项缺失时直接在 Magpie 登录弹窗内返回 `type: "select"` 原生引导步骤，展示实时状态、具体缺失原因与三个按钮（`open_readme` 在用户点击时打开 `CAPY_README_SETUP_URL`、`recheck` 实时复查并在配齐后直接完成、`continue` 立即保存登录），并对同一 `inputs` 的重复调用做 Promise 级幂等缓存；查询失败/未知时按组织哈希记录 `setup-guide-shown.json`（`version: 2`，向下兼容旧版 `version: 1`）最多兜底提示一次。完成后将 `session` 经 `takeSession`（120 秒 TTL、单次消费）交接给 `authorize()`，直接调用 `authorize()` 仍完全向后兼容；无头/CI/SSH、测试上下文（未注入 `openUrl`）、Cookie 登录与 `refresh` 均静默跳过；`dispose()` 立即中止在途登录、检测与打开动作。
 - `refresh` 先验证 Clerk 会话（`POST /v1/client/sessions/{id}/tokens?...`，校验 JWT `azp`），再验证 API key（`GET /api/v1/models`）；Clerk 响应带 `authorization: Bearer <rotated>` 时更新内存中的 `clientJwt`。Clerk 失效或 API key 401 时用存储的 `clientJwt`/`sessionId`/`orgId` 重新 mint API key；Clerk 暂时不可用（429/5xx）返回 `undefined` 等下次刷新。`refresh` 返回合并补丁时不带 `type`，避免覆盖宿主保存的 `auth.type: "oauth"`。同账号并发刷新用 `refreshLock` 单飞。`refreshLead = 24h`。
 
 ## 11. 安全边界
@@ -1031,6 +1032,7 @@ Magpie 可能在旧宿主输出期间启动新宿主。旧宿主先保存会话�
 | `MAGPIE_CAPY_DEVICE_NAME` | 主机名 | 无头设备显示名 |
 | `MAGPIE_CAPY_WORKTREE_BASE` | `~/.capy/worktrees` | 无头设备 worktree 根目录 |
 | `MAGPIE_CAPY_BROWSER` | 自动查找 | 浏览器登录使用的浏览器可执行文件 |
+| `MAGPIE_CAPY_SETUP_GUIDE` / `MAGPIE_CAPY_NO_SETUP_POPUP` | 随界面（默认开） / 未设 | 登录后配置实查与 Magpie 原生向导提醒控制；`MAGPIE_CAPY_NO_SETUP_POPUP=1` 强制关闭，`MAGPIE_CAPY_SETUP_GUIDE` 为 `0`/`false`/`off` 或 `1`/`true`/`on` 时优先于顶部开关 `setup-guide` |
 | `MAGPIE_CAPY_BASH` | `bash` | `bash` 机器工具使用的 shell |
 
 插件选项（Magpie 传入的 `_options`，优先于对应环境变量）：`providerId`、`toolsEnabled`、`projectId`、`deviceId`、`workspace`、`promptVariant`、`realtime`、`prewarmDevice`、`proxy`。

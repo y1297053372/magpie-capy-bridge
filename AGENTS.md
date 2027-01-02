@@ -12,7 +12,8 @@
 
 - `index.mjs` 是 Magpie 插件入口，负责依赖装配、模型目录合并与快照，以及 `config`、`auth`（含 `usage`，不暴露无意义的 `checkin`）、`provider`、`chat.headers`、`dispose` 等钩子。provider id 固定为 `capy`，环境变量前缀 `MAGPIE_CAPY_*` 不变。
 - `src/capy/adapters/host/http-gateway.mjs` 通过 `createGatewayFetch` 实现 `auth.loader().fetch`，负责路由、请求体上限、会话与目录提取、附件范围、引用校验、用量补齐和响应编码。
-- `src/` 下 102 个 `.mjs` 均从 `index.mjs` 静态可达。入口另计，共 103 个生产模块。
+- `src/` 下 103 个 `.mjs` 均从 `index.mjs` 静态可达。入口另计，共 104 个生产模块。
+- `src/capy/application/setup-guide.mjs` 负责登录后实查与 Magpie 窗口内原生登录向导（`createLoginSetupWizard` + `method.ask`）：本机导入与浏览器登录（45 秒无缝等待 + 慢登录优雅续等）完成后调用 `app-client.mjs` 三个只读配置接口核对 `bridge` 占位 MCP 与模型 `Compact at`，配齐直接返回 `null` 静默完成登录，缺失时直接在 Magpie 登录弹窗内展示实查缺口与原生操作按钮（仅在用户点击时打开 GitHub README；受顶部开关 `setup-guide` 与 `MAGPIE_CAPY_SETUP_GUIDE` 控制）。
 - `src/capy/adapters/compat/{client-messages,client-identity}.mjs` 集中客户端消息方言、合成工具结果三态、Chat/Responses 共用的会话身份与请求能力解析及排除 `assistant`/`tool` 的客户端工作目录提取。
 - `src/capy/application/branch-isolation.mjs` 在取锁前只读核对继承历史、回退和答复编辑，`sidechat-fork.mjs` 委托 `adapters/compat/client-messages.mjs` 识别占位结果三态并提供文字投递视图。只取子锁，首轮只允许文字答复，结束后仍由 `isRecoveryJam` 防止迟到调用落到本机执行。
 - `src/capy/application/response-lineage.mjs` 管理执行者摘要、条目版本和不可变响应节点。`getResponse` 仅用于查找，带引用续聊和工具回填还须核对 `isCurrentResponse`。不得从当前条目给旧快照的引用补证。
@@ -23,16 +24,16 @@
 - `invocations.mjs` 管理版本 1 防重账本与交付证明（delivery manifest）。`tool-recovery.mjs` 核对回填，`tool-session.mjs` 分开结算结果和提取追问。
 - `src/capy/adapters/capy/store-factory.mjs` 按 `MAGPIE_CAPY_STORE` 选择 `sqlite-conversation-store.mjs` 或 `conversation-store.mjs`，两者共用 `src/capy/adapters/capy/snapshot-reconciler.mjs` 的版本 1 快照校验、容量淘汰计划与三方合并。`src/capy/adapters/platform/sqlite-adapter.mjs` 按需加载运行时内置驱动。
 - `src/{credential,quota,refresh-lock,usage-cache}.mjs`：仍在生产使用的通用小模块，注释里的其他插件名是 MIT 归属说明，保留。
-- `tests/*.test.mjs` 覆盖离线语义与回归测试（当前 3524 项）。跨 Agent 与不可变引用专项分别见 `tests/capy-cross-agent-matrix.test.mjs` 和 `tests/capy-response-lineage.test.mjs`。
+- `tests/*.test.mjs` 覆盖离线语义与回归测试（当前 3552 项）。跨 Agent 与不可变引用专项分别见 `tests/capy-cross-agent-matrix.test.mjs` 和 `tests/capy-response-lineage.test.mjs`。
 - `docs/internals.md`：协议与实现参考，必须与代码同步。
 - `scripts/`：`check.mjs`（品牌/元数据门禁 + 全量测试）、`doctor.mjs`（只读自检，支持 `--offline`、`--json`）、`privacy-scan.mjs`（提交前脱敏扫描）、`setup-dsh-mcp-on-demand.mjs`（可选的 DSH on-demand MCP 补丁）、`setup-dsh-compaction-bridge.mjs`（可选的 DSH 压缩桥接 Cordis 插件安装/卸载脚本）、`check-dsh-compaction.mjs`（离线压缩回放入口，8 个实验模块归档于 `scripts/experiments/dsh-compaction/`）、`npm-name.mjs`、`publish-npm.mjs`。
 - `assets/capy-icon.png`：图标源文件（512×512 PNG）。
-- `registry-entry.json`、`package.json`：插件元数据（版本 `1.3.0`，`magpie.maxConcurrency = 2`）。
+- `registry-entry.json`、`package.json`：插件元数据（版本 `1.3.1`，`magpie.maxConcurrency = 2`）。
 - `CHANGELOG.md`：保留历史记录（顶部「未发布」节 + 各版本），不要为了改文档而改写历史条目。
 
 ## 常用命令
 
-- `node scripts/check.mjs .` 执行品牌和元数据检查（9 项）及全部语义测试（当前 3524 项）。
+- `node scripts/check.mjs .` 执行品牌和元数据检查（9 项）及全部语义测试（当前 3552 项）。
 - `node scripts/doctor.mjs --offline`：本地自检。去掉 `--offline` 可对比公开版本清单。
 - `node --test tests/*.test.mjs`：只跑测试。
 - `node scripts/privacy-scan.mjs`：提交前脱敏扫描（当前 0 处）。

@@ -103,6 +103,50 @@ export function buildUsage(usageData, balance, options = {}) {
   });
 }
 
+const MCP_MISSING_DISPLAY = {
+  not_found: "未配置（缺 bridge）",
+  disabled: "未启用（bridge）",
+  wrong_transport: "非 STDIO（bridge）",
+  project_scoped: "仅限单项目（bridge）",
+};
+
+function insertBeforeToken(windows, items) {
+  const tokenIndex = windows.findIndex(w => w.name === "Token" && w.aside === true);
+  if (tokenIndex < 0) return [...windows, ...items];
+  return [...windows.slice(0, tokenIndex), ...items, ...windows.slice(tokenIndex)];
+}
+
+export function withSetupWindows(snapshot, inspection) {
+  if (!inspection || !snapshot.windows?.some(w => !w.aside && (w.used !== undefined || w.balance !== undefined)))
+    return snapshot;
+  const extra = [];
+  const { mcp, compactAt } = inspection;
+  // 配齐项自动隐藏，仅在缺失时展示对应提醒，减少多账号列表噪音。
+  if (mcp?.status === "missing") {
+    extra.push(usageWindow({
+      name: "占位 MCP",
+      used: 0,
+      aside: true,
+      display: MCP_MISSING_DISPLAY[mcp.reason] ?? "未配置（bridge）",
+    }));
+  }
+  if (compactAt?.status === "missing") {
+    extra.push(usageWindow({
+      name: "压缩上限",
+      used: 0,
+      aside: true,
+      display: compactAt.maxCompactAt > 0
+        ? `未调高（${compactAt.maxCompactAt.toLocaleString("en-US")}）`
+        : "未调高（默认 400,000）",
+    }));
+  }
+  if (!extra.length) return snapshot;
+  return buildUsageShape({
+    ...snapshot,
+    windows: insertBeforeToken(snapshot.windows, extra),
+  });
+}
+
 export function withDeviceWindow(snapshot, device) {
   // 读取失败时保留空窗口，避免只剩不参与路由的设备提示。
   if (!snapshot.windows?.some(w => !w.aside && (w.used !== undefined || w.balance !== undefined)))
@@ -123,7 +167,7 @@ export function withDeviceWindow(snapshot, device) {
   });
   return buildUsageShape({
     ...snapshot,
-    windows: [...snapshot.windows, deviceWindow]
+    windows: insertBeforeToken(snapshot.windows, [deviceWindow])
   });
 }
 

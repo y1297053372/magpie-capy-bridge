@@ -532,13 +532,15 @@ async function chromiumLogin(options = {}) {
     try {
       child?.kill("SIGTERM");
     } catch {}
-    try {
-      fs.rmSync(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
-    } catch (error) {
-      options.logger?.warn("browser profile cleanup failed", {
-        message: error instanceof Error ? error.message : String(error)
+    // 浏览器退出释放文件句柄需要数百毫秒；异步延迟清理既避免阻塞登录返回，也能减少 Windows EBUSY 残留。
+    const cleanupTimer = setTimeout(() => {
+      void fs.promises.rm(profile, { recursive: true, force: true, maxRetries: 6, retryDelay: 300 }).catch((error) => {
+        options.logger?.warn("browser profile cleanup failed", {
+          message: error instanceof Error ? error.message : String(error)
+        });
       });
-    }
+    }, 300);
+    cleanupTimer.unref?.();
   }
 }
 

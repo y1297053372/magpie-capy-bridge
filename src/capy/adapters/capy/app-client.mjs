@@ -20,6 +20,19 @@ function deviceArch() {
   return process.arch === "arm64" ? "arm64" : "x86_64";
 }
 
+function setupItems(body) {
+  const items = Array.isArray(body) ? body : body?.items;
+  // 异常响应不能当作已确认的空配置。
+  if (!Array.isArray(items)) throw new CapyError("upstream_error", "Capy 配置列表格式无效");
+  return items;
+}
+
+function compactRules(body) {
+  return setupItems(body).filter(item => typeof item?.model === "string" && item.model.trim()
+    && Number.isFinite(item.compactAt) && item.compactAt > 0)
+    .map(({ model, compactAt }) => ({ model: model.trim(), compactAt }));
+}
+
 export class CapyAppClient {
   fetchImpl;
   clerk;
@@ -427,6 +440,30 @@ export class CapyAppClient {
 
   async listModelsRouting(jwt, orgId, signal, clientId = "") {
     return this.json(jwt, `/orgs/${encodeURIComponent(orgId)}/models/routing`, { method: "GET", ...signal ? { signal } : {} }, {}, { maxRetries: MAX_429_RETRIES }, clientId);
+  }
+
+  async listMcpServers(jwt, orgId, signal, clientId = "") {
+    const body = await this.json(jwt, `/orgs/${encodeURIComponent(orgId)}/mcp-servers`,
+      { method: "GET", signal }, {}, { maxRetries: 0 }, clientId);
+    const text = value => typeof value === "string" ? value : "";
+    return setupItems(body).filter(item => typeof item?.serverKey === "string" && item.serverKey.trim())
+      .map(item => ({
+        id: text(item.id), serverKey: item.serverKey.trim(), displayName: text(item.displayName),
+        transport: text(item.transport).trim(), projectId: item.projectId ?? null, enabled: item.enabled === true,
+        command: text(item.command), args: Array.isArray(item.args) ? item.args.filter(arg => typeof arg === "string") : [],
+      }));
+  }
+
+  async listCompactAt(jwt, orgId, signal, clientId = "") {
+    const body = await this.json(jwt, `/orgs/${encodeURIComponent(orgId)}/models/compact-at`,
+      { method: "GET", signal }, {}, { maxRetries: 0 }, clientId);
+    return compactRules(body);
+  }
+
+  async listMyCompactAt(jwt, orgId, signal, clientId = "") {
+    const body = await this.json(jwt, `/orgs/${encodeURIComponent(orgId)}/me/models/compact-at`,
+      { method: "GET", signal }, {}, { maxRetries: 0 }, clientId);
+    return compactRules(body);
   }
 
   async getContextUsage(jwt, orgId, jamId, signal, clientId = "") {

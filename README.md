@@ -2,14 +2,14 @@
 
 **CapyBridge** 将 [Capy AI](https://capy.ai) 接入 [Magpie](https://usemagpie.ai) 本地网关，通用适配各类 OpenAI 兼容客户端与 AI 编程助手（深度实测 DSH、Claude Code、Codex、OpenCode，也支持 Cline 等其他接入 Magpie 的 Agent），让客户端透明调用 Capy 模型与本机工具。
 
-当前版本 **1.3.0** · 供应商显示名 **Capy** · provider id `capy` · [常用配置](#常用配置) · [常见问题](#常见问题faq) · [更新记录](./CHANGELOG.md)
+当前版本 **1.3.1** · 供应商显示名 **Capy** · provider id `capy` · [常用配置](#常用配置) · [常见问题](#常见问题faq) · [更新记录](./CHANGELOG.md)
 
 ### 为什么选 CapyBridge
 
 - **原生设备隧道 + 原生工具协议 + `bridge` 占位 MCP 动态桥接**：不靠提示词角色扮演、不靠代码块劫持、不把工具表硬塞进主轨提示词。基础命令/读写/编辑直走 Capy 原生工具通道；任意客户端的全部扩展工具、子代理、搜索工具与自定义 MCP（含中途动态解锁的工具）均通过 `mcp_sync` 与常驻代理 `capy_bridge_call` 原样透传，最大程度保留模型原生工具调用精度。
 - **全链路双向压缩体系**：① 通用识别 DSH、Claude Code、Codex、OpenCode 等客户端的 `/compact` 摘要，核对历史与工具状态后两阶段安全自动换短线程（免装脚本、默认开启）；② Capy 云端触发自动压缩时按投递回执守住边界并限时等待续流，不误中断不重复发消息；③ 可选 DSH 深度双向压缩桥接，严格隔离压缩摘要不污染主线程。
 - **一次配置，通配全部 Agent**：同一套 Capy 登录与配置，同时服务 DSH、Claude Code、Codex、OpenCode、Cline 等所有接入 Magpie 的客户端，由 Magpie 统一多账号负载均衡与额度路由。
-- **长会话支持**涵盖 SQLite WAL 持久化、跨 Agent 分支隔离与回退、记忆更新、宿主重启后的工具回填核对、短效 JWT 自动续票和 Capy `0.14.1` 流控。当前有 **3,524 项**离线回归测试。
+- **长会话支持**涵盖 SQLite WAL 持久化、跨 Agent 分支隔离与回退、记忆更新、宿主重启后的工具回填核对、短效 JWT 自动续票和 Capy `0.14.1` 流控。当前有 **3,552 项**离线回归测试。
 
 这是面向 Capy 和 Magpie 的**非官方插件**，基于 [wengchengjian/magpie-capy-desktop](https://github.com/wengchengjian/magpie-capy-desktop)（MIT，0.3.18）二次开发，优先适配 DSH。详见[来源声明](./NOTICE.md)。
 
@@ -26,7 +26,7 @@
 先安装并启动 Magpie。用下面的命令固定到正式版，无需单独安装 npm 包。
 
 ```bash
-magpie plugin add github:y1297053372/magpie-capy-bridge#v1.2.1
+magpie plugin add github:y1297053372/magpie-capy-bridge#v1.3.1
 magpie plugin list
 ```
 
@@ -50,6 +50,8 @@ magpie plugin list
 | Cookie 登录（无头环境） | 第一框填发往 `clerk.capy.ai` 的完整 Cookie 请求头，须含 `__client`。第二框填 `capy.ai` 的 `__session` 值或 Clerk 会话 ID。只在本机登录框填写。**注意**：与来源浏览器共用同一会话，请勿在该浏览器中点击退出。 |
 
 插件会在所选组织创建名为 `CapyBridge` 的 API 密钥。运行 `magpie provider models capy` 查看账号目录，确认要用的模型带有 `free` 标记。
+
+**登录后自动配置检测与 Magpie 原生引导**：通过「本机导入」或「浏览器登录」完成 Capy 登录时，插件会自动只读检测当前账号/组织在 Capy 云端的两项必配（`bridge` 占位 stdio MCP 与模型 `Compact at` 阈值）：两项均已配齐时零额外步骤直接完成登录；任一项缺失时会直接在 **Magpie 原生登录弹窗内** 展示实时检测状态与具体缺失原因，并提供「前往 GitHub README 查看图文步骤 ↗」（仅在你主动点击时才打开浏览器）、「我已配好，重新检测」与「稍后配置，直接完成登录」三个原生按钮（浏览器登录超过 45 秒未完成会自动切到安全等待步骤防止超时；查询超时等未知状态按组织最多兜底提示一次；Cookie 无头登录与刷新不触发）。同时，Magpie 供应商页各 Capy 账号行（紧挨「无头设备」前、长串 `Token` 挪至末尾）会按需展示未配齐的 **「占位 MCP」** / **「压缩上限」** 状态提醒，配齐后自动隐藏保持清爽。可在 Magpie 的 Capy 供应商顶部选项随时开关「登录后自动检测 Capy 端配置并提醒」，也可通过环境变量 `MAGPIE_CAPY_SETUP_GUIDE=0` 关闭。
 
 ### 3. Capy 端必配与推荐设置
 
@@ -172,6 +174,7 @@ Magpie 插件选项界面目前仅支持布尔开关，日常常用开关如下�
 | --- | --- | --- |
 | `MAGPIE_CAPY_PROXY` | 自动 | 指定代理 URL，`off`、`false` 或 `none` 强制直连。 |
 | `MAGPIE_CAPY_BROWSER` | 自动查找 | 指定浏览器登录用的可执行文件路径。 |
+| `MAGPIE_CAPY_SETUP_GUIDE` | 随界面，默认开 | `0`/`false`/`off` 强制关闭登录后配置检测与 Magpie 弹窗引导，`1`/`true`/`on` 强制开启；设置后优先于 Magpie 顶部开关。 |
 | `MAGPIE_CAPY_WAIT_ON_ADS` | 随界面，默认关 | `1` 开启广告等待，`0` 强制关闭。设置后优先于界面。 |
 | `MAGPIE_CAPY_OPEN_ON_ADS` | 随广告等待开关 | `0` 禁止自动打开网页，适合无头环境。`1` 可单独启用浏览器提示，每轮至多一次。 |
 | `MAGPIE_CAPY_ADS_WAIT_MS` | `90000` | 广告等待窗口，范围 5000–600000 毫秒。 |
@@ -362,7 +365,7 @@ try {
 exit $exitCode
 ```
 
-`check.mjs` 包含 9 项品牌与元数据检查和全量语义测试（当前 3524 项，1.2.1 发布时为 3388 项）。修复请附回归测试，详见 [维护约定](./AGENTS.md)。[反馈问题](https://github.com/y1297053372/magpie-capy-bridge/issues) 时请附 Magpie 和插件版本、模型 ID、复现步骤、出口地区与脱敏报错，勿附凭据、原始日志或状态文件。
+`check.mjs` 包含 9 项品牌与元数据检查和全量语义测试（当前 3552 项，1.3.0 发布时为 3524 项）。修复请附回归测试，详见 [维护约定](./AGENTS.md)。[反馈问题](https://github.com/y1297053372/magpie-capy-bridge/issues) 时请附 Magpie 和插件版本、模型 ID、复现步骤、出口地区与脱敏报错，勿附凭据、原始日志或状态文件。
 
 ## 参考源与许可
 

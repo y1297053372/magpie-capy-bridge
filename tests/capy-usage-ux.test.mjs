@@ -17,9 +17,10 @@ import { MemoryCache } from "../src/capy/adapters/platform/memory-cache.mjs";
 import { detectSqliteRuntime } from "../src/capy/adapters/platform/sqlite-adapter.mjs";
 import { ChatUseCase } from "../src/capy/application/chat.mjs";
 import { invocationScopeOf } from "../src/capy/application/invocations.mjs";
+import { evaluateCapySetup } from "../src/capy/application/setup-guide.mjs";
 import { RESTART_RETURN_NOTICE } from "../src/capy/application/tool-recovery.mjs";
 import { ToolBridgeHub } from "../src/capy/application/tool-bridge.mjs";
-import { buildUsage, money, UsageUseCase, withDeviceWindow } from "../src/capy/application/usage.mjs";
+import { buildUsage, money, UsageUseCase, withDeviceWindow, withSetupWindows } from "../src/capy/application/usage.mjs";
 import { CapyError, createAdsNotLoadedError } from "../src/capy/domain/errors.mjs";
 import { usage } from "../src/quota.mjs";
 
@@ -123,7 +124,8 @@ test("Token 旧版文案兼容，传入目录后单位只显示一次，设备�
     [{ connected: false, name: "ignored" }, "未连接 · 对话时自动连接"]
   ]) {
     const copy = withDeviceWindow(snapshot, device);
-    assert.deepEqual(copy.windows.at(-1), { name: "无头设备", used: 0, aside: true, display: text });
+    assert.deepEqual(copy.windows.find(w => w.name === "无头设备"), { name: "无头设备", used: 0, aside: true, display: text });
+    assert.equal(copy.windows.at(-1).name, "Token");
     assert.deepEqual(routedShares(copy, "free/b"), [0]);
     assert.equal(snapshot.windows.length, 2);
   }
@@ -155,7 +157,8 @@ test("无头设备同步状态会显示在额度卡片，auth.usage 也沿用该
     ]) {
       status.value = next;
       const card = await plugin.auth.usage(offlineAccount(uid));
-      assert.equal(card.windows.at(-1).display, expected);
+      assert.equal(card.windows.find(w => w.name === "无头设备").display, expected);
+      assert.equal(card.windows.at(-1).name, "Token");
     }
   });
 });
@@ -234,7 +237,7 @@ function offlineAccount(uid = "demo") {
   });
 }
 
-function withPlugin(t, run, { models, appModels, routing, balance, option, options } = {}) {
+function withPlugin(t, run, { models, appModels, routing, balance, mcpServers, myCompactAt, orgCompactAt, option, options } = {}) {
   return withState(async (dir, env) => {
     const overrides = {
       ...env, MAGPIE_CAPY_COMPACTION_BRIDGE: "0", MAGPIE_CAPY_PROVIDER_ID: "capy",
@@ -253,6 +256,9 @@ function withPlugin(t, run, { models, appModels, routing, balance, option, optio
     t.mock.method(app, "sessionJwt", async clerk => clerk.sessionId);
     t.mock.method(app, "listAppModels", appModels ?? (async () => []));
     t.mock.method(app, "listModelsRouting", routing ?? (async () => ({})));
+    t.mock.method(app, "listMcpServers", mcpServers ?? offline);
+    t.mock.method(app, "listMyCompactAt", myCompactAt ?? offline);
+    t.mock.method(app, "listCompactAt", orgCompactAt ?? offline);
     t.mock.method(api, "listModels", models ?? (async () => [{ id: "paid" }]));
     t.mock.method(api, "usage", async () => ({ tokens: { inputTokens: 4 } }));
     t.mock.method(api, "balance", balance ?? (async () => ({ remainingDollars: 0 })));
@@ -517,6 +523,116 @@ test("无快照时降级目录不落盘，恢复后缓存到期再降级也不�
   }, { appModels: () => appModels(), routing: () => routing() });
 });
 
+test("withSetupWindows 按需仅显示未配齐项并排在 Token 前，配齐/未知/错误态自动隐藏", () => {
+  const base = buildUsage({ tokens: { inputTokens: 100 } }, { remainingDollars: 0 }, mixed);
+  const configured = withSetupWindows(base, evaluateCapySetup({
+    mcpServers: [{ serverKey: "bridge", transport: "stdio", enabled: true, projectId: null }],
+    myCompactAt: [{ model: "m", compactAt: 1_048_576 }],
+    orgCompactAt: [],
+  }));
+  assert.deepEqual(configured, base);
+
+  const onlyCompactMissing = withSetupWindows(base, evaluateCapySetup({
+    mcpServers: [
+      { serverKey: "bridge", transport: "stdio", enabled: true, projectId: null },
+      { serverKey: "other", transport: "http", enabled: true, projectId: null },
+    ],
+    myCompactAt: [{ model: "m", compactAt: 400_000 }],
+    orgCompactAt: [],
+  }));
+  assert.ok(!onlyCompactMissing.windows.some(w => w.name === "占位 MCP"));
+  assert.deepEqual(onlyCompactMissing.windows.at(-2), { name: "压缩上限", used: 0, aside: true, display: "未调高（400,000）" });
+  assert.equal(onlyCompactMissing.windows.at(-1).name, "Token");
+
+  for (const [servers, expected] of [
+    [[], "未配置（缺 bridge）"],
+    [[{ serverKey: "bridge", transport: "stdio", enabled: false, projectId: null }], "未启用（bridge）"],
+    [[{ serverKey: "bridge", transport: "http", enabled: true, projectId: null }], "非 STDIO（bridge）"],
+    [[{ serverKey: "bridge", transport: "stdio", enabled: true, projectId: "proj-1" }], "仅限单项目（bridge）"],
+  ]) {
+    const missing = withSetupWindows(base, evaluateCapySetup({ mcpServers: servers, myCompactAt: [], orgCompactAt: [] }));
+    assert.deepEqual(missing.windows.slice(-3).map(w => [w.name, w.display]), [
+      ["占位 MCP", expected],
+      ["压缩上限", "未调高（默认 400,000）"],
+      ["Token", "输入 100 / 输出 0"],
+    ]);
+  }
+
+  const partial = withSetupWindows(base, evaluateCapySetup({ mcpServers: [], myCompactAt: null, orgCompactAt: null }));
+  assert.equal(partial.windows.at(-2).name, "占位 MCP");
+  assert.equal(partial.windows.at(-1).name, "Token");
+  assert.ok(!partial.windows.some(w => w.name === "压缩上限"));
+
+  const unknown = withSetupWindows(base, evaluateCapySetup());
+  assert.deepEqual(unknown, base);
+  const errorCard = { windows: [], error: "offline" };
+  assert.deepEqual(withSetupWindows(errorCard, evaluateCapySetup({ mcpServers: [], myCompactAt: [] })), errorCard);
+});
+
+test("auth.usage 按需在无头设备前展示未配齐项并把 Token 放末尾，配齐自动隐藏", t => {
+  let state = "ok";
+  return withPlugin(t, async plugin => {
+    const ok = await plugin.auth.usage(offlineAccount("setup-ok"));
+    assert.deepEqual(ok.windows.map(w => w.name), ["余额", "无头设备", "Token"]);
+
+    state = "missing";
+    const missing = await plugin.auth.usage(offlineAccount("setup-missing"));
+    assert.deepEqual(missing.windows.map(w => [w.name, w.display]), [
+      ["余额", "余额已用尽"],
+      ["占位 MCP", "未配置（缺 bridge）"],
+      ["压缩上限", "未调高（默认 400,000）"],
+      ["无头设备", "未连接 · 对话时自动连接"],
+      ["Token", "输入 4 / 输出 0"],
+    ]);
+
+    state = "only-mcp";
+    const onlyMcp = await plugin.auth.usage(offlineAccount("setup-only-mcp"));
+    assert.deepEqual(onlyMcp.windows.map(w => w.name), ["余额", "占位 MCP", "无头设备", "Token"]);
+
+    state = "fail";
+    const failed = await plugin.auth.usage(offlineAccount("setup-fail"));
+    assert.equal(failed.balance, "$0");
+    assert.deepEqual(failed.windows.map(w => w.name), ["余额", "无头设备", "Token"]);
+  }, {
+    mcpServers: async () => {
+      if (state === "fail") throw new Error("probe down");
+      return state === "ok"
+        ? [{ serverKey: "bridge", transport: "stdio", enabled: true, projectId: null }]
+        : [];
+    },
+    myCompactAt: async () => {
+      if (state === "fail") throw new Error("probe down");
+      return state === "ok" || state === "only-mcp" ? [{ model: "deepseek", compactAt: 1_048_576 }] : [];
+    },
+    orgCompactAt: async () => {
+      if (state === "fail") throw new Error("probe down");
+      return [];
+    },
+    balance: async () => ({ remainingDollars: 0 }),
+  });
+});
+
+test("auth.usage 同账号缓存命中时实时刷新设备连接和 MCP 状态", t => {
+  let status = "missing", reads = 0, connected = true;
+  t.mock.method(ToolBridgeHub.prototype, "mcpSyncOverview", () => status);
+  t.mock.method(HeadlessDeviceRuntime.prototype, "peek", () => ({ connected, name: "demo" }));
+  return withPlugin(t, async plugin => {
+    const getAuth = offlineAccount();
+    const deviceOf = card => card.windows.find(w => w.name === "无头设备");
+    const card = await plugin.auth.usage(getAuth);
+    assert.match(deviceOf(card).display, /未检测到 MCP 同步/u);
+    assert.equal(card.windows.at(-1).name, "Token");
+    status = "synced";
+    const synced = await plugin.auth.usage(getAuth);
+    assert.match(deviceOf(synced).display, /MCP 已同步/u);
+    assert.match(deviceOf(card).display, /未检测到 MCP 同步/u);
+    connected = false;
+    const offline = await plugin.auth.usage(getAuth);
+    assert.match(deviceOf(offline).display, /未连接/u);
+    assert.equal(reads, 1);
+  }, { balance: async () => { reads++; return { remainingDollars: 0 }; } });
+});
+
 test("auth.usage 合并公共与 App 目录，零余额只影响付费模型", t => withPlugin(t, async plugin => {
   const card = await plugin.auth.usage(offlineAccount());
   assert.equal(card.balance, "$0");
@@ -524,7 +640,8 @@ test("auth.usage 合并公共与 App 目录，零余额只影响付费模型", t
   assert.deepEqual(card.windows[1].models, ["app-free"]);
   assert.deepEqual(routedShares(card, "paid"), [100]);
   assert.deepEqual(routedShares(card, "app-free"), [0]);
-  assert.equal(card.windows.at(-1).name, "无头设备");
+  assert.equal(card.windows.at(-2).name, "无头设备");
+  assert.equal(card.windows.at(-1).name, "Token");
 }, {
   appModels: async () => [{ id: "app-free", auth: "capy", pricing: { input: 0, output: 0 } }]
 }));

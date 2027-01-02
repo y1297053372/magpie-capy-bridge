@@ -1,6 +1,12 @@
 import { CapyError } from "../domain/errors.mjs";
 import { newClientId, normalizeClientId } from "../adapters/capy/endpoints.mjs";
 
+const recentLoginJwt = new WeakMap();
+
+export function loginJwtOf(session) {
+  return session && typeof session === "object" ? recentLoginJwt.get(session) ?? "" : "";
+}
+
 export class LoginUseCase {
   options;
   constructor(options) {
@@ -21,8 +27,11 @@ export class LoginUseCase {
     const clerk = { clientJwt: credential.clientJwt, sessionId };
     const clientId = normalizeClientId(credential.clientId) || newClientId();
     const jwt = await this.options.app.sessionJwt(clerk, signal);
-    const me = objectOf(await this.options.app.me(jwt, signal, clientId), "账号");
-    const orgResponse = await this.options.app.organizations(jwt, signal, clientId);
+    const [meRaw, orgResponse] = await Promise.all([
+      this.options.app.me(jwt, signal, clientId),
+      this.options.app.organizations(jwt, signal, clientId),
+    ]);
+    const me = objectOf(meRaw, "账号");
     const orgs = Array.isArray(orgResponse)
       ? orgResponse
       : Array.isArray(orgResponse?.organizations) ? orgResponse.organizations : null;
@@ -38,7 +47,7 @@ export class LoginUseCase {
     }
     const uid = String(me.id || credential.userId).trim();
     const accountId = accountNameOf(me) || credential.accountId || uid;
-    return {
+    const session = {
       accountId,
       uid,
       orgId,
@@ -49,6 +58,8 @@ export class LoginUseCase {
       ...accountId ? { displayName: accountId } : {},
       ...key.keyId ? { apiKeyId: key.keyId } : {}
     };
+    recentLoginJwt.set(session, jwt);
+    return session;
   }
 }
 

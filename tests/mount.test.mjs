@@ -20,11 +20,16 @@ import path from "node:path"
 import * as entry from "../index.mjs"
 import { _internal } from "../index.mjs"
 import { RuntimeLifecycle } from "../src/capy/adapters/host/http-gateway.mjs"
+import { CapyAppClient } from "../src/capy/adapters/capy/app-client.mjs"
+import { CapyPublicClient } from "../src/capy/adapters/capy/public-client.mjs"
+import { LoginUseCase } from "../src/capy/application/login.mjs"
+import { CAPY_README_SETUP_URL, evaluateCapySetup } from "../src/capy/application/setup-guide.mjs"
 import { usage, usageWindow } from "../src/quota.mjs"
 
 process.env.MAGPIE_CAPY_THREAD_PERSIST = "0"
 // 模型目录只来自实时接口；离线测试用一份「实时快照」夹具验证 config()/provider.models 的快照路径。
 const STATE_DIR = mkdtempSync(path.join(os.tmpdir(), "capy-mount-state-"))
+test.after(() => rmSync(STATE_DIR, { recursive: true, force: true }))
 process.env.MAGPIE_CAPY_STATE_DIR = STATE_DIR
 mkdirSync(STATE_DIR, { recursive: true })
 writeFileSync(path.join(STATE_DIR, "model-catalog.json"), JSON.stringify({
@@ -130,6 +135,7 @@ test("核心钩子齐全，且不暴露无意义的签到钩子", async () => {
   assert.equal(typeof plugin.auth.refresh, "function")
   assert.equal(typeof plugin.auth.loader, "function")
   assert.equal(typeof plugin.auth.usage, "function")
+  assert.equal(plugin.auth.action, undefined)
   assert.equal(plugin.auth.checkin, undefined, "Capy 无每日签到，不应暴露 auth.checkin 钩子")
   assert.ok(Array.isArray(plugin.auth.methods) && plugin.auth.methods.length === 3)
   for (const method of plugin.auth.methods) {
@@ -175,6 +181,146 @@ test("authorize 是 async 函数；Cookie 方式有两个文本 prompt", async (
   for (const prompt of cookie.prompts) {
     assert.equal(prompt.type, "text")
     assert.ok(prompt.key && prompt.message)
+  }
+})
+
+const guideOptions = { proxy: false, prewarmDevice: false, setupGuide: { env: { DISPLAY: ":0" }, isTest: true } }
+const offlineSession = {
+  accountId: "demo & offline", uid: "demo", orgId: "offline",
+  clerk: { clientJwt: "fixture", sessionId: "offline" },
+}
+
+for (const [index, method] of ["local", "browser"].entries()) {
+  test(method + " 在 Magpie 内展示缺项，README 仅主动打开，重复回答和无参 authorize 不重复登录", async t => {
+    const login = t.mock.method(LoginUseCase.prototype, "login", async () => offlineSession)
+    const inspectSetup = t.mock.fn(async () => evaluateCapySetup({ mcpServers: [], myCompactAt: [] }))
+    const open = t.mock.fn()
+    const plugin = await CapyAuthPlugin({}, { ...guideOptions, inspectSetup, openSetupGuide: open })
+    try {
+      const auth = plugin.auth.methods[index]
+      assert.equal(auth.prompts, undefined)
+      const prompt = await auth.ask({})
+      assert.equal(prompt.key, "setup_1")
+      assert.equal(prompt.type, "select")
+      assert.match(prompt.message, /demo & offline/u)
+      assert.match(prompt.message, /尚未创建 bridge/u)
+      assert.equal(login.mock.calls[0].arguments[0], method)
+      assert.equal(inspectSetup.mock.callCount(), 1)
+      const [input] = inspectSetup.mock.calls[0].arguments
+      assert.equal(input.method, method)
+      assert.equal(input.session, offlineSession)
+      assert.equal(input.orgId, offlineSession.orgId)
+      assert.equal(input.accountId, offlineSession.accountId)
+      assert.equal(input.signal.aborted, false)
+      assert.equal(open.mock.callCount(), 0)
+      const answers = { setup_1: "open_readme" }
+      const second = await auth.ask(answers)
+      assert.equal(second.key, "setup_2")
+      assert.equal(await auth.ask({ ...answers }), second)
+      assert.equal(open.mock.callCount(), 1)
+      assert.deepEqual(open.mock.calls[0].arguments, [CAPY_README_SETUP_URL])
+      answers.setup_2 = "continue"
+      assert.equal(await auth.ask(answers), null)
+      assert.equal(await auth.ask({ ...answers }), null)
+      const flow = await auth.authorize()
+      assert.equal(flow.url, "")
+      assert.equal(flow.opened, true)
+      assert.equal(flow.method, "auto")
+      const record = await flow.callback()
+      assert.equal(record.type, "success")
+      assert.equal(record.accountId, offlineSession.accountId)
+      assert.equal(login.mock.callCount(), 1)
+      assert.equal(inspectSetup.mock.callCount(), 1)
+      // 交接已消费。直接 authorize 仍返回原有独立登录流程，不另开引导页。
+      const direct = await auth.authorize()
+      assert.match(direct.instructions, /【会话提示】/u)
+      assert.ok(direct.url)
+      assert.equal((await direct.callback()).type, "success")
+      assert.equal(login.mock.callCount(), 2)
+      assert.equal(inspectSetup.mock.callCount(), 1)
+      assert.equal(open.mock.callCount(), 1)
+    } finally {
+      await plugin.dispose()
+    }
+  })
+}
+
+test("dispose 中止浏览器登录和本机检测，不等迟到的云端响应", async t => {
+  const loggingIn = Promise.withResolvers()
+  const inspecting = Promise.withResolvers()
+  t.mock.method(LoginUseCase.prototype, "login", async (method, signal) => {
+    if (method === "local") return offlineSession
+    loggingIn.resolve(signal)
+    return new Promise(() => {})
+  })
+  const plugin = await CapyAuthPlugin({}, {
+    ...guideOptions, openSetupGuide: assert.fail,
+    inspectSetup({ signal }) { inspecting.resolve(signal); return new Promise(() => {}) },
+  })
+  try {
+    const [local, browser] = plugin.auth.methods
+    const cancelled = [local, browser].map(method => assert.rejects(method.ask({}), { name: "AbortError" }))
+    const signals = await Promise.all([loggingIn.promise, inspecting.promise])
+    await plugin.dispose()
+    await Promise.all(cancelled)
+    assert.ok(signals.every(signal => signal.aborted))
+  } finally {
+    await plugin.dispose()
+  }
+})
+
+test("登录失败、Cookie 登录和刷新不触发检测，桌面登录实时读取开关并核对三项云端读数", async t => {
+  const app = CapyAppClient.prototype
+  const servers = t.mock.method(app, "listMcpServers", async () => [
+    { serverKey: "bridge", transport: "STDIO", enabled: true, projectId: null },
+  ])
+  const mine = t.mock.method(app, "listMyCompactAt", async () => [{ model: "demo", compactAt: 1_048_576 }])
+  const org = t.mock.method(app, "listCompactAt", async () => [])
+  const open = t.mock.fn()
+  const network = t.mock.method(globalThis, "fetch", assert.fail)
+  t.mock.method(LoginUseCase.prototype, "login", async method => {
+    if (method === "local") throw new Error("offline")
+    return offlineSession
+  })
+  t.mock.method(LoginUseCase.prototype, "complete", async () => offlineSession)
+  t.mock.method(CapyAppClient.prototype, "sessionJwt", async () => "fixture")
+  t.mock.method(CapyAppClient.prototype, "listAppModels", async () => [])
+  t.mock.method(CapyAppClient.prototype, "listModelsRouting", async () => ({}))
+  t.mock.method(CapyPublicClient.prototype, "listModels", async () => [])
+  let enabled = true
+  const option = (id, key) => id === "capy" && key === "setup-guide" ? enabled : undefined
+  const plugin = await CapyAuthPlugin({ magpie: { option } }, { ...guideOptions, openSetupGuide: open })
+  try {
+    const [local, browser, cookie] = plugin.auth.methods
+    assert.equal(cookie.ask, undefined)
+    await assert.rejects(local.ask({}), /导入失败.*offline/u)
+    assert.equal((await (await local.authorize()).callback()).type, "failed")
+    const emptyPayload = ["", Buffer.from("{}").toString("base64url"), ""].join(".")
+    const headless = await cookie.authorize({
+      clerkCookie: ["__client", emptyPayload].join("="), sessionCookie: "offline",
+    })
+    assert.match(headless.instructions, /【会话提示】/u)
+    assert.doesNotMatch(headless.instructions, /必配提醒|Compact at|MCP|node -e 0/u)
+    const record = await headless.callback()
+    assert.equal(record.type, "success")
+    const refreshed = await plugin.auth.refresh({ ...record, access: "offline" })
+    assert.equal(refreshed.accountId, offlineSession.accountId)
+    await new Promise(resolve => setImmediate(resolve))
+    for (const probe of [servers, mine, org]) assert.equal(probe.mock.callCount(), 0)
+    enabled = false
+    assert.equal(await browser.ask({}), null)
+    assert.equal((await (await browser.authorize()).callback()).type, "success")
+    await new Promise(resolve => setImmediate(resolve))
+    for (const probe of [servers, mine, org]) assert.equal(probe.mock.callCount(), 0)
+    enabled = true
+    assert.equal(await browser.ask({}), null)
+    assert.equal((await (await browser.authorize()).callback()).type, "success")
+    await new Promise(resolve => setImmediate(resolve))
+    for (const probe of [servers, mine, org]) assert.equal(probe.mock.callCount(), 1)
+    assert.equal(open.mock.callCount(), 0)
+    assert.equal(network.mock.callCount(), 0)
+  } finally {
+    await plugin.dispose()
   }
 })
 
@@ -320,7 +466,12 @@ test("chat.headers 只给本 provider 的请求加头", async () => {
 test("auth.options 声明了插件选项栏，且默认置顶（placement: top）", async () => {
   const plugin = await CapyAuthPlugin({ client: {} })
   const options = plugin.auth.options
-  assert.ok(Array.isArray(options) && options.length > 0)
+  assert.equal(options.length, 5)
+  assert.deepEqual(options[4], {
+    key: "setup-guide", label: "登录后自动检测 Capy 端配置并提醒",
+    description: "默认开启。登录后自动只读检测 bridge 占位 MCP 与模型 Compact at。配齐后直接完成登录，缺项时在 Magpie 登录弹窗内提示，可一键跳转 GitHub README 查看图文步骤。",
+    placement: "top", default: true,
+  })
   assert.ok(options.length <= 16)
   const keys = new Set()
   for (const o of options) {
