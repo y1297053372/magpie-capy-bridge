@@ -1,0 +1,57 @@
+name: Bug Report / 问题反馈
+description: 反馈 CapyBridge 的故障、协议兼容性或工具桥异常
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请确认已阅读 [常见问题 FAQ](https://github.com/y1297053372/magpie-capy-bridge#常见问题faq)。
+        **安全提醒：切勿粘贴真实 Cookie、JWT、Token、邮箱、手机号或未脱敏的原始日志 / 状态目录文件！**
+  - type: input
+    id: versions
+    attributes:
+      label: 环境与版本（Magpie / CapyBridge / OS）
+      placeholder: "例如：Magpie 0.1.8285 · CapyBridge v1.3.1 · Windows 11"
+    validations:
+      required: true
+  - type: dropdown
+    id: client
+    attributes:
+      label: 使用的客户端（Agent）
+      options:
+        - DSH (DeepSeek Harness)
+        - Claude Code
+        - Codex CLI
+        - OpenCode
+        - Cline / Roo Code
+        - 其他 OpenAI 兼容客户端
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: 模型 ID 与出口地区
+      placeholder: "例如：capy/deepseek/deepseek-v4.1-flash-1214-ads · US/SG"
+    validations:
+      required: true
+  - type: checkboxes
+    id: capy_setup
+    attributes:
+      label: Capy 端必配核对
+      options:
+        - label: 已在 Capy 端添加并仅启用 `bridge`（STDIO / All projects）占位 MCP
+        - label: 已在 Capy → Models → Catalog 调高对应模型的 `Compact at`
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤与现象
+      description: 请清晰描述操作步骤、预期行为和实际报错（含 HTTP 状态码 / 错误码）。
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 自检输出与脱敏日志（可选）
+      description: 可运行 `node scripts/doctor.mjs --offline --json` 并粘贴脱敏后的关键日志事件。
+      render: text

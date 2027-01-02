@@ -1,17 +1,54 @@
+<div align="center">
+
+<img src="./assets/capy-icon.png" alt="CapyBridge" width="88" height="88" />
+
 # CapyBridge for Magpie
 
-**CapyBridge** 将 [Capy AI](https://capy.ai) 接入 [Magpie](https://usemagpie.ai) 本地网关，通用适配各类 OpenAI 兼容客户端与 AI 编程助手（深度实测 DSH、Claude Code、Codex、OpenCode，也支持 Cline 等其他接入 Magpie 的 Agent），让客户端透明调用 Capy 模型与本机工具。
+**将 Capy AI 免费 1M 模型无损接入 Claude Code、Codex、DSH、OpenCode 等任意 AI 编程助手**
 
-当前版本 **1.3.1** · 供应商显示名 **Capy** · provider id `capy` · [常用配置](#常用配置) · [常见问题](#常见问题faq) · [更新记录](./CHANGELOG.md)
+原生设备隧道 · 占位 MCP 动态工具桥 · 全链路双向压缩 · Magpie 窗口内自动配置检测向导
 
-### 为什么选 CapyBridge
+<p>
+  <a href="https://github.com/y1297053372/magpie-capy-bridge/releases/tag/v1.3.1"><img src="https://img.shields.io/github/v/release/y1297053372/magpie-capy-bridge?label=version&color=2563eb" alt="Release" /></a>
+  <a href="https://github.com/y1297053372/magpie-capy-bridge/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/tests-3%2C552%20passed-16a34a" alt="Tests" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-0f766e" alt="License" /></a>
+  <a href="https://usemagpie.ai"><img src="https://img.shields.io/badge/Magpie-Plugin-7c3aed" alt="Magpie Plugin" /></a>
+</p>
 
-- **原生设备隧道 + 原生工具协议 + `bridge` 占位 MCP 动态桥接**：不靠提示词角色扮演、不靠代码块劫持、不把工具表硬塞进主轨提示词。基础命令/读写/编辑直走 Capy 原生工具通道；任意客户端的全部扩展工具、子代理、搜索工具与自定义 MCP（含中途动态解锁的工具）均通过 `mcp_sync` 与常驻代理 `capy_bridge_call` 原样透传，最大程度保留模型原生工具调用精度。
-- **全链路双向压缩体系**：① 通用识别 DSH、Claude Code、Codex、OpenCode 等客户端的 `/compact` 摘要，核对历史与工具状态后两阶段安全自动换短线程（免装脚本、默认开启）；② Capy 云端触发自动压缩时按投递回执守住边界并限时等待续流，不误中断不重复发消息；③ 可选 DSH 深度双向压缩桥接，严格隔离压缩摘要不污染主线程。
-- **一次配置，通配全部 Agent**：同一套 Capy 登录与配置，同时服务 DSH、Claude Code、Codex、OpenCode、Cline 等所有接入 Magpie 的客户端，由 Magpie 统一多账号负载均衡与额度路由。
-- **长会话支持**涵盖 SQLite WAL 持久化、跨 Agent 分支隔离与回退、记忆更新、宿主重启后的工具回填核对、短效 JWT 自动续票和 Capy `0.14.1` 流控。当前有 **3,552 项**离线回归测试。
+<p>
+  <strong>简体中文</strong> · <a href="./README_EN.md">English</a> ·
+  <a href="#快速上手">快速上手</a> ·
+  <a href="#3-capy-端必配与推荐设置">Capy 必配指南</a> ·
+  <a href="#常用配置">常用配置</a> ·
+  <a href="#常见问题faq">常见问题</a> ·
+  <a href="./CHANGELOG.md">更新记录</a>
+</p>
 
-这是面向 Capy 和 Magpie 的**非官方插件**，基于 [wengchengjian/magpie-capy-desktop](https://github.com/wengchengjian/magpie-capy-desktop)（MIT，0.3.18）二次开发，优先适配 DSH。详见[来源声明](./NOTICE.md)。
+</div>
+
+---
+
+**CapyBridge** 将 [Capy AI](https://capy.ai) 接入 [Magpie](https://usemagpie.ai) 本地网关（当前版本 **1.3.1** · 供应商显示名 **Capy** · provider id `capy`），通用适配各类 OpenAI 兼容客户端与 AI 编程助手（深度实测 **DSH、Claude Code、Codex、OpenCode**，同时支持 Cline 等其他接入 Magpie 的 Agent），让客户端透明调用 Capy 模型与本机工具。
+
+> [!NOTE]
+> 这是面向 Capy 和 Magpie 的**非官方社区插件**，基于 [wengchengjian/magpie-capy-desktop](https://github.com/wengchengjian/magpie-capy-desktop)（MIT，0.3.18）二次开发，优先适配 DSH（详见[来源声明](./NOTICE.md)）。使用前请务必阅读下方[封号与使用风险](#-封号与使用风险)，**切勿使用主号或发送敏感代码**。
+
+```mermaid
+flowchart LR
+  A["DSH / Claude Code / Codex / OpenCode / Cline"] -->|"OpenAI Chat / Responses"| B["Magpie 本地网关<br/>多账号负载均衡 · 免费额度路由"]
+  B --> C["CapyBridge 插件<br/>原生设备隧道 · bridge 占位 MCP · 双向压缩 · SQLite WAL"]
+  C -->|"Realtime WebSocket + mcp_sync"| D["Capy AI 云端<br/>1M 免费/广告模型 · 原生工具协议"]
+```
+
+## 为什么选 CapyBridge
+
+| 维度 | 传统提示词 / 代码块模拟反代 | CapyBridge |
+| --- | --- | --- |
+| **工具调用与扩展 MCP** | 将完整工具表硬塞进提示词或靠正则拦截代码块，易丢参数、污染上下文 | **原生设备隧道 + 原生工具协议 + `bridge` 占位 MCP**（`mcp_sync` / `capy_bridge_call`），基础工具直走原生通道，扩展工具/子代理/自定义 MCP 动态原样透传 |
+| **长会话与 `/compact` 压缩** | 客户端压缩后常见前缀失配 400 或上下文断链，云端压缩易误中断 | **全链路三层双向压缩**：通用识别各大 Agent `/compact` 自动换短线程 + 云端压缩按回执等待续流 + 可选 DSH 摘要严格隔离 |
+| **上手与配置核对** | 漏配 `bridge` MCP 或 `Compact at` 难以察觉，踩坑后才报错 | **Magpie 窗口内原生登录向导**：登录后自动只读实查云端配置，配齐静默通过、缺项即时提示；账号行按需展示缺口胶囊 |
+| **多账号与免费模型路由** | 付费余额归零易导致免费模型一并降权，本机导入易与桌面端互相踢号 | **零余额不降权免费模型**；推荐「浏览器登录」每次生成独立 Clerk 会话，多号长期共存互不干扰 |
+| **稳定性与跨重启恢复** | 重载或并发分支易丢状态、重复执行本地工具 | **SQLite WAL 持久化** + 跨 Agent 分支隔离 + 宿主重载一次性交付证明核对 + **3,552 项**双后端离线回归测试 |
 
 ## ⚠️ 封号与使用风险
 
@@ -88,6 +125,9 @@ magpie plugin list
 | 调整前（默认 `400,000`） | 调整后（`Compact at (your threads)` 调至 `1,048,576`） |
 | --- | --- |
 | ![Models 页默认 Compact at 400,000](./docs/images/capy-compact-before.jpg) | ![Models 页将 Compact at 调高至 1,048,576](./docs/images/capy-compact-after.jpg) |
+
+> [!TIP]
+> 配好后回到 Magpie 的登录弹窗点 **「我已配好，重新检测」** 即可验证通过。如果 CapyBridge 帮到了你，欢迎点个 ⭐ **Star** 关注后续版本与 Capy 协议适配更新，遇到问题或新客户端适配需求欢迎到 [Issues](https://github.com/y1297053372/magpie-capy-bridge/issues) / [Discussions](https://github.com/y1297053372/magpie-capy-bridge/discussions) 反馈。
 
 ### 4. 接入客户端（DSH / Claude Code / Codex 及其他 Agent）
 

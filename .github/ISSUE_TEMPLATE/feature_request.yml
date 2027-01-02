@@ -1,0 +1,23 @@
+name: Feature / Client Request / 功能与适配建议
+description: 提出新功能建议、客户端兼容需求或体验改进
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 想解决什么场景或痛点？
+      placeholder: "例如：在某个客户端中遇到工具调用/压缩/登录体验问题，或希望支持某项能力..."
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望的行为或实现建议
+    validations:
+      required: true
+  - type: input
+    id: client
+    attributes:
+      label: 涉及的客户端或环境（可选）
+      placeholder: "例如：DSH / Claude Code / Codex / OpenCode / macOS"
