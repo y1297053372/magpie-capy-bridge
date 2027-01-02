@@ -35,6 +35,27 @@ function stableHashContent(content, role) {
   }
   return parts;
 }
+function canonicalJsonValue(value) {
+  if (Array.isArray(value)) return value.map(canonicalJsonValue);
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const key of Object.keys(value).sort()) out[key] = canonicalJsonValue(value[key]);
+    return out;
+  }
+  return value;
+}
+
+// Anthropic / Go 等网关与客户端常将工具实参解析为对象再按字典序重新序列化。
+// 仅规范化有效 JSON 对象的键顺序，任何键名或值的改动仍会改变摘要。
+function canonicalToolArguments(raw) {
+  if (typeof raw !== "string") return raw;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object") return JSON.stringify(canonicalJsonValue(parsed));
+  } catch {}
+  return raw;
+}
+
 function messageDigest(message) {
   if (!message || isSystemRole(message.role))
     return "system";
@@ -47,7 +68,7 @@ function messageDigest(message) {
     ...message.toolCallId ? { toolCallId: message.toolCallId } : {},
     ...message.name ? { name: message.name } : {},
     ...Array.isArray(message.toolCalls) && message.toolCalls.length > 0
-      ? { toolCalls: message.toolCalls.map((call) => ({ id: call.id, name: call.name, arguments: call.arguments })) }
+      ? { toolCalls: message.toolCalls.map((call) => ({ id: call.id, name: call.name, arguments: canonicalToolArguments(call.arguments) })) }
       : {},
     ...message.role === "tool" && typeof message.isError === "boolean" ? { isError: message.isError } : {},
     ...message.role === "tool" && message.error && typeof message.error === "object"

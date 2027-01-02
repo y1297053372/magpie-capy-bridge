@@ -19,6 +19,7 @@ import path from "node:path"
 
 import * as entry from "../index.mjs"
 import { _internal } from "../index.mjs"
+import { RuntimeLifecycle } from "../src/capy/adapters/host/http-gateway.mjs"
 import { usage, usageWindow } from "../src/quota.mjs"
 
 process.env.MAGPIE_CAPY_THREAD_PERSIST = "0"
@@ -349,6 +350,51 @@ test("auth.options 的开关真的接到 chat.headers 上：off 不加头，读�
   const fallback = { headers: {} }
   await older["chat.headers"]({ model: { providerID: _internal.PROVIDER }, sessionID: "sess-1" }, fallback)
   assert.equal(fallback.headers[header], "sess-1")
+})
+
+test("RuntimeLifecycle：dispose 幂等并清空延迟清理，EOF 仅排空不提前关闭在途资源", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const order = []
+  const abort = new AbortController()
+  const lifecycle = new RuntimeLifecycle({
+    prewarmAbort: abort,
+    conversations: { markHeldToolsDisposed: () => order.push("held") },
+    conversationStore: { close: () => order.push("store") },
+    device: { close: () => order.push("device") },
+    closeCompactionBridge: async () => order.push("bridge"),
+    cleanupOwnedJam: async () => order.push("cleanup"),
+  })
+  lifecycle.setStopWatching(() => order.push("stop"))
+  assert.equal(lifecycle.scheduleOwnedJamCleanup({ jamId: "jam", orgId: "org", accountKey: "user@org" }), true)
+  const first = lifecycle.dispose()
+  assert.strictEqual(lifecycle.dispose(), first)
+  await first
+  t.mock.timers.tick(20_000)
+  assert.deepEqual(order, ["stop", "held", "bridge", "store", "device"])
+  assert.equal(abort.signal.aborted, true)
+  assert.equal(lifecycle.scheduleOwnedJamCleanup({ jamId: "jam2", orgId: "org", accountKey: "user@org" }), false)
+
+  const eofOrder = []
+  const eofAbort = new AbortController()
+  const eof = new RuntimeLifecycle({
+    prewarmAbort: eofAbort,
+    conversations: { retireHost: () => eofOrder.push("retire"), markHeldToolsDisposed: () => eofOrder.push("held") },
+    closeCompactionBridge: async () => eofOrder.push("bridge"),
+    conversationStore: { close: () => eofOrder.push("store") },
+    device: { close: () => eofOrder.push("device") },
+    cleanupOwnedJam: async () => eofOrder.push("cleanup"),
+  })
+  eof.setStopWatching(() => eofOrder.push("stop"))
+  assert.equal(eof.scheduleOwnedJamCleanup({ jamId: "jam", orgId: "org", accountKey: "user@org" }), true)
+  eof.retireHost()
+  eof.retireHost()
+  t.mock.timers.tick(20_000)
+  assert.equal(eofAbort.signal.aborted, true)
+  assert.equal(eof.scheduleOwnedJamCleanup({ jamId: "jam2", orgId: "org", accountKey: "user@org" }), false)
+  // EOF 热重载排空窗口不得提前关闭 store / device / bridge，确保在途长流和尾部工具交付正常落盘。
+  assert.deepEqual(eofOrder, ["stop", "retire"])
+  await eof.dispose()
+  assert.deepEqual(eofOrder, ["stop", "retire", "held", "bridge", "store", "device"])
 })
 
 test("usage 的账号 key 用 uid 或凭据指纹，不用可重名的 accountId", () => {

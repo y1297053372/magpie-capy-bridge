@@ -1,6 +1,7 @@
 // 免费广告/零消耗模型动态发现：合并 App /app/models 与 /app/orgs/{org}/models/routing。
 // 只借鉴跨项目验证的判定口径（不复制第三方代码），严格避免 pricing:null 被当成 0 价扣费。
 import { catalogFailure } from "./catalog.mjs";
+import { isAuthError } from "../domain/errors.mjs";
 
 function isUnavailable(value) {
   if (value === null || value === undefined || value === false || value === "")
@@ -181,6 +182,11 @@ export class AppFreeModelCache {
       if (result?.complete === true && models.length) {
         this.entries.set(key, { at: this.now(), result });
         return result;
+      }
+      // Clerk 会话本身已失效时清除该账号旧缓存，不再保留过期免费模型记忆。
+      if (isAuthError(result?.error)) {
+        this.entries.delete(key);
+        return { ...result, models: [], freshModels: [], staleModels: [], complete: false };
       }
       // 明确排除的模型也从旧缓存移除，避免下次断网复活。保留原时间戳和已返回的快照。
       let previous = hit?.result.models ?? [];

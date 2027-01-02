@@ -9,11 +9,82 @@ import { hashDigests, messageDigestsOf } from "../src/capy/application/conversat
 import { digest } from "../src/capy/application/history-digest.mjs";
 import { bridgeContextBlockReason, resolveToolTrackStrategy } from "../src/capy/application/legacy-tool-envelope.mjs";
 import { streamThreadTurn, withTurnLease } from "../src/capy/application/turn-stream.mjs";
+import { createDeliveryState, DELIVERY_PHASE as P } from "../src/capy/application/stream.mjs";
+import { ConversationRegistry } from "../src/capy/application/conversation.mjs";
 import { PromptToolBridge } from "../src/capy/application/tools.mjs";
 
 const tools = [{ type: "function", function: { name: "opaque_probe", parameters: { type: "object" } } }];
 const text = { type: "delta", text: "ok" };
 const done = { type: "done" };
+
+test("交付阶段覆盖投递、广告续订、压缩与独立的正文提交", () => {
+  assert.deepEqual(Object.values(P), ["preparing", "dispatched", "streaming", "waiting_compaction",
+    "waiting_ads", "completed", "failed", "cancelled"]);
+  const state = createDeliveryState();
+  assert.equal(state.phase, P.PREPARING);
+  state.transition(P.WAITING_ADS);
+  assert.equal(state.started, false);
+  state.transition(P.DISPATCHED);
+  state.transition(P.STREAMING);
+  state.transition(P.WAITING_ADS);
+  assert.equal(state.started, true);
+  state.transition(P.DISPATCHED);
+  assert.equal(state.started, false);
+  state.transition(P.STREAMING);
+  state.transition(P.WAITING_COMPACTION);
+  for (const type of ["keepalive", "usage", "compact"]) state.observe({ type, text: "忽略" });
+  assert.equal(state.hasOutput, false);
+  state.observe({ type: "reasoning", text: "思考" });
+  assert.equal(state.hasOutput, true);
+  assert.equal(state.hasText, false);
+  assert.equal(state.phase, P.WAITING_COMPACTION);
+  state.observe(text);
+  assert.equal(state.phase, P.STREAMING);
+  state.observe({ type: "final", text: "ok!" });
+  assert.throws(() => state.transition(P.WAITING_COMPACTION));
+  state.beginCommit("text");
+  assert.equal(state.outcome, undefined);
+  const outcome = state.transition(P.COMPLETED);
+  assert.equal(outcome.kind, "text");
+  assert.equal(outcome.replyText, "ok!");
+  assert.equal(outcome.hasText, true);
+  assert.ok(Object.isFrozen(outcome));
+});
+
+test("禁止越级、无正文提交、重复提交及终态复活，提交尝试仍可失败", () => {
+  for (const phase of [P.FAILED, P.CANCELLED, P.COMPLETED]) {
+    const state = createDeliveryState();
+    assert.throws(() => state.transition(P.STREAMING));
+    assert.throws(() => state.observe(text));
+    state.transition(P.DISPATCHED);
+    assert.throws(() => state.transition(P.COMPLETED));
+    state.transition(P.STREAMING);
+    assert.throws(() => state.transition(P.COMPLETED));
+    assert.throws(() => state.beginCommit("text"));
+    state.beginCommit("tool");
+    assert.throws(() => state.beginCommit("tool"));
+    assert.throws(() => state.transition(P.WAITING_ADS));
+    const outcome = state.transition(phase);
+    assert.equal(outcome.kind, phase === P.COMPLETED ? "tool" : phase);
+    assert.equal(outcome.hasText, false);
+    for (const next of Object.values(P)) assert.throws(() => state.transition(next));
+    assert.throws(() => state.observe(text));
+    assert.equal(state.outcome, outcome);
+  }
+});
+
+test("失败与取消只允许一次失败快照，广告等待期间关闭不再中断远端", () => {
+  for (const phase of [P.FAILED, P.CANCELLED]) {
+    const state = createDeliveryState();
+    state.transition(P.WAITING_ADS);
+    const outcome = state.transition(phase);
+    assert.equal(outcome.upstreamEnded, true);
+    assert.throws(() => state.beginCommit("tool"));
+    state.beginCommit("failure");
+    assert.throws(() => state.beginCommit("failure"));
+    assert.equal(state.outcome, outcome);
+  }
+});
 
 test("主轨只发送本轮约束和工作目录，声明与禁用文案均不含旧信封", () => {
   const options = { realtime: {}, toolBridge: {}, toolsEnabled: true, tools: { instruction: assert.fail } };
@@ -189,6 +260,96 @@ function fixture(events, { bridge = false, choice, realtime = true, reused = fal
   return { stream, ctx, entry, log, context };
 }
 
+const assistant = value => ({ event: "assistant", data: JSON.stringify({ callId: "answer", text: value }) });
+const drop = { event: "turn", data: JSON.stringify({ phase: "end", outcome: "dropped" }) };
+for (const [label, realtime, frames, reason] of [
+  ["空答复", [done], [], /未收到最终答复/u],
+  ["空白", [{ type: "delta", text: " " }, done], [assistant(" ")], /未收到最终答复/u],
+  ["强制工具", [text, done], [assistant(text.text)], /tool_choice=required/u],
+  ["丢弃后改答", [text, { type: "dropped" }, { type: "delta", text: "改答" }, done],
+    [assistant(text.text), drop, assistant("改答")], /未收到最终答复/u],
+]) {
+  test("Realtime 与公开流同样拒绝" + label + "，无成功引用", async () => {
+    const errors = [];
+    for (const live of [true, false]) {
+      const { stream, ctx, log } = fixture(realtime, { bridge: label === "强制工具", choice: "required", realtime: live });
+      const registry = ctx.options.conversations = new ConversationRegistry();
+      ctx.run.responseId = "response";
+      ctx.options.publicApi.streamThread = async function* () {
+        log.push("public");
+        yield* frames;
+        yield { event: "done" };
+      };
+      const events = await Array.fromAsync(stream);
+      const error = events.at(-1).error;
+      assert.match(error.message, reason);
+      errors.push([error.kind, error.status, error.message]);
+      assert.equal(events.some(e => e.type === "done" || e.text === "改答"), false);
+      assert.equal(ctx.delivery.outcome.phase, P.FAILED);
+      assert.equal(registry.responses.size, 0);
+      assert.equal(registry.get("key").needsProbe, true);
+      assert.equal(log.includes("public"), !live || label === "空答复");
+    }
+    assert.deepEqual(errors[0], errors[1]);
+  });
+}
+
+for (const realtime of [false, true]) {
+  test("中途关闭即使已探测到工具也不生成成功引用 realtime=" + realtime, async () => {
+    const { stream, ctx } = fixture([text, done], { realtime });
+    const registry = ctx.options.conversations = new ConversationRegistry();
+    ctx.run.responseId = "cancelled";
+    assert.equal((await stream.next()).value.type, "delta");
+    ctx.run.toolCallDetected = true;
+    await stream.return();
+    assert.equal(ctx.delivery.phase, P.CANCELLED);
+    assert.equal(registry.responses.size, 0);
+    assert.equal(registry.get("key").needsProbe, true);
+  });
+}
+
+test("提交拒写只能失败，首个工具不能触发公开流重读或二次提交", async () => {
+  for (const event of [text, { type: "held_tool", calls: [{ id: "probe", name: "opaque_probe", arguments: "{}" }] }]) {
+    const { ctx, stream, log } = fixture([event, done], { bridge: true });
+    const registry = ctx.options.conversations = new ConversationRegistry();
+    ctx.run.responseId = "rejected";
+    registry.commitTurn = () => { log.push("reject"); return false; };
+    const events = await Array.fromAsync(stream);
+    assert.equal(events.at(-1).type, "error");
+    assert.equal(events.some(e => ["done", "tool"].includes(e.type)), false);
+    assert.equal(ctx.delivery.outcome.phase, P.FAILED);
+    assert.equal(registry.responses.size, 0);
+    assert.deepEqual(log.filter(action => ["reject", "public"].includes(action)), ["reject"]);
+  }
+});
+
+test("工具快照已提交但交付证明拒写时，只撤回新引用并保留防重检查点", async () => {
+  const call = { id: "proof", name: "opaque_probe", arguments: "{}" };
+  const { ctx, context, stream, log } = fixture([{ type: "held_tool", calls: [call] }], { bridge: true });
+  const writes = [];
+  const store = { commit(owner, base, next, guard) {
+    writes.push([guard, next.responses.map(r => r.responseId)]);
+  } };
+  const registry = ctx.options.conversations = new ConversationRegistry({ store });
+  ctx.account = "demo";
+  registry.bind("prior", { accountKey: ctx.account, jamId: "previous" }, true, "existing");
+  ctx.run.responseId = "undelivered";
+  ctx.reuse.declaredScope = "key";
+  context.bridgeEpoch = digest("epoch");
+  context.pending.set(call.id, { bridgeEpoch: context.bridgeEpoch, callId: call.id });
+  ctx.track.toolBridgeHub.invocations = { recordDelivery() { log.push("proof"); return false; } };
+  const events = await Array.fromAsync(stream);
+  assert.deepEqual(events.map(event => event.type), ["error"]);
+  assert.match(events[0].error.message, /交付证明/u);
+  assert.equal(ctx.delivery.phase, P.FAILED);
+  assert.equal(registry.getResponse("undelivered"), undefined);
+  assert.equal(registry.getResponse("existing").jamId, "previous");
+  assert.equal(registry.get("key").heldTool, true);
+  assert.equal(context.pending.get(call.id).offered, false);
+  assert.deepEqual(writes.slice(-2), [["key", ["existing", "undelivered"]], ["key", ["existing"]]]);
+  assert.deepEqual(log.filter(item => item === "proof" || item === "public"), ["proof"]);
+});
+
 test("流开始后读失败不补发公开流，保留探测标记并仅中断和解锁一次", async () => {
   async function* broken() {
     yield { type: "usage", usage: { inputTokens: 4, outputTokens: 2 } };
@@ -293,7 +454,8 @@ test("未启用实时通道时公开流纯空白先查线程错误，无详情�
     if (failure) assert.equal(output.at(-1).error, failure);
     else assert.match(output.at(-1).error.message, /未收到最终答复/u);
     assert.equal(output.some(event => event.type === "done"), false);
-    assert.equal(ctx.turn.completedNormally, false);
+    assert.equal(ctx.delivery.phase, P.FAILED);
+    assert.equal(ctx.delivery.outcome.hasText, false);
     assert.equal(entry.needsProbe, true);
     assert.deepEqual(log, failure
       ? ["create", "probe", "interrupt", "commit", "unlock"]
@@ -380,6 +542,8 @@ for (const direct of [true, false]) {
     assert.deepEqual((await stream.next()).value, { type: "tool", calls });
     assert.deepEqual(log, ["register", "create", "close", "commit", "unlock"]);
     assert.equal(entry.heldTool, true);
+    assert.equal(ctx.delivery.outcome.kind, "tool");
+    assert.equal(ctx.delivery.phase, P.COMPLETED);
     assert.equal(entry.toolRecovery.count, 1);
     assert.ok(context.offeredCallIds.has(calls[0].id));
     assert.ok(ctx.chat.offersByEntry.get(entry).ids.has(calls[0].id));
@@ -480,8 +644,21 @@ async function bufferedTurn(t, { count = 1, graceMs = 50, keepaliveMs = 0 } = {}
   const cached = [...hub.invocations.results.values()];
   assert.equal(cached.length, count);
   assert.ok(cached.every(result => !result.delivered && result.listeners.size === 1));
-  return { stream, entry, log, hub, source, cached, get, first, advance, abort };
+  return { stream, entry, log, hub, source, cached, get, first, advance, abort, ctx };
 }
+
+test("整批回填后订阅读取抛错，错误帧前完成一次中断和快照，关闭时不再提交", async t => {
+  const { stream, ctx, source, first, entry, log } = await bufferedTurn(t);
+  source.fail(new Error("read interrupted"));
+  const { value } = await first;
+  assert.equal(value.type, "error");
+  assert.equal(ctx.delivery.outcome.phase, P.FAILED);
+  assert.equal(entry.heldTool, false);
+  assert.equal(entry.toolRecovery.interrupted.attempted, false);
+  assert.deepEqual(log, ["register", "recheck", "interrupt", "commit", "unlock"]);
+  await stream.return();
+  assert.equal(log.length, 5);
+});
 
 test("全部缓存结果写回后立即解除看门狗，失败的 GET 和重复读取同一项不抵消其他项", async t => {
   const { stream, log, source, cached, get, first, advance } = await bufferedTurn(t, { count: 2 });

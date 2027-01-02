@@ -5,8 +5,8 @@ import os from "node:os";
 import path from "node:path";
 
 import { describeModel, freeFirst, mergeCatalog } from "../src/capy/domain/model.mjs";
-import { appModelEntries, isZeroCostFirstParty } from "../src/capy/application/app-free-models.mjs";
-import { CatalogUseCase } from "../src/capy/application/catalog.mjs";
+import { AppFreeModelCache, appModelEntries, appModelRefresh, isZeroCostFirstParty } from "../src/capy/application/app-free-models.mjs";
+import { CatalogUseCase, ModelCatalogService } from "../src/capy/application/catalog.mjs";
 import { ModelSnapshotStore } from "../src/capy/adapters/capy/model-snapshot-store.mjs";
 import { CapyPublicClient } from "../src/capy/adapters/capy/public-client.mjs";
 import { CapyError } from "../src/capy/domain/errors.mjs";
@@ -157,6 +157,106 @@ test("ModelSnapshotStore：实时目录快照可落盘回读；缺失或损坏�
     writeFileSync(path.join(dir, "model-catalog.json"), "{broken", "utf8");
     assert.deepEqual(store.load(), []);
     assert.match(readFileSync(path.join(dir, "model-catalog.json"), "utf8"), /broken/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ModelCatalogService：App 明确下线后，models 降级不从磁盘或旧可见目录复活", async () => {
+  const dir = tmpDir();
+  let phase = 0;
+  let now = 0;
+  const session = { uid: "catalog-user", orgId: "catalog-org", accessToken: "catalog-token" };
+  const service = new ModelCatalogService({
+    snapshotDir: dir,
+    cache: undefined,
+    appFreeCache: new AppFreeModelCache({ ttlMs: 0, now: () => now }),
+    publicPort: {
+      async listModels() {
+        if (phase) throw new Error("offline");
+        return { items: [{ id: "retired/model" }, { id: "live/model" }] };
+      },
+    },
+    appModelLoader: async () => phase
+      ? appModelRefresh(
+        { status: "fulfilled", value: [{ id: "retired/model", unavailable: "region" }] },
+        { status: "fulfilled", value: { credentials: [] } },
+      )
+      : appModelRefresh(
+        { status: "fulfilled", value: [{ id: "retired/model", pricing: { input: 0, output: 0 } }] },
+        { status: "fulfilled", value: { credentials: [{ ticks: [{ models: [{ entryId: "retired/model" }] }] }] } },
+      ),
+  });
+  try {
+    assert.deepEqual((await service.loadCatalogFor(session)).models.map(model => model.id).sort(), ["live/model", "retired/model"]);
+    phase = 1;
+    now += 1;
+    const degraded = await service.loadCatalogFor(session, undefined, { scope: "models" });
+    assert.deepEqual(degraded.models.map(model => model.id), ["live/model"]);
+    assert.deepEqual(service.snapshotModels().map(model => model.id).sort(), ["live/model", "retired/model"]);
+
+    // usage 禁止读取共享磁盘快照及可能混入快照的 visibleCatalogs；此处公共源离线且旧 App 模型已被明确下线，应直接拒绝。
+    await assert.rejects(
+      () => service.loadCatalogFor(session, undefined, { scope: "usage" }),
+      { kind: "upstream_unavailable" },
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ModelCatalogService：models 降级读入磁盘快照后，同账号 usage 不得经 visibleCatalogs 泄漏快照", async () => {
+  const dir = tmpDir();
+  const session = { uid: "second-user", orgId: "second-org", accessToken: "[REDACTED_TOKEN]" };
+  const store = new ModelSnapshotStore({ dir });
+  store.save([describeModel({ id: "other/free-ads", billing: "Free" }, { toolsEnabled: true })]);
+  const service = new ModelCatalogService({
+    snapshotStore: store,
+    cache: undefined,
+    publicPort: {
+      async listModels() {
+        return { items: [{ id: "paid/model" }] };
+      },
+    },
+    appModelLoader: async () => appModelRefresh(
+      { status: "rejected", reason: Object.assign(new Error("unauthorized"), { status: 401 }) },
+      { status: "rejected", reason: new Error("skipped") },
+    ),
+  });
+  try {
+    const models = await service.loadCatalogFor(session, undefined, { scope: "models" });
+    assert.deepEqual(models.models.map(model => model.id).sort(), ["other/free-ads", "paid/model"]);
+    const usage = await service.loadCatalogFor(session, undefined, { scope: "usage" });
+    assert.deepEqual(usage.models.map(model => model.id), ["paid/model"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ModelCatalogService：Clerk 换票 401 时 usage 向上抛鉴权失效，models 仍降级保留快照", async () => {
+  const dir = tmpDir();
+  const session = { uid: "clerk-401-user", orgId: "clerk-401-org", accessToken: "[REDACTED_TOKEN]" };
+  const store = new ModelSnapshotStore({ dir });
+  store.save([describeModel({ id: "snap/free-ads", billing: "Free" }, { toolsEnabled: true })]);
+  const service = new ModelCatalogService({
+    snapshotStore: store,
+    cache: undefined,
+    publicPort: {
+      async listModels() {
+        return { items: [{ id: "paid/model" }] };
+      },
+    },
+    appModelLoader: async () => {
+      throw new CapyError("session_expired", "Capy 会话换票失败（HTTP 401），请重新登录");
+    },
+  });
+  try {
+    const models = await service.loadCatalogFor(session, undefined, { scope: "models" });
+    assert.deepEqual(models.models.map(model => model.id).sort(), ["paid/model", "snap/free-ads"]);
+    await assert.rejects(
+      () => service.loadCatalogFor(session, undefined, { scope: "usage" }),
+      { kind: "session_expired" },
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

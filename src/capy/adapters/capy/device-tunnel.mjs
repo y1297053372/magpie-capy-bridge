@@ -724,6 +724,7 @@ function probeSignal(signal) {
   return signal && typeof AbortSignal.any === "function" ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
+// Runtime 自身是设备连接的最终所有者，直接消费者也必须共享同一条连接尝试。
 export class HeadlessDeviceRuntime {
   tunnelBackoffs = new Map;
 app;   store;   clock;   logger;   deviceName;   workspace;   capability;   WebSocketImpl;   hardware;   nativeToolGuard;   toolBridge;   invocations = new InvocationRegistry();   devices = new Map;   pendingDevices = new Set;   inflight = new Map;   suspendedUntil = new Map;   suspendedLogged = new Set;   closed = false;

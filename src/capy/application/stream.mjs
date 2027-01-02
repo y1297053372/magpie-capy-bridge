@@ -1,5 +1,119 @@
 import { adsNotLoadedError, CapyError, isAdsNotLoadedMessage } from "../domain/errors.mjs";
 
+export const DELIVERY_PHASE = Object.freeze({
+  PREPARING: "preparing",
+  DISPATCHED: "dispatched",
+  STREAMING: "streaming",
+  WAITING_COMPACTION: "waiting_compaction",
+  WAITING_ADS: "waiting_ads",
+  COMPLETED: "completed",
+  FAILED: "failed",
+  CANCELLED: "cancelled",
+});
+
+const { PREPARING, DISPATCHED, STREAMING, WAITING_COMPACTION, WAITING_ADS, COMPLETED, FAILED, CANCELLED } = DELIVERY_PHASE;
+const NEXT_PHASES = {
+  [PREPARING]: [DISPATCHED, WAITING_ADS],
+  [DISPATCHED]: [STREAMING, WAITING_ADS],
+  [STREAMING]: [WAITING_COMPACTION, WAITING_ADS, COMPLETED],
+  [WAITING_COMPACTION]: [STREAMING, WAITING_ADS, COMPLETED],
+  [WAITING_ADS]: [DISPATCHED],
+};
+
+export function isStreamControl(type) {
+  return type === "reasoning" || type === "keepalive" || type === "usage" || type === "compact";
+}
+
+/**
+ * @typedef {Readonly<{
+ *   phase: "completed" | "failed" | "cancelled",
+ *   kind: "text" | "tool" | "failed" | "cancelled",
+ *   replyText: string, hasText: boolean, started: boolean, upstreamEnded: boolean
+ * }>} DeliveryOutcome
+ */
+
+// 每回合一个实例。协议解析器可保留自己的分片基线，交付记录只认实际发出的文字。
+// 提交尝试和成功终态分开，尤其是工具快照写入后还须写交付证明。
+export function createDeliveryState() {
+  let phase = PREPARING;
+  let beforeAds;
+  let compactionWaited = false;
+  let output = "none";
+  let replyText = "";
+  let dropped = false;
+  let commitKind;
+  /** @type {DeliveryOutcome | undefined} */
+  let outcome;
+
+  function started() {
+    const active = phase === WAITING_ADS ? beforeAds : phase;
+    return active === STREAMING || active === WAITING_COMPACTION;
+  }
+  function transition(next, { upstreamEnded = false, notice = "" } = {}) {
+    const stopping = next === FAILED || next === CANCELLED;
+    if (outcome || (!stopping && !NEXT_PHASES[phase]?.includes(next))
+      || (next === WAITING_COMPACTION && (compactionWaited || output === "text" || dropped))
+      || (phase === WAITING_ADS && next === DISPATCHED && (output !== "none" || dropped))
+      || (next === COMPLETED && !commitKind)
+      || (commitKind && !stopping && next !== COMPLETED))
+      throw new Error(`非法交付状态转移 ${phase} → ${next}`);
+    if (next === WAITING_ADS) beforeAds = phase;
+    if (next === WAITING_COMPACTION) compactionWaited = true;
+    if (next === COMPLETED || stopping) {
+      if (next === COMPLETED && commitKind === "text") replyText += notice;
+      // DeliveryOutcome 一旦生成就不能由流关闭、迟到的错误或旧订阅改写。
+      outcome = Object.freeze({
+        phase: next, kind: stopping ? next : commitKind, replyText, hasText: output === "text" && !dropped,
+        started: started(), upstreamEnded: upstreamEnded || phase === WAITING_ADS || next === COMPLETED,
+      });
+    }
+    phase = next;
+    return outcome;
+  }
+
+  function observe(event) {
+    if ((phase !== STREAMING && phase !== WAITING_COMPACTION) || commitKind) throw new Error("当前阶段不能交付流事件");
+    if (event.type === "dropped") {
+      dropped = true;
+      return false;
+    }
+    if (event.type === "reasoning" && output === "none") output = "reasoning";
+    if (isStreamControl(event.type)) return true;
+    if (event.type !== "delta" && event.type !== "final") throw new TypeError("未知交付事件");
+    // 已发出的正文不能撤回或拼上替代答复。尚未发出正文时允许下一次改答。
+    if (dropped && replyText) return false;
+    const text = event.text ?? "";
+    if (text) dropped = false;
+    if (event.type === "delta") replyText += text;
+    else if (text.startsWith(replyText)) replyText = text;
+    if (output !== "text") output = text.trim() && replyText.trim() ? "text" : "partial";
+    if (phase === WAITING_COMPACTION && output === "text") transition(STREAMING);
+    return true;
+  }
+
+  return Object.freeze({
+    get phase() { return phase; },
+    get outcome() { return outcome; },
+    get started() { return outcome?.started ?? started(); },
+    get compactionWaited() { return compactionWaited; },
+    get hasOutput() { return output !== "none"; },
+    get hasText() { return output === "text" && !dropped; },
+    get replyText() { return replyText; },
+    get dropped() { return dropped; },
+    get commitStarted() { return commitKind !== undefined; },
+    transition, observe,
+    beginCommit(kind) {
+      const valid = kind === "failure"
+        ? phase === FAILED || phase === CANCELLED
+        : (phase === STREAMING || phase === WAITING_COMPACTION) && !dropped
+          && (kind === "tool" || (kind === "text" && output === "text"));
+      if (commitKind || !valid)
+        throw new Error("当前阶段不能提交交付结果");
+      commitKind = kind;
+    },
+  });
+}
+
 // 每次读取只挂一对回调。心跳唤醒等待方，不重复 next，也不在静默的 Promise 上累积回调。
 // 广告等待可只给截止时间，跨多次短重试共用同一份心跳时刻。
 export async function* waitWithKeepalive(pending, heartbeat, signal, until = Infinity) {
@@ -52,6 +166,7 @@ export class PublicSseNormalizer {
   lastCallId = "";
   sawDone = false;
   sawRunEnd = false;
+  dropped = false;
   droppedAfterDelta = false;
   errored = false;
   finished = false;
@@ -61,7 +176,7 @@ export class PublicSseNormalizer {
       return [];
     if (this.errored || this.finished)
       return [];
-    if (frame.type === "keepalive")
+    if (isStreamControl(frame.type))
       return [frame];
     switch (frame.event) {
       case "assistant":
@@ -145,21 +260,24 @@ export class PublicSseNormalizer {
     return this.partial.get(callId);
   }
   append(callId, previous, delta) {
+    this.dropped = false;
     this.lastCallId = callId;
     if (callId) this.partial.set(callId, previous + delta);
     this.text += delta;
     return [{ type: "delta", text: delta }];
   }
   onTurn(payload) {
-    if (payload?.phase !== "end" || payload.outcome !== "dropped")
+    if (payload?.phase !== "end" || (payload.outcome ?? payload.status) !== "dropped")
       return;
     // 已发正文无法撤回，不能把后续改答拼成成功响应。仍接收上游错误与结束帧。
     if (this.text) this.droppedAfterDelta = true;
+    this.dropped = true;
     this.partial.clear();
     this.text = "";
     this.lastCallId = "";
   }
   onRun(payload) {
+    this.onTurn(payload);
     if (payload?.phase === "end")
       this.sawRunEnd = true;
   }

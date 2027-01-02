@@ -583,6 +583,28 @@ test("auth.usage 目录失败不跨账号使用落盘快照，仍保留余额接
   }
 }));
 
+test("auth.usage 在 Clerk 换票明确 401 时上报登录失效，瞬态 503/429 仍正常查余额", t => {
+  let jwtError;
+  t.mock.method(ChatUseCase.prototype, "sessionJwt", async () => {
+    if (jwtError) throw jwtError;
+    return "jwt";
+  });
+  return withPlugin(t, async plugin => {
+    jwtError = new CapyError("session_expired", "Capy 会话换票失败（HTTP 401），请重新登录");
+    const expired = await plugin.auth.usage(offlineAccount("clerk-expired"));
+    assert.equal(expired.signIn, "expired");
+    assert.deepEqual(expired.windows, []);
+    assert.match(expired.error, /登录已失效/);
+
+    jwtError = new CapyError("upstream_unavailable", "Clerk 服务异常（HTTP 503）");
+    const transient = await plugin.auth.usage(offlineAccount("clerk-503"));
+    assert.equal(transient.signIn, undefined);
+    assert.equal(transient.balance, "$12.50");
+  }, {
+    balance: async () => ({ remainingDollars: 12.5 }),
+  });
+});
+
 test("auth.usage 不被挂起的目录阻塞，单独的等待上限不取消共享查询", t => {
   let signal;
   return withPlugin(t, async plugin => {

@@ -356,6 +356,39 @@ test("ambiguousHistoryChange distinguishes skipped zones from verified reply ech
   assert.equal(ambiguousHistoryChange({ sentHistory: { first: assistantOnlyDigests[0] } }, assistantOnly, assistantOnlyDigests, 0), true);
 });
 
+test("replyDigest 和 messageDigestsOf 忽略工具 JSON 实参的键顺序，仍检测键值改动", () => {
+  const first = {
+    role: "assistant",
+    content: "",
+    toolCalls: [{
+      id: "call_edit_1",
+      name: "Edit",
+      arguments: JSON.stringify({ file_path: "a.txt", old_string: "old", new_string: "new", replace_all: false, nested: { b: 2, a: 1 } }),
+    }],
+  };
+  const reordered = {
+    role: "assistant",
+    content: "",
+    toolCalls: [{
+      id: "call_edit_1",
+      name: "Edit",
+      arguments: JSON.stringify({ replace_all: false, nested: { a: 1, b: 2 }, new_string: "new", old_string: "old", file_path: "a.txt" }),
+    }],
+  };
+  const changed = {
+    role: "assistant",
+    content: "",
+    toolCalls: [{
+      id: "call_edit_1",
+      name: "Edit",
+      arguments: JSON.stringify({ file_path: "a.txt", old_string: "old", new_string: "tampered", replace_all: false, nested: { a: 1, b: 2 } }),
+    }],
+  };
+  assert.equal(replyDigest(first), replyDigest(reordered));
+  assert.deepEqual(messageDigestsOf([first]), messageDigestsOf([reordered]));
+  assert.notEqual(replyDigest(first), replyDigest(changed));
+});
+
 test("advanceRewindPoints and rewindPointOf only accept verified turn boundaries", () => {
   const messages = [
     message("system", "system"),

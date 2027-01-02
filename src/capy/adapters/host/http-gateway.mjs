@@ -33,10 +33,10 @@ export { extractClientCapabilities }
 
 // Magpie 的 readline 已在读取 stdin。这里只观察结束，不读取输入或改变流动状态。
 const hostInputs = new WeakMap()
-export function watchHostInput(input, conversations) {
+export function watchHostInput(input, conversations, onRetire = () => conversations.retireHost()) {
   if (!input?.on || !input.off || input.isTTY) return () => {}
   const retire = () => {
-    try { conversations.retireHost() } catch {}
+    try { onRetire() } catch {}
   }
   if (input.readableEnded || input.closed) {
     retire()
@@ -63,6 +63,104 @@ export function watchHostInput(input, conversations) {
   group.subscribers.add(retire)
   return () => {
     if (group.subscribers.delete(retire) && !group.subscribers.size) group.detach()
+  }
+}
+
+// 统一宿主生命周期控制：
+// - retireHost()（stdin EOF 热重载窗口）：只停止新预热与延迟清理定时器并通知会话注册表进入排空，
+//   绝不提前关闭 store / device / compactionBridge，确保在途长流和尾部工具交付正常收尾。
+// - dispose()（宿主显式卸载）：幂等收敛，按序停止监听、中止预热、清空定时器、落盘关闭标记并释放资源。
+export class RuntimeLifecycle {
+  prewarmAbort
+  conversations
+  conversationStore
+  device
+  closeCompactionBridge
+  cleanupOwnedJam
+  logger
+  cleanupDelayMs
+  stopWatching
+  timers = new Set()
+  disposed = false
+  retired = false
+  disposePromise
+
+  constructor({
+    prewarmAbort,
+    conversations,
+    conversationStore,
+    device,
+    closeCompactionBridge,
+    cleanupOwnedJam,
+    cleanupDelayMs = 15_000,
+    logger,
+  } = {}) {
+    this.prewarmAbort = prewarmAbort
+    this.conversations = conversations
+    this.conversationStore = conversationStore
+    this.device = device
+    this.closeCompactionBridge = closeCompactionBridge
+    this.cleanupOwnedJam = cleanupOwnedJam
+    this.cleanupDelayMs = cleanupDelayMs
+    this.logger = logger
+  }
+
+  setStopWatching(stop) {
+    if (this.disposed || this.retired) {
+      try { stop?.() } catch {}
+      return
+    }
+    this.stopWatching = typeof stop === "function" ? stop : undefined
+  }
+
+  scheduleOwnedJamCleanup(entry) {
+    const jamId = entry?.jamId
+    const orgId = entry?.orgId
+    if (this.disposed || this.retired || !jamId || !orgId || !entry.accountKey || entry.heldTool || entry.needsProbe)
+      return false
+    const owner = { jamId, orgId, accountKey: entry.accountKey }
+    const timer = setTimeout(() => {
+      this.timers.delete(timer)
+      if (this.disposed || this.retired) return
+      void Promise.resolve(this.cleanupOwnedJam?.(owner)).catch(() => {})
+    }, this.cleanupDelayMs)
+    this.timers.add(timer)
+    timer.unref?.()
+    return true
+  }
+
+  #stopBackgroundWork() {
+    const stop = this.stopWatching
+    this.stopWatching = undefined
+    try { stop?.() } catch {}
+    try { this.prewarmAbort?.abort() } catch {}
+    for (const timer of this.timers)
+      clearTimeout(timer)
+    this.timers.clear()
+  }
+
+  retireHost() {
+    if (this.retired || this.disposed) return
+    this.retired = true
+    this.#stopBackgroundWork()
+    try { this.conversations?.retireHost?.() } catch {}
+  }
+
+  dispose() {
+    if (this.disposePromise) return this.disposePromise
+    this.disposePromise = this.shutdown()
+    return this.disposePromise
+  }
+
+  async shutdown() {
+    this.disposed = true
+    this.#stopBackgroundWork()
+    try { this.conversations?.markHeldToolsDisposed?.() } catch {}
+    try { await this.closeCompactionBridge?.() } catch {
+      this.logger?.warn?.("compaction_bridge_close_failed")
+    }
+    try { await this.conversationStore?.close?.() } catch {}
+    try { await this.device?.close?.() } catch {}
   }
 }
 
@@ -302,20 +400,15 @@ export async function* passthroughStream(events, { run, enrichUsage, usageState,
       if (run.signal?.aborted) throw new DOMException("Aborted", "AbortError")
       // 经过空答复、地区拒绝、工具嗅探和输出预算检查后才展示。final 已由清洗器转成 delta。
       if (allowNotice && run.historyTruncated === true && (value.type === "delta" || value.type === "tool")) {
-        if (value.type === "delta" && !value.text.trim()) {
-          leading += value.text
-          continue
-        }
-        // 工具先到时先用协议层的规则校验，不能为无法编码的调用单独发出提示。
-        if (value.type === "tool") outputCalls(value.calls, run.outputId)
+        const decoration = decorateHistoryTruncated(value, leading, usageState, run.outputId)
+        leading = decoration.leading
+        if (decoration.skip) continue
         allowNotice = false
-        if (usageState) usageState.displayPrefixLength = HISTORY_TRUNCATION_PREFIX.length
-        const prefix = HISTORY_TRUNCATION_PREFIX + leading
-        if (value.type === "delta") {
-          yield { ...value, text: prefix + value.text }
+        if (decoration.prefixEvent) yield decoration.prefixEvent
+        if (decoration.event) {
+          yield decoration.event
           continue
         }
-        yield { type: "delta", text: prefix }
       }
       yield value
     }
@@ -323,6 +416,19 @@ export async function* passthroughStream(events, { run, enrichUsage, usageState,
     // 消费者提前关闭时也要触发 chat.stream 的 finally，释放会话锁。
     try { await iterator.return?.(undefined) } catch {}
   }
+}
+
+// 展示提示只包在首次可见正文或可编码工具之前。预算扣除记录的是提示前缀，
+// 模型正文仍由 collectOutput/encodeOutput 按原始事件累计。
+export function decorateHistoryTruncated(value, leading, usageState, outputId) {
+  if (value?.type === "delta" && !value.text.trim())
+    return { skip: true, leading: leading + value.text };
+  if (value?.type === "tool") outputCalls(value.calls, outputId);
+  if (usageState) usageState.displayPrefixLength = HISTORY_TRUNCATION_PREFIX.length;
+  const prefix = HISTORY_TRUNCATION_PREFIX + leading;
+  if (value?.type === "delta")
+    return { leading, event: { ...value, text: prefix + value.text } };
+  return { leading, prefixEvent: { type: "delta", text: prefix } };
 }
 
 async function* prependEvent(first, iterator) {

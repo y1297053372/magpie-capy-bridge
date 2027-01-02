@@ -213,7 +213,8 @@ test("附件失败不遮蔽压缩空边界，原订阅续流时迟到成功不�
   const fx = fixture(t, { realtime, bridge: true });
   assert.deepEqual(await Array.fromAsync(fx.stream), [answer, done]);
   assert.equal(sockets.length, 1);
-  assert.equal(fx.ctx.replyText, answer.text);
+  assert.equal(fx.ctx.delivery.outcome.replyText, answer.text);
+  assert.equal(fx.ctx.delivery.outcome.kind, "text");
   assert.equal(fx.calls.probes.length, 0);
   assertContinued(fx, "realtime");
 });
@@ -224,8 +225,8 @@ test("唯一附件候选在正常 run-end 保留文字，不误报空答复或�
   ));
   const fx = fixture(t, { realtime, bridge: true });
   assert.deepEqual(await Array.fromAsync(fx.stream), [answer, done]);
-  assert.equal(fx.ctx.replyText, answer.text);
-  assert.equal(fx.ctx.emittedText, true);
+  assert.equal(fx.ctx.delivery.outcome.replyText, answer.text);
+  assert.equal(fx.ctx.delivery.outcome.hasText, true);
   assert.equal(fx.calls.probes.length, 0);
   assert.equal(fx.calls.logs.find(l => l.data.action === "fallback").data.reason, "unconfirmed_text");
 });
@@ -354,6 +355,8 @@ for (const bridge of [false, true]) {
     assert.equal(error.kind, "upstream_error");
     assert.equal(error.status, 502);
     assert.equal(error.retryable, false);
+    assert.equal(fx.ctx.delivery.outcome.phase, "failed");
+    assert.equal(fx.ctx.delivery.outcome.upstreamEnded, true);
     assert.match(error.message, /上下文自动压缩.*原消息已送达.*避免重复提交/u);
     assert.equal(publicErrorMessage(error), error.message);
     assert.doesNotMatch(JSON.stringify([fx.calls, fx.ctx.cloudCompaction, error.message]), /PRIVATE_SUMMARY_MARKER/u);
@@ -378,8 +381,10 @@ for (const bridge of [false, true]) {
     } });
     const read = fx.stream.next();
     await waiting.promise;
+    assert.equal(fx.ctx.delivery.phase, "waiting_compaction");
     fx.controller.abort();
     await assert.rejects(read, { name: "AbortError" });
+    assert.equal(fx.ctx.delivery.outcome.phase, "cancelled");
     assert.deepEqual(fx.calls.sent, ["thread"]);
     assert.deepEqual(fx.calls.interrupted, ["thread"]);
     assert.equal(fx.entry.needsProbe, true);

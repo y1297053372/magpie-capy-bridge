@@ -68,6 +68,43 @@ function deliveryStream(options = {}) {
   return { ws, logs, events, send, llm, done, end }
 }
 
+test("附件失败后省略 files 的旧调用回声不能抢占无附件重答", async () => {
+  const { events, llm, done } = deliveryStream()
+  const call = messageCall("failed", "旧稿")
+  llm(call)
+  llm({ ...delivered(call.id), type: "tool-error" })
+  llm({ ...call, input: { state: "final", text: "旧稿" } })
+  llm(delivered(call.id))
+  llm(messageCall("replacement", "新稿", []))
+  await done()
+  assert.deepEqual(events, [{ type: "delta", text: "新稿" }, { type: "done" }])
+})
+
+test("确认后的重复调用和结果不能取消或延长已安排的结算", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] })
+  const { events, llm, send, end, ws } = deliveryStream()
+  const call = messageCall("proof", "答复")
+  llm(call)
+  send({ type: "turn-end", outcome: "settled" })
+  llm(delivered(call.id))
+  t.mock.timers.tick(9)
+  llm(call)
+  llm(delivered(call.id))
+  t.mock.timers.tick(1)
+  assert.equal(ws.readyState, 3)
+  await end
+  assert.deepEqual(events, [{ type: "delta", text: "答复" }, { type: "done" }])
+})
+
+test("实时 dropped 清理待定附件并保留丢弃信号，迟到的确认不能充当答复", async () => {
+  const { events, llm, send, done } = deliveryStream()
+  llm(messageCall("discard", "候选"))
+  send({ type: "turn-end", outcome: "dropped" })
+  llm(delivered("discard"))
+  await done()
+  assert.deepEqual(events, [{ type: "dropped" }, { type: "done" }])
+})
+
 test("官方 text 结果在 run-end 前立即确认附件正文，重复回声与后续工具不重交", async () => {
   const { events, logs, llm, done } = deliveryStream()
   const call = messageCall("upload", "报告已发出。")

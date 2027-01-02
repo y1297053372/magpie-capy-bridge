@@ -4,6 +4,7 @@ import assert from "node:assert/strict"
 
 import { RealtimeClient } from "../src/capy/adapters/capy/realtime-client.mjs"
 import {
+  createMessageDelivery,
   decodeMessage,
   finalMessageText,
   generationUsage,
@@ -17,6 +18,46 @@ import {
   partialStringFields,
   usageFromRecord,
 } from "../src/capy/adapters/capy/realtime-events.mjs"
+
+test("message_user 附件候选只能结算一次，失败回声不阻止新的纯文字答复", () => {
+  const output = []
+  const delivery = createMessageDelivery(value => output.push(value))
+  const call = { type: "tool-call", name: "message_user", id: "one",
+    input: { state: "final", text: "旧稿", files: ["file"] } }
+  const success = { type: "tool-result", name: call.name, id: call.id, result: { ok: true } }
+  delivery.input(call)
+  assert.equal(delivery.status(call.id), "pending")
+  assert.equal(delivery.hasText, false)
+  delivery.result({ ...success, type: "tool-error" })
+  delivery.result(success)
+  assert.equal(delivery.status(call.id), "discarded")
+  delivery.input({ ...call, input: { state: "final", text: "旧稿" } })
+  assert.deepEqual(output, [])
+  delivery.input({ ...call, id: "two", input: { state: "final", text: "新稿" } })
+  assert.equal(delivery.final, true)
+  assert.deepEqual(output, ["新稿"])
+})
+
+test("message_user 取消、重复确认与迟到失败不会重复提交或复活候选", () => {
+  for (const cancel of [true, false]) {
+    const output = []
+    const delivery = createMessageDelivery(value => output.push(value))
+    const call = { type: "tool-call", id: "attachment", name: "message_user",
+      input: { state: "final", text: "答复", files: ["file"] } }
+    const result = { ...call, type: "tool-result", result: { success: true } }
+    delivery.input(call)
+    if (cancel) delivery.close()
+    delivery.result(result)
+    delivery.result(result)
+    delivery.result({ ...result, type: "tool-error" })
+    delivery.input(call)
+    delivery.finish(false)
+    delivery.close()
+    assert.equal(delivery.awaiting, false)
+    assert.equal(delivery.status(call.id), cancel ? "discarded" : "confirmed")
+    assert.deepEqual(output, cancel ? [] : ["答复"])
+  }
+})
 
 function unsignedJwt(payload) {
   const encode = value => Buffer.from(JSON.stringify(value)).toString("base64url")

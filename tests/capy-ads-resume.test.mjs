@@ -426,6 +426,20 @@ test("公共流与实时流部分输出后仅交付带链接的错误，不重�
   }
 });
 
+test("广告续订前只收到控制帧仍可续订，续订被拒绝后不绑定响应引用", async t => {
+  const tick = clock(t);
+  const fx = fixture();
+  fx.events = () => [heartbeat, { type: "usage", usage: { inputTokens: 5 } }, { type: "compact" }, adError()];
+  const output = Array.fromAsync(fx.stream());
+  for (let i = 0; i < 5; i++) await tick(1000);
+  const events = await output;
+  assertAd(events.at(-1).error);
+  assert.ok(events.slice(0, -1).every(event => event.type === "keepalive"));
+  assert.equal(fx.options.conversations.responses.size, 0);
+  assert.equal(fx.log.streams.length, 3);
+  assert.deepEqual(fx.log.interrupts, []);
+});
+
 test("广告等待期间取消不会中断远端或释放错误的会话", async t => {
   const tick = clock(t);
   const fx = fixture();

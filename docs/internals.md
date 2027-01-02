@@ -433,7 +433,9 @@ Chat 和 Responses 的流式编码器用 `encodeSseKeepalive()` 发送 `: keepal
 
 ### 6.3 原生 `message_user` 交付
 
-`realtime-client.mjs` 的 `messageDelivery` 在每条订阅内按调用编号保存参数片段和待确认正文。普通 `text-delta` 即时转发。只有实际发出的文字计入 `emittedText`、回合正文和快照。同一段正文与最终文字一致时不重复，已流出前缀时只补后缀。工具前的进度保留，后续独立答复可继续输出。
+`realtime-events.mjs` 导出 `createMessageDelivery`，由 `realtime-client.mjs` 在每条订阅内实例化，按调用编号保存参数片段、待确认正文与已结算状态（`pending`/`confirmed`/`discarded`/`text_only`）。普通 `text-delta` 即时转发。只有实际发出的文字计入 `emittedText`、回合正文和快照。同一段正文与最终文字一致时不重复，已流出前缀时只补后缀。工具前的进度保留，后续独立答复可继续输出。
+
+`stream.mjs` 导出 `DELIVERY_PHASE`（`preparing`/`dispatched`/`streaming`/`waiting_compaction`/`waiting_ads`/`completed`/`failed`/`cancelled`）、`isStreamControl` 与 `createDeliveryState`，产出不可变 `DeliveryOutcome`，由 `turn-stream.mjs` 统一驱动 Realtime 与 Public SSE 的终态裁决、提交尝试与成功终态分离，以及工具交付证明拒写时的本轮引用撤回（`revokeUndeliveredResponse`）。`response-guards.mjs` 通过 `isStreamControl` 对 `reasoning`/`keepalive`/`usage`/`compact` 四类控制帧保持原样透传而不解除地区拒绝前缀等待。
 
 | 输入或边界 | 处理 |
 | --- | --- |
@@ -665,7 +667,7 @@ Responses 先按账号和组织查找 `previous_response_id`，再核对执行�
 
 Magpie 可能在旧宿主输出期间启动新宿主。旧宿主先保存会话，再在 `emitHeldCalls` 写入交付证明，最后才发工具卡片。收到完整回填时，交付记录应已存在，但新宿主启动时的内存快照可能更早。
 
-- Bun 下的 Magpie 插件用 `watchHostInput` 被动监听非终端 stdin 的 `end` 和 `close`。同一输入只挂一对监听器，收到任一事件或最后一个实例销毁时解绑。监听器不读数据、不调用 `resume`，也不结束进程。Node 和无可用 stdin 的宿主仍可依靠进程退出判定。
+- Bun 下的 Magpie 插件通过 `http-gateway.mjs` 的 `watchHostInput` 与 `RuntimeLifecycle` 协同：被动监听非终端 stdin 的 `end` 和 `close`（不读数据、不调用 `resume`、不结束进程），触发 `lifecycle.retireHost()` 时仅停止新预热、清空延迟清理定时器并通知 `conversations.retireHost()` 进入排空，绝不提前关闭 `conversationStore`/`device`/`compactionBridge`，确保在途长流和尾部工具交付正常收尾；宿主显式卸载时由幂等 `lifecycle.dispose()` 按序停止监听、中止预热、清空定时器、落盘关闭标记并关闭压缩桥、存储与设备连接。Node 和无可用 stdin 的宿主仍可依靠进程退出判定。
 - `retireHost` 设置 `retiring`。网关 fetch 和 `withTurnLease` 分别用 `beginRequest` 记录在途请求和生成器，覆盖取锁前和 SSE 响应返回后的窗口。独立压缩摘要不访问主会话注册表。EOF 前已交付的批次要等在途请求结束，避免拆掉已接收到回填的原桥。EOF 后交付的新批次在流收尾时即可尝试退役，无需等待无关长流。只有已拆除本代句柄的 `offered` 批次才会因 EOF 标记 `hostClosed`。stdin 结束本身不能证明工具状态，退出也不依赖宿主调用 `dispose()`。
 - `refreshReturnSnapshot` 在选支、取锁前检查原生回填。带 `previous_response_id` 时，网关在查询引用前执行同一检查，须能从磁盘响应行自己的 `node` 通过 `matchesHead`。同族刷新边界见下文。完整回声、执行者和交付证明命中但旧进程仍存活时，按 25、50、100、200、375、500、500、750 毫秒依次等待，可取消，累计等待预算 2.5 秒。等待不持有会话锁，每次重读目标行，期间只允许补写 `hostClosed`。缺行、未知 PID 和原桥实时回填均不等待。超时后仍须有退出证据，无法确认时维持不可自动重试的 409。
 - `host_restart_snapshot` 只记录调用数量 `count` 与结果 `result`。取值为 `refreshed`（已刷新）、`exited`（等待后确认退出且基线已一致）、`live`（仍存活或同一进程）、`conflict`（冷刷新冲突）。这些事件均不代表已消费证明。
@@ -941,9 +943,9 @@ Magpie 可能在旧宿主输出期间启动新宿主。旧宿主先保存会话�
 - `provider.models` 每条模型写全 `capabilities.input` 五个布尔、`capabilities.output` 五个布尔、`toolcall`、`attachment`、`reasoning`、`temperature: false`、`interleaved: false`、`modalities`、`variants`；`free` 仅在 true 时写。
 - `CatalogUseCase` 按 API 密钥摘要合并并发请求，完整公共目录缓存 10 分钟。`CapyPublicClient.listModels` 用 `partial` 标记解析时丢失的坏项，空表、坏 ID 和部分结果都不进正缓存。`AppFreeModelCache.loadResult` 按账号和组织合并并发请求，只有 App 列表和路由都完整才缓存 5 分钟。失败或部分刷新时仅用过期的上次成功条目补缺、保留 `complete: false` 且不续期，同时剔除本次 App 列表已明确标为 `unavailable`、`byok` 或非 `capy` 认证的旧模型，防止已下线免费模型在断网或路由失败时复活。
 - `appModelRefresh` 分别处理两个 `Promise.allSettled` 结果。App 列表须有可用的第一方条目，路由须有可用、选中的模型记录。判断路由是否为空在筛选广告模型之前，因此完整目录可以合法删除最后一个广告模型。取票失败、任一请求被拒、空表、结构损坏或启用的路由来源报告 `error` / `unavailable` 都进入降级处理，即使另一来源返回了非空列表。
-- `loadCatalogFor` 为 `provider.models`、网关 `GET /models` 和 Chat / Responses 的模型解析提供同一目录。公共目录与 App 目录均完整时按本次结果替换可见目录和 `stateDir/model-catalog.json`，允许模型下线。两份正缓存均未变化时复用已提交的结果。未登录时的声明来自最近完整快照，全新状态目录在首次成功刷新前没有预置模型。
-- 降级时按 ID 合并本次有效条目、同账号上次可见目录、磁盘快照与过期 App 条目。同名以本次声明为准。补齐后的结果只在内存保留，不写快照、不阻止下次刷新。公共源的 `isAuthError` 仍向上抛出，App 取票失败只影响 App 来源。无任何可用条目时网关返回上游错误。`model_catalog_degraded` 只记录用途（`models` / `usage`）、各源状态和计数，快照写入失败只记 `model_catalog_save_failed`。
-- `auth.usage` 按 `uidOf(auth)` 使用 SWR 缓存，成功 60 秒、失败 5 秒，无旧值时等待上限 10 秒。`fetchUsage` 最多等 2 秒取得当前账号的合并目录，沿用账号内存缓存，禁止读取共享磁盘快照作为免费依据。超时不取消共享查询。目录为空或失败时照常读额度，额度接口自身的鉴权错误仍会报告登录失效。
+- `catalog.mjs` 的 `ModelCatalogService` 统一持有 `CatalogUseCase`、`AppFreeModelCache`、`ModelSnapshotStore` 与同账号可见目录，为 `provider.models`、网关 `GET /models` 和 Chat / Responses 的模型解析提供同一目录，并通过 `scope: "models" | "usage"` 区分证据等级。公共目录与 App 目录均完整时按本次结果替换可见目录和 `stateDir/model-catalog.json`，允许模型下线。两份正缓存均未变化且上次快照保存成功时复用已提交的结果。未登录时的声明来自最近完整快照，全新状态目录在首次成功刷新前没有预置模型。
+- 降级时先用 App 当前明确排除的 `excludedIds` 过滤所有陈旧来源（防止已下线模型被磁盘快照或旧可见目录复活），再按 ID 合并本次有效条目、同账号上次可见目录、磁盘快照（仅 `scope: "models"`）与过期 App 条目。同名以本次声明为准。补齐后的结果只在内存保留，不写快照、不阻止下次刷新。公共源的 `isAuthError` 仍向上抛出，App 取票失败只影响 App 来源。无任何可用条目时网关返回上游错误。`model_catalog_degraded` 只记录用途（`models` / `usage`）、各源状态和计数，快照写入失败只记 `model_catalog_save_failed`。
+- `auth.usage` 按 `uidOf(auth)` 使用 SWR 缓存，成功 60 秒、失败 5 秒，无旧值时等待上限 10 秒。`fetchUsage` 最多等 2 秒取得当前账号的合并目录（`scope: "usage"`），禁止读取共享磁盘快照及可能混入快照的 `visibleCatalogs`；若 Clerk 会话换票明确返回鉴权失效（`isAuthError`），立即清理该账号旧 App 缓存并向上返回 `signIn: "expired"`，避免多账号池向失效账号持续派流；瞬态网络/503/429 或超时不取消共享查询且照常读余额，额度接口自身的鉴权错误仍会报告登录失效。
 - `freeModelIds` 只取 `free === true` 的模型，过滤空 ID 并去重。任一模型 `free !== true` 即设置 `hasPaidModels`。`UsageUseCase.load` 按账号密钥摘要缓存两项原始读数 60 秒，每次按传入目录调用 `buildUsage` 构造窗口。
 - 余额依次取首个有效的 `remainingDollars`、`balanceDollars`、`availableDollars`、`creditsDollars`，再按同序尝试对应的 `*Cents` 并除以 100。只收有限数字与十进制数字字符串，零是有效读数。
   - 无限额度优先，显示 `plan: "Unlimited"` 与单个可路由余额窗口。正余额也只需一个 `used: 0` 的余额窗口。

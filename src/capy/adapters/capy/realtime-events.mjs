@@ -178,6 +178,143 @@ export function messageUserResult(event) {
   return { id, success };
 }
 
+// 每条订阅单独持有参数和候选。只有交给 emit 的文字才参与空答复、压缩与回合快照。
+export function createMessageDelivery(emit, logger) {
+  const inputs = new Map();
+  const pending = new Map();
+  // 已结算的编号只保留结论，不能被迟到、缺失 files 的回声重新激活。
+  const resolved = new Map();
+  let closed = false;
+  let emittedText = "";
+  let segmentStart = 0;
+  let finalMessageSeen = false;
+
+  function observe(action, reason, candidate, resultType) {
+    try {
+      logger?.event?.("message_user_delivery", {
+        action, reason, fileCount: candidate.fileCount, textLength: candidate.text.length,
+        ...resultType ? { resultType } : {},
+      });
+    } catch {} // 观测失败不影响交付。
+  }
+  function resolve(id, status) {
+    inputs.delete(id);
+    pending.delete(id);
+    if (id) resolved.set(id, status);
+  }
+  function discard(reason) {
+    for (const [id, candidate] of pending) {
+      resolve(id, "discarded");
+      observe("discard", reason, candidate);
+    }
+    // 尚未闭合的参数没有形成候选，下一次生成可以重新使用其编号。
+    inputs.clear();
+  }
+  function emitDelta(text) {
+    if (closed || !text || finalMessageSeen) return;
+    emittedText += text;
+    emit(text);
+  }
+  function commit(candidate, reason, resultType) {
+    // 同一段普通正文已流出时只补后缀。工具之前的进度不属于新答复的前缀。
+    let segment = candidate.text.startsWith(emittedText) ? emittedText : emittedText.slice(segmentStart);
+    // 确认成功后，调用前独立的进度不应挡住正文。调用后流出的答复仍只补后缀。
+    if (reason === "confirmed" && !candidate.text.startsWith(segment))
+      segment = emittedText.slice(Math.max(segmentStart, candidate.start));
+    if (closed || finalMessageSeen || (segment.trim() && !candidate.text.startsWith(segment))) {
+      observe("discard", "alternative_text", candidate, resultType);
+      return;
+    }
+    emitDelta(candidate.text.startsWith(segment) ? candidate.text.slice(segment.length) : candidate.text);
+    finalMessageSeen = true;
+    observe(reason === "unconfirmed_text" ? "fallback" : "commit", reason, candidate, resultType);
+    discard("superseded");
+    return true;
+  }
+  function accept(id, input) {
+    if (closed || finalMessageSeen || resolved.has(id)) return;
+    const text = finalMessageText(input);
+    const prior = pending.get(id);
+    if (!text.trim() || (input.files !== undefined && !Array.isArray(input.files))) {
+      // 完整调用撤销了流式候选，例如最终状态变为 working。
+      if (input && prior) {
+        resolve(id, "discarded");
+        observe("discard", "invalidated", prior);
+      }
+      return;
+    }
+    const candidate = { text, fileCount: input.files?.length ?? 0, start: prior?.start ?? emittedText.length };
+    if (candidate.fileCount) {
+      if (!prior) observe("pending", "files", candidate);
+      pending.set(id, candidate);
+    } else if (!prior) {
+      // 已见 files 的调用不能被省略 files 的回声降级为快速路径。
+      resolve(id, "text_only");
+      commit(candidate, "text_only");
+    }
+  }
+  return {
+    get hasText() { return Boolean(emittedText.trim()); },
+    get final() { return finalMessageSeen; },
+    get awaiting() { return pending.size > 0; },
+    emitDelta,
+    discard,
+    status(id) { return pending.has(id) ? "pending" : resolved.get(id); },
+    close() {
+      closed = true;
+      discard("closed");
+    },
+    boundary(reason) {
+      discard(reason);
+      segmentStart = emittedText.length;
+      finalMessageSeen = false;
+    },
+    input(event) {
+      const id = messageCallId(event);
+      if (event.name !== "message_user" && !(event.name === undefined && (inputs.has(id) || resolved.has(id)))) return;
+      if (closed || finalMessageSeen || resolved.has(id)) return "ignored";
+      if (event.type === "tool-input-start") {
+        inputs.set(id, "");
+      } else if (event.type === "tool-input-delta") {
+        if (typeof event.text !== "string") return "ignored";
+        const raw = (inputs.get(id) ?? "") + event.text;
+        inputs.set(id, raw);
+        // text 后仍可追加 files，必须等整个 JSON 对象闭合。
+        if (event.text.trimEnd().endsWith("}")) accept(id, messageUserInput(raw));
+      } else {
+        inputs.delete(id);
+        accept(id, messageUserInput(event.input));
+      }
+      return "accepted";
+    },
+    result(event) {
+      const result = messageUserResult(event);
+      if (closed || !result || resolved.has(result.id)) return;
+      const { id, success } = result;
+      const candidate = pending.get(id);
+      if (!candidate && !inputs.has(id)) return;
+      if (success === undefined || (!candidate && success)) return;
+      resolve(id, success ? "confirmed" : "discarded");
+      if (success) return commit(candidate, "confirmed", event.type);
+      if (candidate) {
+        // 失败调用前的进度不遮挡改答，调用后已流出的文字仍参与后缀核对。
+        segmentStart = Math.max(segmentStart, candidate.start);
+        observe("discard", "failed", candidate, event.type);
+      }
+    },
+    finish(hasTool) {
+      // 仅保留孤立候选的文字，不能据此确认附件送达。
+      if (pending.size === 1 && !this.hasText && !hasTool) {
+        const [[id, candidate]] = pending;
+        resolve(id, "discarded");
+        commit(candidate, "unconfirmed_text");
+      } else {
+        discard(hasTool ? "alternative_tool" : this.hasText ? "alternative_text" : "ambiguous");
+      }
+    },
+  };
+}
+
 export function partialStringField(raw, key) {
   return partialStringFields(raw)[key];
 }

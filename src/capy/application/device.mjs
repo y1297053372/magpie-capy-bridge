@@ -6,6 +6,8 @@ export class DeviceUseCase {
   constructor(runtime) {
     this.runtime = runtime;
   }
+  // Runtime 自身也保持同账号单飞，因为部分调用方会直接使用 HeadlessDeviceRuntime。
+  // 这一层的薄单飞适配同时保护独立 mock runtime 和宿主侧重复预热。
   async ensure(session, signal) {
     const key = accountKey(session);
     const hit = this.inflight.get(key);

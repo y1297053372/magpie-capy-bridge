@@ -2,13 +2,10 @@ import { CapyError } from "../../domain/errors.mjs";
 import { CAPY_APP_ORIGIN, CAPY_REALTIME } from "./endpoints.mjs";
 import { UA } from "./client-version.mjs";
 import {
-  finalMessageText,
+  createMessageDelivery,
   generationUsage,
   jwtExpMs,
   mapProviderError,
-  messageCallId,
-  messageUserInput,
-  messageUserResult,
   parseRealtimeFrame,
   realtimeCompaction,
   usageFromRecord,
@@ -22,131 +19,6 @@ const SETTLE_MS = 1500;
 const AUTH_RENEW_FALLBACK_MS = 45000;
 const UNAVAILABLE_BACKOFF_MS = 8000;
 const MAX_UNAVAILABLE_BACKOFF_MS = 5 * 60_000;
-
-// 每条订阅单独持有参数和候选。只有交给 emit 的文字才参与空答复、压缩与回合快照。
-function messageDelivery(emit, logger) {
-  const inputs = new Map();
-  const pending = new Map();
-  const resolved = new Set();
-  let emittedText = "";
-  let segmentStart = 0;
-  let finalMessageSeen = false;
-
-  function observe(action, reason, candidate, resultType) {
-    try {
-      logger?.event?.("message_user_delivery", {
-        action, reason, fileCount: candidate.fileCount, textLength: candidate.text.length,
-        ...resultType ? { resultType } : {},
-      });
-    } catch {} // 观测失败不影响交付。
-  }
-  function discard(reason) {
-    for (const [id, candidate] of pending) {
-      if (id) resolved.add(id);
-      observe("discard", reason, candidate);
-    }
-    pending.clear();
-    inputs.clear();
-  }
-  function emitDelta(text) {
-    if (!text || finalMessageSeen) return;
-    emittedText += text;
-    emit(text);
-  }
-  function commit(candidate, reason, resultType) {
-    // 同一段普通正文已流出时只补后缀。工具之前的进度不属于新答复的前缀。
-    let segment = candidate.text.startsWith(emittedText) ? emittedText : emittedText.slice(segmentStart);
-    // 确认成功后，调用前独立的进度不应挡住正文。调用后流出的答复仍只补后缀。
-    if (reason === "confirmed" && !candidate.text.startsWith(segment))
-      segment = emittedText.slice(Math.max(segmentStart, candidate.start));
-    if (finalMessageSeen || (segment.trim() && !candidate.text.startsWith(segment))) {
-      observe("discard", "alternative_text", candidate, resultType);
-      return;
-    }
-    emitDelta(candidate.text.startsWith(segment) ? candidate.text.slice(segment.length) : candidate.text);
-    finalMessageSeen = true;
-    observe(reason === "unconfirmed_text" ? "fallback" : "commit", reason, candidate, resultType);
-    discard("superseded");
-  }
-  function accept(id, input) {
-    if (finalMessageSeen) return;
-    const text = finalMessageText(input);
-    const prior = pending.get(id);
-    if (!text.trim() || (input.files !== undefined && !Array.isArray(input.files))) {
-      // 完整调用撤销了流式候选，例如最终状态变为 working。
-      if (input && prior) {
-        pending.delete(id);
-        observe("discard", "invalidated", prior);
-      }
-      return;
-    }
-    const candidate = { text, fileCount: input.files?.length ?? 0, start: prior?.start ?? emittedText.length };
-    if (candidate.fileCount) {
-      if (resolved.has(id)) return;
-      if (!prior) observe("pending", "files", candidate);
-      pending.set(id, candidate);
-    } else if (!prior) {
-      // 已见 files 的调用不能被省略 files 的回声降级为快速路径。
-      commit(candidate, "text_only");
-    }
-  }
-  return {
-    get hasText() { return Boolean(emittedText.trim()); },
-    get final() { return finalMessageSeen; },
-    get awaiting() { return pending.size > 0; },
-    emitDelta,
-    discard,
-    boundary(reason) {
-      discard(reason);
-      segmentStart = emittedText.length;
-      finalMessageSeen = false;
-    },
-    input(event) {
-      const id = messageCallId(event);
-      if (event.name !== "message_user" && !(event.name === undefined && inputs.has(id))) return false;
-      if (event.type === "tool-input-start") {
-        inputs.set(id, "");
-      } else if (event.type === "tool-input-delta") {
-        if (typeof event.text !== "string" || finalMessageSeen) return true;
-        const raw = (inputs.get(id) ?? "") + event.text;
-        inputs.set(id, raw);
-        // text 后仍可追加 files，必须等整个 JSON 对象闭合。
-        if (event.text.trimEnd().endsWith("}")) accept(id, messageUserInput(raw));
-      } else {
-        inputs.delete(id);
-        accept(id, messageUserInput(event.input));
-      }
-      return true;
-    },
-    result(event) {
-      const result = messageUserResult(event);
-      if (!result || resolved.has(result.id)) return;
-      const { id, success } = result;
-      const candidate = pending.get(id);
-      if (!candidate && !inputs.has(id)) return;
-      if (success === undefined || (!candidate && success)) return;
-      resolved.add(id);
-      pending.delete(id);
-      inputs.delete(id);
-      if (success) commit(candidate, "confirmed", event.type);
-      else if (candidate) {
-        // 失败调用前的进度不遮挡改答，调用后已流出的文字仍参与后缀核对。
-        segmentStart = Math.max(segmentStart, candidate.start);
-        observe("discard", "failed", candidate, event.type);
-      }
-    },
-    finish(hasTool) {
-      // 仅保留孤立候选的文字，不能据此确认附件送达。
-      if (pending.size === 1 && !this.hasText && !hasTool) {
-        const [candidate] = pending.values();
-        pending.clear();
-        commit(candidate, "unconfirmed_text");
-      } else {
-        discard(hasTool ? "alternative_tool" : this.hasText ? "alternative_text" : "ambiguous");
-      }
-    },
-  };
-}
 
 export class RealtimeUnavailableError extends Error {
   constructor(message, options = {}) {
@@ -232,7 +104,7 @@ export class RealtimeClient {
     };
 
     const cleanup = () => {
-      delivery.discard("closed");
+      delivery.close();
       for (const [type, listener] of listeners)
         ws.removeEventListener?.(type, listener);
       listeners.clear();
@@ -415,7 +287,7 @@ export class RealtimeClient {
       this.unavailableUntil = 0;
       this.consecutiveFailures = 0;
     };
-    const delivery = messageDelivery(text => {
+    const delivery = createMessageDelivery(text => {
       markHealthy();
       push({ type: "delta", text });
     }, options.logger ?? this.logger);
@@ -435,17 +307,21 @@ export class RealtimeClient {
           return;
         // 迟到、重复或无关的结果不能取消已排定的结算。
         if (event.type === "tool-result" || event.type === "tool-error") {
-          const awaiting = delivery.awaiting;
-          delivery.result(event);
-          if (awaiting && settleTimer !== null && delivery.final && !nativeToolPending) {
+          const committed = delivery.result(event);
+          if (committed && settleTimer !== null && !nativeToolPending) {
             clearSettle();
             settled = true;
             scheduleSettle();
           }
           return;
         }
+        const input = event.type === "tool-input-start" || event.type === "tool-input-delta" || event.type === "tool-call";
+        const message = input && delivery.input(event);
+        // 已结算的调用回声和结果一样，都不能取消已有的结算计时器。
+        if (message === "ignored") return;
         settled = false;
         clearSettle();
+        if (message) return;
         if (event.type === "start") {
           delivery.discard("generation");
           generation = generationUsage();
@@ -467,8 +343,8 @@ export class RealtimeClient {
           emitReasoning(event.text);
           return;
         }
-        if (event.type === "tool-input-start" || event.type === "tool-input-delta" || event.type === "tool-call") {
-          if (delivery.input(event) || event.type === "tool-input-delta") return;
+        if (input) {
+          if (event.type === "tool-input-delta") return;
           const name = typeof event.name === "string" ? event.name : "";
           if (name) {
             nativeToolPending = true;
@@ -484,6 +360,14 @@ export class RealtimeClient {
           finish();
           return;
         }
+        return;
+      }
+      if ((type === "turn-end" || type === "run-end") && (delta.outcome ?? delta.status) === "dropped") {
+        clearSettle();
+        settled = false;
+        delivery.boundary("dropped");
+        push({ type: "dropped" });
+        if (type === "run-end") finish({ type: "done" });
         return;
       }
       if (type === "run-end") {

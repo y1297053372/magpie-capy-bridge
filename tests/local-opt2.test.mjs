@@ -69,6 +69,24 @@ test("地区拒绝前缀跨心跳和推理保持暂存，final 确认拒绝时�
   ]);
 });
 
+test("四类控制帧穿插在地区拒绝前缀前后均原样透传，不提前放行正文", async () => {
+  const controls = [{ type: "usage", usage: { inputTokens: 1 } }, { type: "compact", triggeredBy: "auto" },
+    { type: "reasoning", text: "思考" }, { type: "keepalive" }];
+  const prefix = "  The free version of this model";
+  async function* source(suffix) {
+    yield* controls;
+    yield { type: "delta", text: prefix };
+    yield* controls;
+    yield { type: "delta", text: suffix };
+    yield { type: "done" };
+  }
+  const stream = guardRegionRefusalStream(source(", supported by ads, is available only in these countries"));
+  for (const event of [...controls, ...controls]) assert.equal((await stream.next()).value, event);
+  await assert.rejects(stream.next(), { kind: "region_unsupported" });
+  assert.deepEqual(await Array.fromAsync(guardRegionRefusalStream(source(" works"))),
+    [...controls, ...controls, { type: "delta", text: prefix + " works" }, { type: "done" }]);
+});
+
 test("proxied WebSocket wrapper forwards proxy option to builtin ws impl", async () => {
   const calls = [];
   class FakeWs { constructor(url, opts) { calls.push({ url, opts }); return { url }; } }

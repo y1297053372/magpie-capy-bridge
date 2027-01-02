@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { join, resolve } from "node:path";
 import { ToolBridgeHub } from "../src/capy/application/tool-bridge.mjs";
 import {
-  PROXY_TOOL_DEFINITION, PROXY_TOOL_NAME, buildClientCall, buildProxyCall, coAuthorGuardPolicy,
+  PROXY_TOOL_DEFINITION, PROXY_TOOL_NAME, buildArguments, buildClientCall, buildProxyCall, coAuthorGuardPolicy,
   describeClientTool, isExtraClientTool, matchClientTool, matchImageTool, parseClientTools, readMediaDeclaration,
 } from "../src/capy/application/tool-mapping.mjs";
 
@@ -343,6 +343,22 @@ test("没有声明时只允许结构唯一的 Read 探测，不能按顺序猜�
   assert.equal(matchClientTool("read", { path: "photo.png" }, [reader, tool("read_file", { path: str })], { allowProbe: true }), null);
   assert.equal(matchClientTool("read", { path: "photo.png" }, [tool("upload", { path: str })], { allowProbe: true }), null);
   assert.equal(matchClientTool("read", { path: "photo.png" }, [reader]), null, "探测必须由当前 jam 显式开启");
+});
+
+test("edit 仅在客户端工具声明了 replace_all 时补全默认 false，未声明时不注入多余字段", () => {
+  const withReplaceAll = tool("Edit", {
+    file_path: str, old_string: str, new_string: str, replace_all: { type: "boolean", default: false },
+  }, ["file_path", "old_string", "new_string"]);
+  const minimalEdit = tool("Edit", {
+    file_path: str, old_string: str, new_string: str,
+  }, ["file_path", "old_string", "new_string"]);
+  const params = { path: "a.txt", oldString: "old", newString: "new" };
+  assert.deepEqual(buildArguments("edit", params, withReplaceAll), {
+    file_path: "a.txt", old_string: "old", new_string: "new", replace_all: false,
+  });
+  assert.deepEqual(buildArguments("edit", params, minimalEdit), {
+    file_path: "a.txt", old_string: "old", new_string: "new",
+  });
 });
 
 test("co-author guard 请求能力优先于全局兜底，缺少声明时保留宿主默认", () => {

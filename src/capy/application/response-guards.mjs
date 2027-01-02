@@ -1,4 +1,5 @@
 import { CapyError } from "../domain/errors.mjs";
+import { isStreamControl } from "./stream.mjs";
 
 // Capy 在出口 IP 地区不符时有时返回 HTTP 200，把下面这句拒绝说明当成 assistant 正文。
 // 只匹配固定开头，避免误伤用户正常讨论地区限制的对话。
@@ -21,7 +22,7 @@ export async function* guardRegionRefusalStream(events) {
     for (;;) {
       const { value: event, done } = await iterator.next();
       if (done) return;
-      if (event?.type === "reasoning" || event?.type === "keepalive") {
+      if (isStreamControl(event?.type)) {
         yield event;
         continue;
       }

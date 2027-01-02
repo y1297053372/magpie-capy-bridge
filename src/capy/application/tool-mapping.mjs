@@ -88,6 +88,7 @@ const CAPABILITY_SPECS = {
       new: { keys: ["new_string", "newString", "new_text", "newText", "replace", "replacement", "replace_with", "new_str", "new"],
         core: true, fallback: "new_string", value: args => String(args.newString ?? args.new_string ?? args.new_text ?? args.newText ?? "") },
       replaceAll: { keys: ["replace_all", "replaceAll"], fallback: "replace_all", type: "boolean",
+        declaredDefault: false,
         value: args => args.replaceAll === true || args.replace_all === true ? true : undefined },
       // edit 和 write 共用 Capy 的 expected 条件写入声明。
       expected: { keys: ["expected", "expectedSha", "expected_sha", "baseSha", "base_sha"],
@@ -1176,7 +1177,8 @@ function mapArguments(handler, args, tool, options) {
     return readShellArguments(args, tool, options);
   const spec = targetSpec(tool, SPECS_BY_KIND.get(kind));
   if (!spec || (spec.name && tool.name !== spec.name)) return args;
-  const keys = bindFields(spec, propertiesOf(tool), true);
+  const props = propertiesOf(tool);
+  const keys = bindFields(spec, props, true);
   if (spec.adapt) return spec.adapt(handler, args, tool, options, keys);
   const out = {};
   for (const [name, field] of Object.entries(spec.fields)) {
@@ -1184,6 +1186,11 @@ function mapArguments(handler, args, tool, options) {
     if (!key) continue;
     const value = field.value(args, options);
     if (value !== undefined) out[key] = value;
+    else if (props && Object.hasOwn(props, key)) {
+      const schemaDefault = props[key]?.default;
+      if (schemaDefault !== undefined && typeof schemaDefault !== "object") out[key] = schemaDefault;
+      else if (field.declaredDefault !== undefined && acceptsType(props[key], field.type)) out[key] = field.declaredDefault;
+    }
   }
   // Capy 的 limit 是行数。目标 to 是一基闭区间的末行，先对行数限幅再换算。
   if (spec === CAPABILITY_SPECS.read && keys.limit === "to" && out.to !== undefined) {
