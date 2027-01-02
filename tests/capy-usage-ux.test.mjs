@@ -529,6 +529,26 @@ test("auth.usage 合并公共与 App 目录，零余额只影响付费模型", t
   appModels: async () => [{ id: "app-free", auth: "capy", pricing: { input: 0, output: 0 } }]
 }));
 
+test("auth.usage 零余额下 routing 失联，App 已下线的旧免费模型不再分配免费窗口", t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  let disabled = false;
+  return withPlugin(t, async plugin => {
+    const getAuth = offlineAccount();
+    const models = await plugin.provider.models({}, { auth: await getAuth() });
+    assert.equal(models[adsId].free, true);
+    now += 300_001;
+    disabled = true;
+    const card = await plugin.auth.usage(getAuth);
+    assert.deepEqual(routedShares(card, adsId), [100]);
+    assert.equal(card.windows[0].notModels, undefined);
+    assert.ok(!card.windows.some(window => window.name === "免费模型"));
+  }, {
+    appModels: async () => [{ id: "paid" }, { id: adsId, auth: "capy", unavailable: disabled, pricing: { input: 0, output: 0 } }],
+    routing: () => disabled ? offline() : routes("paid", adsId),
+  });
+});
+
 test("auth.usage 区分纯免费与余额未知的混合账号，按账号隔离", t => withPlugin(t, async plugin => {
   const free = await plugin.auth.usage(offlineAccount("free"));
   assert.equal(free.plan, "Free (Ads)");

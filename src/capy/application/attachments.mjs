@@ -202,7 +202,7 @@ function markedImageEcho(message) {
   const [marker, ...images] = message.content;
   return ["text", "input_text"].includes(marker?.type)
     && isToolImageEchoText(marker.text)
-    && images.length > 0 && images.every(part => ["image_url", "input_image", "image"].includes(part?.type) && /^data:image\//iu.test(imageUrlOf(part)));
+    && images.length > 0 && images.every(inlineToolImage);
 }
 
 export function isToolImageEcho(message) {
@@ -229,7 +229,12 @@ function imagePartsOf(message) {
 function pureToolImageUser(messages, index) {
   const message = messages[index];
   return message?.role === "user" && messages[index - 1]?.role === "tool"
-    && imagePartsOf(message).length > 0 && imagePartsOf(message).length === message.content.length;
+    && Array.isArray(message.content) && message.content.length > 0 && message.content.every(inlineToolImage);
+}
+
+// 只跳过结算时确实可提取的内联图片。外链和混合消息保留为用户附件。
+function inlineToolImage(part) {
+  return imagePartOf(part) && Boolean(imageDataOf(part));
 }
 
 function imageDataOf(part) {

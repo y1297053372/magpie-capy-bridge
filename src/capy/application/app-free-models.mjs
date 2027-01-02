@@ -119,19 +119,23 @@ export function appModelEntries(appModels) {
 
 // App 已声明的 id 以 App 为准，包括被过滤的不可用、BYOK 和非第一方模型。
 function supplementAppModels(list, entries, extras) {
-  const declared = new Set(list.map(item => typeof item?.id === "string" && item.id.trim()));
   const map = new Map(entries.map(item => [item.id, item]));
-  for (const item of extras) {
-    if (!declared.has(item.id) && !map.has(item.id)) map.set(item.id, item);
+  const excludedIds = new Set();
+  for (const item of list) {
+    const id = typeof item?.id === "string" ? item.id.trim() : "";
+    if (id && !map.has(id)) excludedIds.add(id);
   }
-  return [...map.values()];
+  for (const item of extras) {
+    if (!excludedIds.has(item.id) && !map.has(item.id)) map.set(item.id, item);
+  }
+  return { models: [...map.values()], excludedIds };
 }
 
 export function mergeFreeModelSources(appModels, routingBody, staticExtras = []) {
   const list = appModelList(appModels);
   const free = appModelEntries(list).filter(item => item.free);
   const extras = extractRoutingFreeIds(routingBody).concat(Array.isArray(staticExtras) ? staticExtras : []);
-  return supplementAppModels(list, free, extras);
+  return supplementAppModels(list, free, extras).models;
 }
 
 export function appModelRefresh(modelsResult, routingResult) {
@@ -142,8 +146,8 @@ export function appModelRefresh(modelsResult, routingResult) {
     : entries.length ? "ok" : "empty";
   const routing = routingResult.status === "fulfilled" ? routingDiscovery(routingResult.value)
     : { free: [], status: catalogFailure(routingResult.reason) };
-  const models = supplementAppModels(list, entries, routing.free);
-  return { models, appStatus, routingStatus: routing.status, complete: appStatus === "ok" && routing.status === "ok" };
+  const { models, excludedIds } = supplementAppModels(list, entries, routing.free);
+  return { models, excludedIds, appStatus, routingStatus: routing.status, complete: appStatus === "ok" && routing.status === "ok" };
 }
 
 export class AppFreeModelCache {
@@ -178,9 +182,16 @@ export class AppFreeModelCache {
         this.entries.set(key, { at: this.now(), result });
         return result;
       }
+      // 明确排除的模型也从旧缓存移除，避免下次断网复活。保留原时间戳和已返回的快照。
+      let previous = hit?.result.models ?? [];
+      if (hit && result?.excludedIds?.size) {
+        previous = previous.filter(model => !result.excludedIds.has(model.id));
+        if (previous.length) hit.result = { ...hit.result, models: previous };
+        else this.entries.delete(key);
+      }
       // 陈旧条目只补缺，不续期。下次调用仍会重试两个来源。
       const freshIds = new Set(models.map(model => model.id));
-      const staleModels = (hit?.result.models ?? []).filter(model => !freshIds.has(model.id));
+      const staleModels = previous.filter(model => !freshIds.has(model.id));
       return { ...result, models: [...staleModels, ...models], freshModels: models, staleModels, complete: false };
     })().finally(() => {
       if (this.inflight.get(key) === p) this.inflight.delete(key);

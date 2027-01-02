@@ -48,13 +48,11 @@ export async function* waitWithKeepalive(pending, heartbeat, signal, until = Inf
 
 export class PublicSseNormalizer {
   partial = new Map;
-  finalText = "";
-  lastText = "";
+  text = "";
   lastCallId = "";
-  sawDelta = false;
   sawDone = false;
   sawRunEnd = false;
-  dropped = false;
+  droppedAfterDelta = false;
   errored = false;
   finished = false;
   finishEmitted = false;
@@ -67,9 +65,9 @@ export class PublicSseNormalizer {
       return [frame];
     switch (frame.event) {
       case "assistant":
-        return this.onAssistant(parseJson(frame.data));
+        return this.droppedAfterDelta ? [] : this.onAssistant(parseJson(frame.data));
       case "transcript":
-        return this.onTranscript(parseJson(frame.data));
+        return this.droppedAfterDelta ? [] : this.onTranscript(parseJson(frame.data));
       case "error":
         return this.onError(parseJson(frame.data));
       case "turn":
@@ -98,18 +96,14 @@ export class PublicSseNormalizer {
       }];
     }
     const events = [];
-    const text = this.dropped ? "" : this.finalText || this.lastText;
-    if (text)
-      events.push({ type: "final", text });
+    if (this.text)
+      events.push({ type: "final", text: this.text });
     events.push({ type: "done" });
     this.finished = true;
     return events;
   }
   get completed() {
     return this.sawDone || this.sawRunEnd;
-  }
-  get text() {
-    return this.dropped ? "" : this.finalText || this.lastText;
   }
   get hasError() {
     return this.errored;
@@ -121,27 +115,11 @@ export class PublicSseNormalizer {
     const piece = typeof payload.text === "string" ? payload.text : "";
     if (!callId || !piece)
       return [];
-    if (this.lastCallId && callId !== this.lastCallId) {
-      this.finalText = "";
-    }
-    this.lastCallId = callId;
-    const previous = this.partial.get(callId) ?? "";
-    if (piece.length < previous.length && previous.startsWith(piece)) {
-      this.partial.set(callId, piece);
-      this.lastText = piece;
-      this.dropped = false;
-      return [];
-    }
-    const grows = piece.startsWith(previous);
-    const next = grows ? piece : previous + piece;
-    const delta = grows ? piece.slice(previous.length) : piece;
-    this.partial.set(callId, next);
-    this.lastText = next;
-    this.dropped = false;
-    if (!delta)
-      return [];
-    this.sawDelta = true;
-    return [{ type: "delta", text: delta }];
+    const previous = this.callPrefix(callId, piece) ?? "";
+    // assistant 既可能是累计帧也可能是增量。迟到的短前缀不能撤回已交付的文字。
+    if (previous.startsWith(piece)) return [];
+    const delta = piece.startsWith(previous) ? piece.slice(previous.length) : piece;
+    return this.append(callId, previous, delta);
   }
   onTranscript(payload) {
     if (!payload || payload.source !== "assistant")
@@ -152,30 +130,34 @@ export class PublicSseNormalizer {
     const callId = typeof payload.callId === "string" ? payload.callId : "";
     if (callId && this.lastCallId && callId !== this.lastCallId)
       return [];
-    if (callId)
+    const id = callId || this.lastCallId;
+    const previous = this.callPrefix(id, text) ?? this.text;
+    // transcript 只补后缀。最终正文与会话摘要始终取实际交付的增量之和。
+    if (!text.startsWith(previous) || text.length === previous.length) return [];
+    return this.append(id, previous, text.slice(previous.length));
+  }
+  callPrefix(callId, text) {
+    // 首帧 transcript 可能省略编号。只在前缀吻合时将已发文字归到首个具名调用。
+    if (callId && !this.lastCallId && this.text && (text.startsWith(this.text) || this.text.startsWith(text))) {
       this.lastCallId = callId;
-    const previous = this.lastText;
-    this.finalText = text;
-    this.lastText = text;
-    this.dropped = false;
-    if (!this.sawDelta) {
-      this.sawDelta = true;
-      return [{ type: "delta", text }];
+      this.partial.set(callId, this.text);
     }
-    if (previous && text.startsWith(previous) && text.length > previous.length) {
-      return [{ type: "delta", text: text.slice(previous.length) }];
-    }
-    return [];
+    return this.partial.get(callId);
+  }
+  append(callId, previous, delta) {
+    this.lastCallId = callId;
+    if (callId) this.partial.set(callId, previous + delta);
+    this.text += delta;
+    return [{ type: "delta", text: delta }];
   }
   onTurn(payload) {
     if (payload?.phase !== "end" || payload.outcome !== "dropped")
       return;
+    // 已发正文无法撤回，不能把后续改答拼成成功响应。仍接收上游错误与结束帧。
+    if (this.text) this.droppedAfterDelta = true;
     this.partial.clear();
-    this.finalText = "";
-    this.lastText = "";
+    this.text = "";
     this.lastCallId = "";
-    this.sawDelta = false;
-    this.dropped = true;
   }
   onRun(payload) {
     if (payload?.phase === "end")

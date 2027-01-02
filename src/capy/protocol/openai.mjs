@@ -91,7 +91,7 @@ function parseContent(value) {
     if (type === "text" || type === "input_text" || type === "output_text") {
       if (typeof part.text !== "string")
         throw invalid("content part 的 text 必须是字符串");
-      return { type, text: part.text };
+      return { type: "text", text: part.text };
     }
     if (type === "image_url" || type === "input_image" || type === "image") {
       const raw = part.image_url;
@@ -131,12 +131,13 @@ function parseTool(value) {
   const name = typeof fn.name === "string" ? fn.name.trim() : "";
   if (!name)
     throw invalid("tool.function.name 为空");
+  const parameters = fn.parameters ?? fn.inputSchema;
   return {
     type: "function",
     function: {
       name,
       ...typeof fn.description === "string" ? { description: fn.description } : {},
-      ...fn.parameters === undefined ? {} : { parameters: fn.parameters }
+      ...parameters === undefined ? {} : { parameters }
     }
   };
 }

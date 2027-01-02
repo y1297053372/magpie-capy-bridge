@@ -121,7 +121,8 @@ export function stripHeldToolBatch(messages, point, { allowAbsent = false } = {}
 export function isHistoryImageEcho(message, previous) {
   if (message.role !== "user") return false;
   const marker = Array.isArray(message.content) ? message.content[0]?.text : message.content;
-  return classifyMessage(message, previous) === "tool_image_echo" || isToolImageEchoText(marker);
+  return classifyMessage(message, previous) === "tool_image_echo"
+    || (isToolImageEchoText(marker) && !isUserPrompt(message));
 }
 
 // 已发前缀完全相同的回填只作诊断。不能凭排队中的调用推断客户端已收到下一批。

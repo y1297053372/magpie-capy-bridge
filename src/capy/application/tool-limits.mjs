@@ -41,7 +41,7 @@ export function learnToolLimits(messages) {
       }
       continue;
     }
-    if (message.role !== "tool")
+    if (message.role !== "tool" || message.isError === false)
       continue;
     const callId = message.toolCallId ?? message.tool_call_id;
     // Responses API 的 function_call_output 没有 name，插件会填入合成名 "tool"；

@@ -1,6 +1,6 @@
 import { textOfContent } from "../domain/chat.mjs";
 import { isPassiveUser, isSystemRole, isTurnUpdate } from "./turn-projection.mjs";
-import { isCompactionSummaryHead } from "../adapters/compat/client-messages.mjs";
+import { classifyContextMessage, isCompactionSummaryHead } from "../adapters/compat/client-messages.mjs";
 
 export function resolveCompactionSwitchMode(value) {
   const mode = String(value ?? "").trim().toLowerCase();
@@ -16,10 +16,13 @@ function plainUser(message) {
 }
 
 export function isCompactionSummaryMessage(message) {
-  if (!plainUser(message)) return false;
+  if (!plainUser(message) || message.name || message.toolCallId != null || message.tool_call_id != null) return false;
   const { content } = message;
   if (typeof content !== "string" && !(Array.isArray(content) && content.every(part =>
-    ["text", "input_text", "output_text"].includes(part?.type) && typeof part.text === "string"))) return false;
+    ["text", "input_text", "output_text"].includes(part?.type) && typeof part.text === "string" && !part.attachmentDigest))) return false;
+  // 保留结构化来源和完整摘要帧的判定。其他显式来源不能凭正文改判为摘要。
+  const context = classifyContextMessage(message);
+  if (context || message.source) return context === "compaction";
   // Claude 的固定引导句前可能还有一小段客户端提示。其他标记只认开头。
   const head = textOfContent(content).trimStart().slice(0, 400);
   return isCompactionSummaryHead(head);

@@ -4,7 +4,11 @@ import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { CapyAuthPlugin } from "../index.mjs";
-import { AttachmentUploads } from "../src/capy/application/attachments.mjs";
+import { AttachmentUploads, collectAttachments, isToolImageEcho, toolImagesByCall } from "../src/capy/application/attachments.mjs";
+import { buildTurnInput, isPassiveUser } from "../src/capy/application/turn-projection.mjs";
+import { toolFollowUp } from "../src/capy/application/tool-session.mjs";
+import { parseChatRequest } from "../src/capy/protocol/openai.mjs";
+import { parseResponsesRequest } from "../src/capy/protocol/responses.mjs";
 import { RealtimeClient } from "../src/capy/adapters/capy/realtime-client.mjs";
 import { SystemClock } from "../src/capy/adapters/platform/system-clock.mjs";
 
@@ -21,6 +25,38 @@ writeFileSync(path.join(STATE_DIR, "model-catalog.json"), JSON.stringify({
     capabilities: { text: true, image: false, pdf: false, attachment: false, tools: true },
   }],
 }));
+
+for (const responses of [false, true]) {
+  test((responses ? "Responses" : "Chat") + " 工具后纯远程图片与带回声标记的真实追问按用户附件延迟投递", async () => {
+    const url = "https://example.org/followup.png";
+    const image = { type: "input_image", image_url: url };
+    const text = text => ({ type: "text", text });
+    const inline = { type: "input_image", image_url: "data:image/png;base64,QQ==" };
+    const marker = text("Attached media from tool result:");
+    for (const content of [[image], [marker, inline, text("请解释")], [inline, image]]) {
+      const user = { role: "user", content };
+      const request = responses
+        ? parseResponsesRequest({ model: "m", input: [{ type: "function_call_output", call_id: "a", output: "done" }, user] })
+        : parseChatRequest({ model: "m", messages: [{ role: "tool", tool_call_id: "a", content: "done" }, user] });
+      const downloads = [];
+      const prepared = await collectAttachments(request.messages, { defer: true, directFetch: async target => {
+        downloads.push(target);
+        return new Response("fixture", { headers: { "content-type": "image/png" } });
+      } });
+      const { messages, attachments } = prepared;
+      assert.equal(isToolImageEcho(messages[1]), false);
+      assert.equal(toolImagesByCall(messages).size, 0);
+      assert.equal(buildTurnInput(messages)[1].contextKind, null);
+      assert.equal(isPassiveUser(messages[1], 1, messages), false);
+      assert.deepEqual([...toolFollowUp([messages[0]], messages).indexes], [1]);
+      assert.deepEqual(attachments.map(a => a.messageIndex), content.filter(p => p.type === "input_image").map(() => 1));
+      assert.deepEqual(downloads, []);
+      const files = await prepared.materialize(attachments);
+      assert.deepEqual(files.map(f => f.messageIndex), attachments.map(a => a.messageIndex));
+      assert.deepEqual(downloads, content.includes(image) ? [url] : []);
+    }
+  });
+}
 
 function jsonResponse(value, status = 200) {
   return new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });

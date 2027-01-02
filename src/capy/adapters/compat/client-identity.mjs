@@ -1,5 +1,5 @@
 import { digest } from "../../application/history-digest.mjs";
-import { textOfContent } from "../../domain/chat.mjs";
+import { workDirFromSnapshot } from "./client-messages.mjs";
 
 function clean(value) {
   return typeof value === "string" ? value.trim() : "";
@@ -117,44 +117,12 @@ export function resolveConversationIdentity(input, init, route = "") {
 }
 
 export function extractClientWorkDirFromMessages(messages) {
-  let found = "";
-  const dshRe = /(?:^|\n)\s*Current working directory:\s*("(?:[^"\\]|\\.)*")/gu;
-  const codexEnvRe = /<environment_context>([\s\S]{0,4096}?)<\/environment_context>/gu;
-  for (const message of Array.isArray(messages) ? messages : []) {
-    if (!message || message.role === "assistant" || message.role === "tool") continue;
-    const text = textOfContent(message.content);
-    const hasDsh = text.includes("Current working directory:");
-    const hasCodex = text.includes("<environment_context>") && text.includes("<cwd>");
-    if (!hasDsh && !hasCodex) continue;
-    let lastIndex = -1;
-    if (hasDsh) {
-      dshRe.lastIndex = 0;
-      let match;
-      while ((match = dshRe.exec(text)) !== null) {
-        try {
-          const value = JSON.parse(match[1]);
-          if (typeof value === "string" && value.trim() && match.index >= lastIndex) {
-            found = value;
-            lastIndex = match.index;
-          }
-        } catch {}
-      }
-    }
-    if (hasCodex) {
-      codexEnvRe.lastIndex = 0;
-      let match;
-      while ((match = codexEnvRe.exec(text)) !== null) {
-        if (match[1].includes("<environment_context>")) continue;
-        const cwdMatch = /<cwd>([^\r\n<>]+)<\/cwd>/u.exec(match[1]);
-        const value = cwdMatch?.[1]?.trim() ?? "";
-        if (value && match.index >= lastIndex) {
-          found = value;
-          lastIndex = match.index;
-        }
-      }
-    }
+  if (!Array.isArray(messages)) return "";
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const dir = workDirFromSnapshot(messages[i]);
+    if (dir) return dir;
   }
-  return found;
+  return "";
 }
 
 export const extractDshWorkDir = extractClientWorkDirFromMessages;

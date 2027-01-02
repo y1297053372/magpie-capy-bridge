@@ -37,82 +37,215 @@ function optionValue(name) {
 
 const explicitDshDir = optionValue("--dsh-dir");
 
-const HELPER_LINES = [
-  "// 由 ~/.dsh/cordis.patch.yml 的 !!js 调用：实时读取 profile cordis.patch.yml 里 Magpie 写入的",
-  "// mcp-client 原始 config，原样保留 url/headers/command/env，仅追加 toolLoading: 'on-demand'。",
-  "const fs = require('node:fs')",
-  "const os = require('node:os')",
-  "const path = require('node:path')",
-  "const { createRequire } = require('node:module')",
-  "",
-  "function loadYaml(explicitDir) {",
-  "  const home = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')",
-  "  const profile = process.env.DSH_MCP_PROFILE || 'desktop'",
-  "  const candidates = [",
-  "    process.env.DSH_APP_DIR || '',",
-  "    process.resourcesPath ? path.join(process.resourcesPath, 'app', 'dsh') : '',",
-  "    process.platform === 'win32' ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Programs', 'DSH', 'resources', 'app', 'dsh') : '',",
-  "    process.platform === 'darwin' ? path.join('/Applications', 'DSH.app', 'Contents', 'Resources', 'app', 'dsh') : '',",
-  "    explicitDir || '',",
-  "    path.join(home, 'profiles', profile),",
-  "  ].filter(Boolean)",
-  "  for (const dir of candidates) {",
-  "    try { return createRequire(path.join(dir, 'package.json'))('yaml') } catch {}",
-  "  }",
-  "  throw new Error('mcp-on-demand-patch: 找不到 yaml 包')",
-  "}",
-  "",
-  "function findMcpEntry(list, entryId) {",
-  "  if (!Array.isArray(list)) return undefined",
-  "  for (const patch of list) {",
-  "    if (!patch || typeof patch !== 'object') continue",
-  "    const groups = []",
-  "    if (Array.isArray(patch.insert)) groups.push(patch.insert)",
-  "    if (Array.isArray(patch.config)) groups.push(patch.config)",
-  "    for (const group of groups) {",
-  "      for (const item of group) {",
-  "        if (item && item.id === entryId && item.name === '@deepseek-ai/dsh-mcp-client') return item",
-  "        if (item && Array.isArray(item.config)) {",
-  "          const nested = findMcpEntry([{ config: item.config }], entryId)",
-  "          if (nested) return nested",
-  "        }",
-  "      }",
-  "    }",
-  "  }",
-  "  return undefined",
-  "}",
-  "",
-  "module.exports = function mcpToolLoadingConfig(entryId, explicitDir) {",
-  "  const home = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')",
-  "  const profile = process.env.DSH_MCP_PROFILE || 'desktop'",
-  "  const file = path.join(home, 'profiles', profile, 'cordis.patch.yml')",
-  "  const text = fs.readFileSync(file, 'utf8')",
-  "  const YAML = loadYaml(explicitDir)",
-  "  const doc = YAML.parseDocument(text, {",
-  "    customTags: [{ tag: 'tag:yaml.org,2002:js', identify: () => true, resolve: (v) => String(v == null ? '' : v) }],",
-  "  })",
-  "  if (doc.errors && doc.errors.length > 0) throw new Error('mcp-on-demand-patch: 解析失败: ' + doc.errors[0].message)",
-  "  const item = findMcpEntry(doc.toJS(), entryId)",
-  "  if (!item) return undefined",
-  "  const config = item.config && typeof item.config === 'object' ? JSON.parse(JSON.stringify(item.config)) : {}",
-  "  config.toolLoading = 'on-demand'",
-  "  return config",
-  "}",
-  "",
-];
+// 安装器与生成的独立 CJS 使用同一份读取逻辑。只解析 YAML，配置中的 !!js 保留为文本。
+function readMcpEntries(require, explicitDir) {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const { createRequire } = require("node:module");
+  const home = process.env.DSH_HOME || path.join(os.homedir(), ".dsh");
+  const profile = path.join(home, "profiles", process.env.DSH_MCP_PROFILE || "desktop");
+  const file = path.join(profile, "cordis.patch.yml");
+  const text = fs.readFileSync(file, "utf8");
 
-function discoverMagpieMcpIds() {
-  if (!fs.existsSync(profilePatchFile)) throw new Error(`profile cordis.patch.yml 不存在: ${profilePatchFile}`);
-  const lines = fs.readFileSync(profilePatchFile, "utf8").split(/\r?\n/u);
-  const ids = [];
-  for (let i = 0; i < lines.length; i += 1) {
-    const m = /^\s*-\s*id:\s*["']?(magpie-mcp-[a-zA-Z0-9_-]+)["']?\s*$/u.exec(lines[i]);
-    if (!m) continue;
-    const windowText = lines.slice(i, i + 4).join("\n");
-    if (windowText.includes("@deepseek-ai/dsh-mcp-client") && !ids.includes(m[1])) ids.push(m[1]);
+  function tryLoadYaml() {
+    const candidates = [
+      explicitDir, process.env.DSH_APP_DIR,
+      process.resourcesPath && path.join(process.resourcesPath, "app", "dsh"),
+      process.platform === "win32" && path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Programs', 'DSH', 'resources', 'app', 'dsh'),
+      process.platform === "darwin" && path.join('/Applications', 'DSH.app', 'Contents', 'Resources', 'app', 'dsh'),
+      profile,
+    ];
+    // 独立运行安装器时也可从 DSH 的 CLI 入口定位同一安装下的应用依赖。
+    for (const dir of (process.env.PATH || "").split(path.delimiter)) {
+      if (path.isAbsolute(dir) && /[\\/]runtime[\\/]cli[\\/]bin[\\/]?$/iu.test(dir)
+          && fs.existsSync(path.join(dir, process.platform === "win32" ? "dsh.cmd" : "dsh")))
+        candidates.push(path.resolve(dir, "../../../app/dsh"));
+    }
+    for (const dir of candidates.filter(Boolean)) {
+      try { return createRequire(path.resolve(dir, "package.json"))("yaml"); } catch {}
+    }
+    try { return require("yaml"); } catch {}
+    return null;
   }
-  return ids;
+
+  // 无 yaml 依赖的环境（如独立安装或纯净 CI）走结构化子集解析，与 yaml.parseDocument 保持同样遍历语义。
+  function parseYamlSubset(source) {
+    function stripComment(line) {
+      let quote = "";
+      for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (quote) {
+          if (quote === '"' && ch === "\\") { i++; continue; }
+          if (quote === "'" && ch === "'" && line[i + 1] === "'") { i++; continue; }
+          if (ch === quote) quote = "";
+        } else if (ch === '"' || ch === "'") {
+          quote = ch;
+        } else if (ch === "#" && (i === 0 || /\s/u.test(line[i - 1]))) {
+          return line.slice(0, i);
+        }
+      }
+      return line;
+    }
+    function splitFlow(inner) {
+      const parts = [];
+      let start = 0, depth = 0, quote = "";
+      for (let i = 0; i < inner.length; i++) {
+        const ch = inner[i];
+        if (quote) {
+          if (quote === '"' && ch === "\\") { i++; continue; }
+          if (quote === "'" && ch === "'" && inner[i + 1] === "'") { i++; continue; }
+          if (ch === quote) quote = "";
+        } else if (ch === '"' || ch === "'") {
+          quote = ch;
+        } else if (ch === "{" || ch === "[") {
+          depth++;
+        } else if (ch === "}" || ch === "]") {
+          depth--;
+        } else if (ch === "," && depth === 0) {
+          parts.push(inner.slice(start, i));
+          start = i + 1;
+        }
+      }
+      const tail = inner.slice(start);
+      if (tail.trim()) parts.push(tail);
+      return parts;
+    }
+    function splitKeyValue(raw) {
+      if (raw.startsWith("{") || raw.startsWith("[")) return null;
+      let quote = "";
+      for (let i = 0; i < raw.length; i++) {
+        const ch = raw[i];
+        if (quote) {
+          if (quote === '"' && ch === "\\") { i++; continue; }
+          if (quote === "'" && ch === "'" && raw[i + 1] === "'") { i++; continue; }
+          if (ch === quote) quote = "";
+        } else if (ch === '"' || ch === "'") {
+          quote = ch;
+        } else if (ch === ":" && (i + 1 === raw.length || /\s/u.test(raw[i + 1]))) {
+          const key = parseScalar(raw.slice(0, i).trim());
+          return [String(key), raw.slice(i + 1).trim()];
+        }
+      }
+      return null;
+    }
+    function parseScalar(raw) {
+      const text = raw.replace(/^!![a-zA-Z0-9_:-]+\s+/u, "").trim();
+      if (!text || text === "null" || text === "~") return null;
+      if (text === "true") return true;
+      if (text === "false") return false;
+      if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/u.test(text)) return Number(text);
+      if (text.startsWith('"') && text.endsWith('"') && text.length >= 2) {
+        try { return JSON.parse(text); } catch { return text.slice(1, -1); }
+      }
+      if (text.startsWith("'") && text.endsWith("'") && text.length >= 2) {
+        return text.slice(1, -1).replaceAll("''", "'");
+      }
+      if (text.startsWith("[") && text.endsWith("]")) {
+        return splitFlow(text.slice(1, -1)).map(part => parseScalar(part));
+      }
+      if (text.startsWith("{") && text.endsWith("}")) {
+        const obj = {};
+        for (const part of splitFlow(text.slice(1, -1))) {
+          const kv = splitKeyValue(part.trim());
+          if (kv) obj[kv[0]] = parseScalar(kv[1]);
+        }
+        return obj;
+      }
+      return text;
+    }
+    const lines = [];
+    for (const rawLine of source.replace(/^\uFEFF/u, "").split(/\r?\n/u)) {
+      const clean = stripComment(rawLine).trimEnd();
+      if (!clean.trim()) continue;
+      const indent = clean.length - clean.trimStart().length;
+      lines.push({ indent, text: clean.trimStart() });
+    }
+    let pos = 0;
+    function parseBlock(minIndent) {
+      if (pos >= lines.length || lines[pos].indent < minIndent) return null;
+      const base = lines[pos].indent;
+      if (lines[pos].text === "-" || lines[pos].text.startsWith("- ")) {
+        const arr = [];
+        while (pos < lines.length && lines[pos].indent === base
+            && (lines[pos].text === "-" || lines[pos].text.startsWith("- "))) {
+          const rest = lines[pos].text.slice(1).trimStart();
+          const itemIndent = base + 2;
+          pos++;
+          if (!rest) {
+            arr.push(parseBlock(base + 1));
+            continue;
+          }
+          const kv = splitKeyValue(rest);
+          if (!kv) {
+            arr.push(parseScalar(rest));
+            continue;
+          }
+          const obj = {};
+          obj[kv[0]] = kv[1] ? parseScalar(kv[1]) : parseBlock(itemIndent + 1);
+          while (pos < lines.length && lines[pos].indent >= itemIndent) {
+            const sub = splitKeyValue(lines[pos].text);
+            if (!sub) break;
+            const subIndent = lines[pos].indent;
+            pos++;
+            obj[sub[0]] = sub[1] ? parseScalar(sub[1]) : parseBlock(subIndent + 1);
+          }
+          arr.push(obj);
+        }
+        return arr;
+      }
+      const obj = {};
+      while (pos < lines.length && lines[pos].indent === base) {
+        const kv = splitKeyValue(lines[pos].text);
+        if (!kv) break;
+        pos++;
+        obj[kv[0]] = kv[1] ? parseScalar(kv[1]) : parseBlock(base + 1);
+      }
+      return obj;
+    }
+    return parseBlock(0);
+  }
+
+  const yamlPkg = tryLoadYaml();
+  let root;
+  if (yamlPkg) {
+    const doc = yamlPkg.parseDocument(text, {
+      customTags: [{ tag: "tag:yaml.org,2002:js", identify: () => true, resolve: value => String(value ?? "") }],
+    });
+    if (doc.errors.length) throw new Error("mcp-on-demand-patch: profile YAML 解析失败");
+    root = doc.toJS();
+  } else {
+    root = parseYamlSubset(text);
+  }
+  const entries = new Map();
+  const visited = new Set();
+  function visit(list) {
+    if (!Array.isArray(list) || visited.has(list)) return;
+    visited.add(list);
+    for (const item of list) {
+      if (!item || typeof item !== "object") continue;
+      if (item.name === "@deepseek-ai/dsh-mcp-client" && typeof item.id === "string"
+          && /^magpie-mcp-[a-zA-Z0-9_-]+$/u.test(item.id) && !entries.has(item.id))
+        entries.set(item.id, item);
+      visit(item.insert);
+      visit(item.config);
+    }
+  }
+  visit(root);
+  return entries;
 }
+
+const helperSource = [
+  '"use strict";',
+  readMcpEntries.toString(),
+  'module.exports = function mcpToolLoadingConfig(entryId, explicitDir) {',
+  '  const item = readMcpEntries(require, explicitDir).get(entryId);',
+  '  if (!item) return undefined;',
+  '  const config = item.config && typeof item.config === "object" ? item.config : {};',
+  '  return { ...config, toolLoading: "on-demand" };',
+  '}',
+  '',
+].join("\n");
 
 function readHomeText() {
   return fs.existsSync(homePatchFile) ? fs.readFileSync(homePatchFile, "utf8") : null;
@@ -151,9 +284,9 @@ if (uninstall) {
   process.exit(0);
 }
 
-const ids = discoverMagpieMcpIds();
+const ids = [...readMcpEntries(createRequire(import.meta.url), explicitDshDir).keys()];
 if (ids.length === 0) throw new Error(`在 ${profilePatchFile} 未找到 Magpie MCP 条目（magpie-mcp-*），无需配置`);
-fs.writeFileSync(helperFile, HELPER_LINES.join("\n"), "utf8");
+fs.writeFileSync(helperFile, helperSource, "utf8");
 
 const previous = readHomeText();
 const { rest, eol } = withoutManagedBlock(previous);

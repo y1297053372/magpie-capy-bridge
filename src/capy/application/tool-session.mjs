@@ -76,9 +76,13 @@ export function createToolBridgeLifecycle({
     if (RESULT_PROGRESS.has(type)) stopWatching();
   }
 
+  const sealHeldCalls = calls => sealToolCalls(calls, run);
+
   function openSession(options) {
     if (session || heldToolEmitted || finished) throw unconfirmedToolResult();
     session = hub.sessionFor(jamId, options);
+    // 迟到的并行调用按实际交付它的订阅封存，不能继承入队时的旧上限。
+    session.sealHeldCalls = sealHeldCalls;
     run.signal?.addEventListener("abort", closeOnAbort, { once: true });
     if (run.signal?.aborted)
       throw new DOMException("Aborted", "AbortError");
@@ -123,7 +127,8 @@ export function createToolBridgeLifecycle({
       deltaMessages, delivery, returnBatch.followUp);
     preservePending = false;
     const offered = incremental && delivery?.offer?.proof && !deliveredCallIds.size ? delivery.offer.ids : deliveredCallIds;
-    batchSettled = Boolean(nativeBridgeEvents && ((declaredScope && !incremental) || delivery?.offer?.proof) && !returnBatch.userTail
+    // userTail 还包括切换通知等被动输入。只有真实追问会启动独立投递。
+    batchSettled = Boolean(nativeBridgeEvents && ((declaredScope && !incremental) || delivery?.offer?.proof) && !followUp
       && matchesSettledBatch(entry, settled, offered, () => hub.contextOf(jamId)?.clientRoot ?? bridgeClientRoot));
 
     // 只清理上轮已交付却未回传的调用。迟到的并行调用仍要留给下一次交付。
@@ -147,6 +152,12 @@ export function createToolBridgeLifecycle({
   }
 
   function* emitHeldCalls(calls, nativeTools) {
+    let sealedCalls = sealHeldCalls(calls);
+    // 标准流在 callsForDelivery 中已封存。独立调用或本轮限制变化时也要复核最终值。
+    if (hub.callsForDelivery && sealedCalls.some((call, i) => call.arguments !== calls[i].arguments)) {
+      sealedCalls = hub.callsForDelivery(jamId, calls, sealHeldCalls);
+      if (!sealedCalls.length) throw new CapyError("invalid_request", "封存后的参数不符合当前工具声明，本次调用未交付。");
+    }
     nativeTools.clearFallbackTimers();
     run.needsProbe = true;
     if (session) {
@@ -154,7 +165,6 @@ export function createToolBridgeLifecycle({
       hub.closeSession(jamId, session);
       session = null;
     }
-    const sealedCalls = sealToolCalls(calls, run);
     finalizeThread(true, false, sealedCalls);
     const context = hub.contextOf(jamId);
     if (context) context.offeredCallIds = new Set(sealedCalls.map(call => call.id));
@@ -247,7 +257,7 @@ export function settleMatchedResults(hub, jamId, requestNo, matchedToolResults, 
     const images = pending.image || pending.mediaProbe ? pendingImages.get(message.toolCallId) ?? [] : [];
     const accepted = hub.settle(jamId, message.toolCallId, {
       content: textOfContent(message.content),
-      isError: message.isError === true,
+      isError: typeof message.isError === "boolean" ? message.isError : undefined,
       ...images.length > 0 ? { images } : {},
     });
     if (!accepted) throw unconfirmedToolResult();

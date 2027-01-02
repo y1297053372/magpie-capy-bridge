@@ -58,8 +58,8 @@ const CAPABILITY_SPECS = {
   write: {
     kind: "write", handlers: ["write", "file_write"],
     aliases: ["write_file", "file_write", "create_file", "write_to_file", "save_file", "write_file_content", "write"],
-    hit: terms("write", "save", "create", "put", "append"),
-    miss: terms("read", "edit", "patch", "replace", "delete", "remove", "list", ...NON_FILE_OPERATIONS),
+    hit: terms("write", "save", "create", "put"),
+    miss: terms("read", "edit", "patch", "replace", "delete", "remove", "list", "append", ...NON_FILE_OPERATIONS),
     fields: {
       path: FILE_PATH,
       content: { keys: ["content", "text", "file_text", "contents", "new_content", "data", "fileContent", "file_content", "newContent"],
@@ -97,7 +97,7 @@ const CAPABILITY_SPECS = {
     fields: {
       patch: { keys: ["patch", "diff", "patch_text", "input", "patchText"], core: true, fallback: "patch",
         ambiguous: ["input"],
-        value: (args, { root }) => rewritePatchPaths(args.patchText ?? args.patch ?? args.diff ?? args.input ?? "", root) },
+        value: (args, { root }) => rewritePatchPaths(patchTextOf(args), root) },
     },
   },
   glob: {
@@ -941,6 +941,10 @@ export function mapClientPath(value, root) {
   return sanitizeCapySpoolPath(resolveAgainstRoot(String(value ?? ""), root));
 }
 
+export function patchTextOf(args) {
+  return args.patchText ?? args.patch ?? args.diff ?? args.input ?? "";
+}
+
 // apply_patch 的补丁文本里 `*** Add File: / Update File: / Delete File: / Move to:` 后面的路径
 // 是相对 Capy 线程 worktree 根写的；客户端 apply_patch 按自己的 cwd 解析，所以这里统一
 // 改写成相对 root 解析后的绝对路径（已是绝对路径的原样保留）。
@@ -1027,7 +1031,7 @@ function readRangeValue(value, fallback, maximum = 10_000) {
 }
 
 function readShellCommand(params, options) {
-  const rawPath = params.path ?? params.file_path ?? params.filepath ?? params.filename ?? params.file ?? "";
+  const rawPath = params.path ?? params.file_path ?? params.filePath ?? params.filepath ?? params.filename ?? params.file ?? "";
   let filePath = mapClientPath(rawPath, options.root);
   if (options.worktreeRoot && options.root && options.worktreeRoot !== options.root)
     filePath = redirectWorktreePathInCommand(filePath, options.worktreeRoot, options.root);
@@ -1083,6 +1087,14 @@ function mapArguments(handler, args, tool, options) {
     if (!key) continue;
     const value = field.value(args, options);
     if (value !== undefined) out[key] = value;
+  }
+  // Capy 的 limit 是行数。目标 to 是一基闭区间的末行，先对行数限幅再换算。
+  if (spec === CAPABILITY_SPECS.read && keys.limit === "to" && out.to !== undefined) {
+    const start = out[keys.offset] ?? 1;
+    const end = start + (out.to - 1);
+    if (!Number.isSafeInteger(start) || start < 1 || !Number.isSafeInteger(end)) return null;
+    if (keys.offset === "from") out.from = start;
+    out.to = end;
   }
   return out;
 }

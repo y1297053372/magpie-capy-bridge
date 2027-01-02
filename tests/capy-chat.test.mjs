@@ -508,7 +508,7 @@ test("PublicSseNormalizer：前缀去重、transcript 校正、dropped 清空、
   assert.deepEqual(out, [
     { type: "delta", text: "你" },
     { type: "delta", text: "好" },
-    { type: "delta", text: "好！" },
+    { type: "delta", text: "！" },
   ])
   assert.equal(normalizer.completed, true)
   assert.deepEqual(normalizer.finish(), [{ type: "final", text: "你好！" }, { type: "done" }])
@@ -528,6 +528,38 @@ test("PublicSseNormalizer：前缀去重、transcript 校正、dropped 清空、
   const errored = new PublicSseNormalizer()
   const errorEvents = errored.push({ event: "error", data: JSON.stringify({ code: "unauthorized", message: "expired" }) })
   assert.equal(errorEvents[0].error.kind, "session_expired")
+})
+
+test("PublicSseNormalizer：累计帧和 transcript 共享已发前缀，迟到的短帧不能回退", () => {
+  const normalizer = new PublicSseNormalizer()
+  const push = (event, text) => normalizer.push({
+    event, data: JSON.stringify({ callId: "c1", source: "assistant", text }),
+  })
+  assert.deepEqual(push("assistant", "你好"), [{ type: "delta", text: "你好" }])
+  assert.deepEqual(push("assistant", "你"), [])
+  assert.deepEqual(push("assistant", "你好呀"), [{ type: "delta", text: "呀" }])
+  assert.deepEqual(push("transcript", "你好"), [])
+  assert.deepEqual(push("transcript", "你好呀！"), [{ type: "delta", text: "！" }])
+  assert.deepEqual(push("assistant", "你好呀！"), [])
+  assert.equal(normalizer.text, "你好呀！")
+})
+
+test("PublicSseNormalizer：无编号 transcript 与首个调用共享前缀，后续调用独立累计", () => {
+  const normalizer = new PublicSseNormalizer()
+  const push = (event, text, callId) => normalizer.push({
+    event, data: JSON.stringify({ source: "assistant", text, callId }),
+  })
+  const events = [
+    ...push("transcript", "第一"),
+    ...push("assistant", "第", "c1"),
+    ...push("assistant", "第一段", "c1"),
+    ...push("assistant", "第", "c2"),
+    ...push("transcript", "第一段！", "c1"),
+    ...push("transcript", "第二段", "c2"),
+  ]
+  normalizer.push({ event: "done" })
+  assert.deepEqual(events.map(event => event.text), ["第一", "段", "第", "二段"])
+  assert.deepEqual(normalizer.finish(), [{ type: "final", text: "第一段第二段" }, { type: "done" }])
 })
 
 test("buildUsage / withDeviceWindow：余额、Token、无头设备窗口，resetsAt 为 ISO", () => {

@@ -189,6 +189,20 @@ export function memoryPrefix(messages, digests, end, skip) {
   return hashDigests(prefix);
 }
 
+// 跳过系统消息后，只取开头连续 user 段中的真实提问块。记录指纹与能否开分支分开判断，
+// 读取时还须核对被跳过的 user 块是否均为允许的上下文帧。
+export function openingPromptOf(messages, digests) {
+  const prompts = [];
+  const skipped = [];
+  for (let i = 0; i < digests.length; i++) {
+    if (digests[i] === "system") continue;
+    if (messages[i].role !== "user") break;
+    if (isUserPrompt(messages[i], i, messages)) prompts.push(digests[i]);
+    else skipped.push(i);
+  }
+  return { digest: prompts.length > 1 ? hashDigests(prompts) : prompts[0], count: prompts.length, skipped };
+}
+
 // 声明会话也需要在重启后区分系统消息移位与非系统历史变化。复用已算出的摘要，
 // 只保留固定大小的前缀信息，不把逐条摘要列表写入快照。
 export function sentHistoryOf(messages, digests, clientRoot, verifiedMemory) {
@@ -197,14 +211,10 @@ export function sentHistoryOf(messages, digests, clientRoot, verifiedMemory) {
   let memoryIndex = -1;
   let memoryCount = 0;
   let canRemoveMemory = false;
-  const openingPrompts = [];
-  let inOpening = true;
   let previousRole;
   for (let i = 0; i < digests.length; i++) {
     if (digests[i] === "system") continue;
     const role = messages[i].role;
-    if (role !== "user") inOpening = false;
-    else if (inOpening && isUserPrompt(messages[i], i, messages)) openingPrompts.push(digests[i]);
     if (isRuntimeMemory(messages[i])) {
       memoryCount++;
       memoryIndex = memoryCount === 1 ? i : -1;
@@ -221,8 +231,7 @@ export function sentHistoryOf(messages, digests, clientRoot, verifiedMemory) {
   const memoryCoreOffset = memoryIndex >= 0
     ? projection.core.filter(item => item.index < memoryIndex).length : undefined;
   const media = projection.media;
-  const promptDigest = openingPrompts.length === 1 ? openingPrompts[0]
-    : openingPrompts.length > 1 ? hashDigests(openingPrompts) : undefined;
+  const { digest: promptDigest } = openingPromptOf(messages, digests);
   return {
     count: history.length, hash: hashDigests(history), first: history[0],
     ...promptDigest ? { firstPrompt: promptDigest } : {},

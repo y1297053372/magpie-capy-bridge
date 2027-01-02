@@ -13,7 +13,7 @@ import {
 } from "./tool-mapping.mjs";
 import {
   DEFAULT_MCP_RESULT_MAX_CHARS, UNRETURNED_TOOL_CAUTION, failureResult, inferToolError,
-  ok, shapeClientResult, shapeImageResult, toolTimeoutMessage,
+  ok, shapeClientResult, shapeImageResult, toolErrorStatus, toolTimeoutMessage,
 } from "./tool-result-shaper.mjs";
 
 // 保留原工具桥入口，供设备隧道、会话和协议适配器继续使用。
@@ -35,7 +35,7 @@ const TOOL_NAME_LIMIT = 16;
 
 // 只投影已编码实参经过的声明。属性名本身可能是 description、title 等，不能递归按键名删除。
 // 其余断言（如 pattern、组合约束和引用）保留原值，无法证明等价的变更拒绝交付。
-function argumentContract(schema, value) {
+function argumentContract(schema, value, checkBounds) {
   if (schema === undefined || schema === true) return true;
   if (!schema || typeof schema !== "object" || Array.isArray(schema)) return null;
   const {
@@ -45,6 +45,13 @@ function argumentContract(schema, value) {
   const types = type === undefined ? [] : Array.isArray(type) ? [...type].sort() : [type];
   const actual = value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
   if (type !== undefined && !types.includes(actual) && !(Number.isInteger(value) && types.includes("integer"))) return null;
+  // 入队时记录原始断言，数值可能被本轮已学习的上限夹紧，按最终交付值核验。
+  if (checkBounds && actual === "number" && (
+    (Number.isFinite(schema.minimum) && value < schema.minimum)
+    || (Number.isFinite(schema.maximum) && value > schema.maximum)
+    || (Number.isFinite(schema.exclusiveMinimum) && value <= schema.exclusiveMinimum)
+    || (Number.isFinite(schema.exclusiveMaximum) && value >= schema.exclusiveMaximum)
+  )) return null;
   if (Object.hasOwn(schema, "const") && !isDeepStrictEqual(schema.const, value)) return null;
   if (schema.enum !== undefined && (!Array.isArray(schema.enum) || !schema.enum.some(v => isDeepStrictEqual(v, value)))) return null;
   const contract = { types, assertions };
@@ -55,24 +62,25 @@ function argumentContract(schema, value) {
     contract.fields = [];
     for (const key of Object.keys(value)) {
       const declared = Object.hasOwn(properties, key);
-      const field = argumentContract(declared ? properties[key] : additionalProperties, value[key]);
+      const field = argumentContract(declared ? properties[key] : additionalProperties, value[key], checkBounds);
       if (!field) return null;
       contract.fields.push([key, declared, field]);
     }
   } else if (actual === "array" && (items !== undefined || prefixItems !== undefined)) {
     const tuple = Array.isArray(items) ? items : prefixItems;
     const rest = Array.isArray(items) ? schema.additionalItems : items;
-    contract.elements = value.map((item, i) => argumentContract(tuple?.[i] ?? rest, item));
+    contract.elements = value.map((item, i) => argumentContract(tuple?.[i] ?? rest, item, checkBounds));
     if (contract.elements.includes(null)) return null;
   }
   return contract;
 }
 
-function deliverySemanticKey(context, pending, { tool, kind, mediaMode }) {
+function deliverySemanticKey(context, pending, { tool, kind, mediaMode }, sealedCall) {
   if (!tool || tool.name !== pending.call.name || context.recoveryTextOnly) return null;
   const forced = forcedToolName(context.toolChoice);
   if (context.toolChoice === "none" || (forced && forced !== tool.name)) return null;
-  const args = JSON.parse(pending.call.arguments);
+  const encoded = (sealedCall ?? pending.call).arguments;
+  const args = JSON.parse(encoded);
   if (pending.handler === "mcp_call") {
     const checked = checkClientRead(tool, args, { ...context, allowReadMediaProbe: pending.mediaProbe === true });
     if (checked.refusal || checked.image !== pending.image
@@ -82,10 +90,10 @@ function deliverySemanticKey(context, pending, { tool, kind, mediaMode }) {
     // 候选已由 dispatch / canDeliver 唯一选定。重新匹配会丢掉未使用可选字段的投影。
     if (pending.image !== (kind === "image") || Boolean(pending.mediaProbe) !== (mediaMode === "probe")) return null;
   }
-  const parameters = argumentContract(tool.parameters ?? tool.inputSchema ?? {}, args);
+  const parameters = argumentContract(tool.parameters ?? tool.inputSchema ?? {}, args, Boolean(sealedCall));
   if (!parameters) return null;
   return {
-    name: tool.name, kind, image: pending.image, arguments: pending.call.arguments, parameters,
+    name: tool.name, kind, image: pending.image, arguments: encoded, parameters,
     powerShell: (kind === "run" || pending.readFallback) && isPowerShellTool(tool),
     choice: forced ? { forced } : context.toolChoice ?? "auto", parallel: context.parallel !== false,
     clientRoot: context.clientRoot,
@@ -93,15 +101,16 @@ function deliverySemanticKey(context, pending, { tool, kind, mediaMode }) {
   };
 }
 
-function canDeliver(context, pending) {
+function canDeliver(context, pending, sealedCall = pending.call) {
   const original = pending.deliveryKey;
   if (!original || pending.callId !== pending.call.id || pending.call.arguments !== original.arguments
+    || sealedCall.id !== pending.callId || sealedCall.name !== original.name
     || pending.clientRoot !== context.clientRoot) return false;
   const tools = context.clientTools;
   const matches = tools.filter(tool => tool.name === original.name);
   if (matches.length !== 1) return false;
   // 代理按原请求名解析（可能经过规范化），普通调用重走原 handler 的候选选择。
-  // 匹配结果只作核对，真正交付的始终是入队时构造的调用。
+  // 匹配结果只作核对。仅允许本轮封存调整入队实参，不按新声明重新编码。
   let mapped = pending.proxyTarget
     ? { tool: namedClientTool(tools, pending.proxyTarget), kind: "proxy" }
     : matchClientTool(pending.handler, pending.params, tools, {
@@ -120,7 +129,8 @@ function canDeliver(context, pending) {
     const selected = matchClientTool(pending.handler, pending.params, tools.map(tool => tool === target ? projected : tool));
     if (selected?.tool === projected) mapped = { tool: target, kind: selected.kind };
   }
-  return mapped && isDeepStrictEqual(original, deliverySemanticKey(context, pending, mapped));
+  return mapped && isDeepStrictEqual({ ...original, arguments: sealedCall.arguments },
+    deliverySemanticKey(context, pending, mapped, sealedCall));
 }
 
 // 仅用于执行层拒绝消息。只展示当前声明的简短名称，避免回显描述、参数或多行文本。
@@ -607,7 +617,7 @@ export class ToolBridgeHub {
     const queued = context.pendingEvents.splice(0).flatMap(event => event.type === "held_tool" ? event.calls : []);
     return queued.filter(call => context.pending.has(call.id)).concat(calls);
   }
-  callsForDelivery(jamId, calls) {
+  callsForDelivery(jamId, calls, seal = this.sessionOf(jamId)?.sealHeldCalls) {
     const context = this.contexts.get(jamId);
     if (!context || !Array.isArray(calls))
       return [];
@@ -618,13 +628,19 @@ export class ToolBridgeHub {
       const pending = context.pending.get(call?.id);
       if (!pending)
         continue;
-      if (!canDeliver(context, pending)) {
+      // 不接受事件携带的替换参数，只封存原桥入队的调用。
+      const sealed = seal ? seal([pending.call])[0] : pending.call;
+      if (!canDeliver(context, pending, sealed)) {
         const message = context.readMediaCapability?.state === "withdrawn" && (pending.image || pending.mediaProbe)
           ? "客户端 Read 图片能力声明已撤回，本次图片调用未交付。请检查当前可用工具。"
           : "客户端工具声明、工作目录或调用限制已变化，本次调用未交付。请检查当前可用工具。";
         this.finish(pending, failureResult(message),
           { reason: "declaration_changed" });
         continue;
+      }
+      if (sealed.arguments !== pending.call.arguments) {
+        pending.call = sealed;
+        pending.deliveryKey = { ...pending.deliveryKey, arguments: sealed.arguments };
       }
       ready.push(pending.call);
     }
@@ -837,13 +853,11 @@ export class ToolBridgeHub {
       this.finish(pending, shapeImageResult(pending.originalPath, result), { reason: "client_result" });
       return true;
     }
-    const exitCode = Number(result?.exitCode);
-    const explicitError = result?.isError === true
-      || Number.isInteger(exitCode) && exitCode !== 0;
+    const explicitError = toolErrorStatus(result);
     const content = (pending.mediaProbe && Array.isArray(result?.content) ? textOfContent(result.content) : result?.content)
       ?? (explicitError ? result?.stderr ?? result?.stdout : result?.stdout)
       ?? "";
-    const isError = inferToolError(content, explicitError);
+    const isError = explicitError ?? inferToolError(content);
     if (pending.mediaProbe && !isError) {
       const image = probeImageOf(result);
       if (image) {

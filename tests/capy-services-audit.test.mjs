@@ -6,7 +6,7 @@ import os from "node:os"
 import path from "node:path"
 import { AttachmentUploads, collectAttachments } from "../src/capy/application/attachments.mjs"
 import { CatalogUseCase } from "../src/capy/application/catalog.mjs"
-import { AppFreeModelCache, extractRoutingFreeIds, mergeFreeModelSources } from "../src/capy/application/app-free-models.mjs"
+import { AppFreeModelCache, appModelRefresh, extractRoutingFreeIds, mergeFreeModelSources } from "../src/capy/application/app-free-models.mjs"
 import { buildUsage } from "../src/capy/application/usage.mjs"
 import { LoginUseCase } from "../src/capy/application/login.mjs"
 import { PromptToolBridge, parseToolCalls } from "../src/capy/application/tools.mjs"
@@ -180,6 +180,41 @@ test("AppFreeModelCache 过期后失败、空表、部分结果保留旧条目�
   assert.deepEqual(await cache.load("other", async () => []), [])
   assert.deepEqual(await cache.load("a", async () => [{ id: "demo/only" }]), [{ id: "demo/only" }])
   assert.deepEqual(await cache.load("a", async () => []), [{ id: "demo/only" }])
+})
+
+test("App 部分刷新仅移除明确排除的旧模型，随后断网也不复活或续期", async () => {
+  let now = 0
+  const cache = new AppFreeModelCache({ ttlMs: 10, now: () => now })
+  const previous = ["gone", "byok", "external", "missing"].map(id => ({ id, free: true }))
+  await cache.load("a", async () => previous)
+  now += 10
+  const offline = { status: "rejected", reason: new Error("offline") }
+  const refresh = items => cache.loadResult("a", async () =>
+    appModelRefresh(items ? { status: "fulfilled", value: { items } } : offline, offline))
+  assert.deepEqual((await refresh()).staleModels, previous)
+  const partial = await refresh([
+    { id: " gone ", unavailable: true }, { id: "byok", byok: true }, { id: "external", auth: "other" },
+  ])
+  assert.deepEqual(partial.staleModels, [previous[3]])
+  assert.deepEqual((await refresh()).models, [previous[3]])
+  assert.deepEqual(await cache.load("a", async () => previous), previous)
+})
+
+test("App 排除最后一个旧模型时 routing 同名广告不能补回，断网后可立即刷新", async () => {
+  let now = 0
+  const cache = new AppFreeModelCache({ ttlMs: 10, now: () => now })
+  const id = "demo-ads"
+  const saved = await cache.loadResult("a", async () => ({ complete: true, models: [{ id, free: true }] }))
+  now += 10
+  const refresh = await cache.loadResult("a", async () => appModelRefresh(
+    { status: "fulfilled", value: [{ id, unavailable: "region" }] },
+    { status: "fulfilled", value: { credentials: [{ ticks: [{ models: [{ entryId: id }] }] }] } },
+  ))
+  assert.equal(refresh.complete, false)
+  assert.deepEqual(refresh.models, [])
+  assert.deepEqual(saved.models, [{ id, free: true }])
+  await assert.rejects(cache.load("a", async () => { throw new Error("offline") }), /offline/)
+  assert.deepEqual(await cache.load("a", async () => [{ id, free: false }]), [{ id, free: false }])
 })
 
 test("公共目录经真实适配器过滤坏项后仍标为部分结果，空表和部分结果均可立即重试", async () => {

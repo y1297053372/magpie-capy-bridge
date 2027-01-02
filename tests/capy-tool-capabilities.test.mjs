@@ -75,6 +75,38 @@ test("路径签名不能混用读写、图片、删除、未知必填参数和�
   assert.equal(matchClientTool("grep", {}, [tool("theta", { pattern: str })]), null);
 });
 
+test("覆盖写不能借名称、描述或纯签名选中追加工具，仍允许显式 MCP 追加", () => {
+  const args = { path: "notes", content: "line" };
+  const write = tool("write_file", { path: str, content: str });
+  for (const candidate of [
+    tool("append_file", { path: str, content: str }),
+    tool("appendFile", { filePath: str, text: str }),
+    { ...tool("alpha", { path: str, content: str }), description: "Append content to file" },
+  ]) {
+    for (const handler of ["write", "file_write"]) {
+      assert.equal(matchClientTool(handler, args, [candidate]), null);
+      assert.equal(matchClientTool(handler, args, [candidate, write]).tool, write);
+    }
+    assert.equal(matchClientTool("mcp_call", { name: candidate.name }, [candidate]).tool, candidate);
+  }
+});
+
+test("起止行采用一基闭区间，数量字段仍传原分页大小", () => {
+  const range = tool("read_file", { path: str, from: int, to: int });
+  const args = { path: "notes", offset: 20, limit: 5 };
+  for (const handler of ["read", "file_read"]) {
+    assert.deepEqual(argsOf(buildClientCall(handler, args, range)), { path: "notes", from: 20, to: 24 });
+    assert.deepEqual(argsOf(buildClientCall(handler, { path: "notes", limit: 1 }, range)),
+      { path: "notes", from: 1, to: 1 });
+    assert.equal(argsOf(buildClientCall(handler, { ...args, limit: 20000 }, range)).to, 10019);
+    assert.ok(buildClientCall(handler, { ...args, offset: Number.MAX_SAFE_INTEGER }, range).error);
+    for (const key of ["limit", "count", "numLines"]) {
+      const page = tool("read", { path: str, offset: int, [key]: int });
+      assert.deepEqual(argsOf(buildClientCall(handler, args, page)), { path: "notes", offset: 20, [key]: 5 });
+    }
+  }
+});
+
 test("纯签名推断核对可选字段类型，不能给不兼容的工具发送错误参数", () => {
   const mismatches = [
     ["shell", { command: str, description: int }],

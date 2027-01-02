@@ -12,6 +12,7 @@ import {
 import { ToolBridgeHub } from "../src/capy/application/tool-bridge.mjs";
 import { decideTurn } from "../src/capy/application/turn-decision.mjs";
 import { declaredHistory } from "../src/capy/application/turn-history.mjs";
+import { classifyMessage } from "../src/capy/application/turn-projection.mjs";
 import { PROMPT_CHAR_LIMIT, textOfContent } from "../src/capy/domain/chat.mjs";
 import { CapyError } from "../src/capy/domain/errors.mjs";
 
@@ -101,6 +102,37 @@ function plan(messages, { sent = original, patch, mode, canReconcile = true, ...
     compactionSwitchMode: mode, ...extra,
   });
 }
+
+test("auto 识别客户端提示后的 Claude 摘要，仍须独立新问题且不改变普通消息分类", () => {
+  const head = user("client notice\n" + claude);
+  assert.equal(classifyMessage(head), "core");
+  for (const middle of [[ack], [], [update]]) {
+    const messages = [developer, head, ...middle, question];
+    const decision = plan(messages, { mode: "auto" });
+    assert.equal(decision.action, "compact_switch");
+    assert.equal(decision.kind, "compacted");
+    assert.notEqual(plan(messages, { mode: "off" }).action, "compact_switch");
+  }
+  assert.equal(plan([head, update], { mode: "auto" }).reason, "compaction_tail");
+  for (const text of ["请解释 " + codex, "edit <summary> in the sample", "x".repeat(400) + claude]) {
+    assert.equal(classifyMessage(user(text)), "core");
+    assert.notEqual(plan([user(text), ack, question], { mode: "auto" }).action, "compact_switch");
+  }
+});
+
+test("auto 保留显式压缩来源，其他来源、署名、工具引用和附件不能凭引导句切换", () => {
+  const checkpoint = { ...user("已压缩的旧会话"), source: { kind: "compact-checkpoint" } };
+  assert.equal(plan([checkpoint, ack, question], { mode: "auto" }).action, "compact_switch");
+  for (const head of [
+    { ...user(claude), source: { kind: "runtime-context" } },
+    { ...user(claude), name: "worker" },
+    { ...user(claude), tool_call_id: "a" },
+    user([{ type: "text", text: claude, attachmentDigest: "document" }]),
+  ]) {
+    assert.equal(isCompactionSummaryMessage(head), false);
+    assert.notEqual(plan([head, ack, question], { mode: "auto" }).action, "compact_switch");
+  }
+});
 
 test("压缩仅适用于同域、可对账、首条被替换的显式全历史", () => {
   const { invalid, ...decision } = plan([developer, summary, question]);

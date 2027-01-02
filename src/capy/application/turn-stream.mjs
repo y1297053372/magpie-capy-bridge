@@ -614,12 +614,13 @@ function outputError(ctx, error) {
   return error;
 }
 
-async function* finishRealtime(ctx, event) {
+// 实时流和公开流共用正文终态校验，校验通过后才能提交响应引用。
+async function* finishTextReply(ctx, event) {
   const { nativeTools, emittedText, transition, run, turn, bridge, finalizeThread } = ctx;
   const { toolChoiceRequired, toolChoiceMiss, responseDirective } = ctx.track;
   if (transition?.kind === "rotated" && !emittedText)
     throw new CapyError("upstream_unavailable", "轮换时未收到最终答复，已保留原会话");
-  if (nativeTools.count && !emittedText) {
+  if (nativeTools?.count && !emittedText) {
     yield await failureEvent(ctx, new CapyError("upstream_unavailable", "收到了 Capy 内置工具通知，但没有返回客户端工具调用或正文"));
     return;
   }
@@ -801,7 +802,7 @@ async function* consumeRealtime(ctx, events) {
           return;
         }
         if (!emitted) break;
-        yield* finishRealtime(ctx, event);
+        yield* finishTextReply(ctx, event);
         return;
       }
       if (event.type === "failed") {
@@ -849,7 +850,7 @@ async function* consumeRealtime(ctx, events) {
 }
 
 async function* consumePublic(ctx) {
-  const { options, session, withJwt, chat, run, thread, turn, finalizeThread, bridge } = ctx;
+  const { options, session, withJwt, chat, run, thread } = ctx;
   if (ctx.reuse.reused) {
     yield { type: "error", error: new CapyError("upstream_unavailable", "复用线程需要实时流") };
     return;
@@ -859,23 +860,22 @@ async function* consumePublic(ctx) {
   for await (const frame of readWithKeepalive(ctx, frames)) {
     for (const event of normalizer.push(frame))
       yield event;
-    if (normalizer.completed)
+    if (normalizer.hasError || normalizer.completed)
       break;
   }
-  if (!normalizer.text && !normalizer.hasError) {
+  ctx.replyText = normalizer.text;
+  ctx.emittedText = Boolean(ctx.replyText.trim());
+  if (!ctx.emittedText && !normalizer.hasError) {
     const failure = await chat.jamFailure(withJwt, session.orgId, thread.id, run.signal, session.clientId);
     if (failure) {
       yield { type: "error", error: failure };
       return;
     }
   }
-  const finishEvents = normalizer.finish();
-  ctx.replyText = normalizer.text ?? "";
-  for (const event of finishEvents) {
+  for (const event of normalizer.finish()) {
     if (event.type === "done") {
-      turn.completedNormally = true;
-      bridge.finishBridge();
-      finalizeThread();
+      yield* finishTextReply(ctx, event);
+      return;
     }
     yield event;
   }

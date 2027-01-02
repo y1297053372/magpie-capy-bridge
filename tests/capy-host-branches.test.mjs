@@ -183,6 +183,49 @@ test("明确的上轮或逐条原样截断仍拒绝，死桥仅允许无工具�
   });
 });
 
+test("旧快照缺少 firstPrompt 时仅凭相符的 first 和 coreFirst 判定不同首问", () => fixture(f => {
+  const runtime = n => ({ ...user("runtime " + n), source: { kind: "runtime-context" } });
+  const prompt = user("原问题");
+  const sent = [runtime(1), prompt, answer, user("后续问题")];
+  f.seed(sent, false, silentPatch(sent, { firstPrompt: false }));
+  const original = f.registry().get(scope);
+  assert.equal(original.sentHistory.firstPrompt, undefined);
+  assert.notEqual(original.sentHistory.first, original.sentHistory.coreFirst);
+
+  function decide(entry, question) {
+    const messages = [runtime(2), question];
+    const digests = messageDigestsOf(messages);
+    const history = declaredHistory(messages, digests, true);
+    return decideTurn(entry, { messages, digests, history, sameScope: true });
+  }
+  assert.equal(decide(original, prompt).action, "resume_interrupted");
+  const fresh = user("新问题");
+  assert.equal(decide(original, fresh).action, "resume_interrupted");
+
+  const plain = silentPatch(sent.slice(1), { firstPrompt: false });
+  assert.equal(plain.sentHistory.first, plain.sentHistory.coreFirst);
+  const branch = decide(plain, fresh);
+  assert.equal(branch.kind, "fresh_branch");
+  assert.equal(branch.distinctPrompt, true);
+  delete plain.sentHistory.coreFirst;
+  assert.equal(decide(plain, fresh).action, "resume_interrupted");
+}));
+
+test("首问摘要只取开头的真实用户块，裸 UU 仍走对账", () => {
+  const prompts = [user("插件正文"), user("真实首问")];
+  const sent = [...prompts, answer, user("后续问题")];
+  const entry = silentPatch(sent);
+  assert.equal(entry.sentHistory.firstPrompt, hashMessages(prompts));
+  assert.equal(declaredHistory(prompts, messageDigestsOf(prompts), true).firstTurn, false);
+  for (const messages of [[context, ...prompts], [prompts[0], clock(2), prompts[1]], [...prompts, memory("new")]]) {
+    const digests = messageDigestsOf(messages);
+    const history = declaredHistory(messages, digests, true);
+    assert.equal(history.firstTurn, true);
+    assert.equal(sentHistoryOf(messages, digests).firstPrompt, entry.sentHistory.firstPrompt);
+    assert.equal(history.isDistinctOpening(entry), false);
+  }
+});
+
 for (const withFirstPrompt of [false, true]) {
   test(`静默 interrupted ${withFirstPrompt ? "保留" : "缺少"} firstPrompt 时仅允许不同真实首问另开分支`, () => fixture(async f => {
     f.seed(long, false, silentPatch(long, { firstPrompt: withFirstPrompt }));

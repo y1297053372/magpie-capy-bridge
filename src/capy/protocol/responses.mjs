@@ -149,12 +149,13 @@ function convertTools(tools) {
     const name = typeof fn.name === "string" ? fn.name.trim() : "";
     if (!name)
       continue;
+    const parameters = fn.parameters ?? fn.inputSchema;
     out.push({
       type: "function",
       function: {
         name,
         ...typeof fn.description === "string" ? { description: fn.description } : {},
-        ...fn.parameters === undefined ? {} : { parameters: fn.parameters },
+        ...parameters === undefined ? {} : { parameters },
       },
     });
   }

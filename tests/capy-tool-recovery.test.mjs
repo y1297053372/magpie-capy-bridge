@@ -1,11 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  canResumeOffer, hasCompleteToolHistory, insertedClockIndex, interruptedInput, interruptedQuestions, latestToolReturn,
-  matchesSettledBatch, recoverStaleHeldTool, recoveryInput, recoveryQuestions, rememberOffer,
+  canResumeOffer, hasCompleteToolHistory, insertedClockIndex, interruptedInput, interruptedQuestions,
+  isHistoryImageEcho, latestToolReturn, matchesSettledBatch, recoverStaleHeldTool, recoveryInput, recoveryQuestions, rememberOffer,
   repeatedToolReturn, settledHistory, standaloneClock, stripHeldToolBatch, subscriptionFailureReason,
   verifyRecoveryRoot, verifyToolReturn,
 } from "../src/capy/application/tool-recovery.mjs";
+import { isUserPrompt } from "../src/capy/application/turn-projection.mjs";
 import {
   hashDigests, messageDigestsOf, replyDigest, sentHistoryOf,
 } from "../src/capy/application/conversation.mjs";
@@ -96,6 +97,25 @@ test("并行回声跨系统、时钟和分离结果整组剥离，保留独立�
   assert.equal(stripHeldToolBatch(m, single, { allowAbsent: true }), null);
   assert.deepEqual(stripHeldToolBatch([calls("x"), result("x"), marker], single, { allowAbsent: true }),
     { messages: [calls("x"), result("x")], count: 0 });
+});
+
+test("剥离旧工具批次保留图片标记后的真实追问，仍过滤纯标记和图片回声", () => {
+  const point = { batchHash: hashDigests(["a"]), count: 1 };
+  const previous = result("a");
+  const question = { type: "input_text", text: "这一步为什么失败？" };
+  const omitted = { type: "text", text: "[image omitted to fit request image limits; budget]" };
+  for (const text of ["Attached media from tool result:", "[From the result of read (tool call a):]"]) {
+    const marker = { type: "text", text };
+    for (const parts of [[marker], [marker, image.content[1]], [marker, omitted]]) {
+      const echo = user(parts);
+      const mixed = user([...parts, question]);
+      assert.equal(isHistoryImageEcho(echo, previous), true);
+      assert.equal(isUserPrompt(mixed), true);
+      assert.equal(isHistoryImageEcho(mixed, previous), false);
+      const stripped = stripHeldToolBatch([calls("a"), previous, echo, mixed], point);
+      assert.deepEqual(stripped.messages, [mixed]);
+    }
+  }
 });
 
 test("latestToolReturn 区分纯历史重放、正常追问和无调用回声的增量", () => {

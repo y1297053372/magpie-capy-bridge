@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { toolWaitText } from "../domain/errors.mjs";
-import { patchPaths } from "./tool-mapping.mjs";
+import { patchPaths, patchTextOf } from "./tool-mapping.mjs";
 
 function sha256Of(text) {
   return createHash("sha256").update(String(text ?? ""), "utf8").digest("hex");
@@ -35,6 +35,13 @@ export function inferToolError(content, explicit) {
   if (/\[exit code: [1-9]\d*\]\s*$/u.test(text))
     return true;
   return /^(?:[A-Za-z]*Error):\s/u.test(text.trimStart());
+}
+
+// 结构化退出码与错误标志优先，只有未声明状态时才根据工具正文推断。
+export function toolErrorStatus(result) {
+  const exitCode = Number(result?.exitCode);
+  if (Number.isInteger(exitCode) && exitCode !== 0) return true;
+  if (typeof result?.isError === "boolean") return result.isError;
 }
 
 export const DEFAULT_MCP_RESULT_MAX_CHARS = 120_000;
@@ -75,7 +82,7 @@ export function shapeImageResult(originalPath, result) {
   const img = Array.isArray(result?.images)
     ? result.images.find((item) => item && typeof item.data === "string" && item.data.trim().length > 0)
     : undefined;
-  if (!img || inferToolError(result?.content, result?.isError))
+  if (!img || (toolErrorStatus(result) ?? inferToolError(result?.content)))
     return failureResult(String(result?.content ?? "") || "读取图片失败");
 
   const mediaType = typeof img.mediaType === "string" && img.mediaType ? img.mediaType : "image/png";
@@ -146,7 +153,7 @@ export function shapeClientResult(handler, params, content, isError = false, max
   if (handler === "apply_patch") {
     if (error)
       return failureResult(text || "补丁应用失败");
-    const paths = patchPaths(args.patchText ?? args.patch ?? "");
+    const paths = patchPaths(patchTextOf(args));
     return {
       kind: "apply_patch",
       added: paths.added,
@@ -161,9 +168,10 @@ export function shapeClientResult(handler, params, content, isError = false, max
       return { kind: "missing", isError: false };
     return {
       kind: "read",
-      path: String(args.path ?? ""),
+      path: String(args.path ?? args.file_path ?? args.filePath ?? ""),
       content: { text },
-      sha: sha256Of(text),
+      // Shell 只回传分页文本，即使没有指定 limit 也无法确认已读到文件末尾。
+      ...shellFallback ? {} : { sha: sha256Of(text) },
       isError: error
     };
   }

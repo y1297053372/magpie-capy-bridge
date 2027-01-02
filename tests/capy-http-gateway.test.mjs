@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
@@ -8,6 +9,10 @@ import {
   decodeHeaderPath, existingMessageRoot, extractClientCapabilities, extractDshWorkDir, isExistingDirectory, passthroughStream,
   readBodyText, readJsonBody, requestHeader,
 } from "../src/capy/adapters/host/http-gateway.mjs"
+import { FileConversationStore } from "../src/capy/adapters/capy/conversation-store.mjs"
+import { ChatUseCase } from "../src/capy/application/chat.mjs"
+import { ConversationRegistry, replyDigest } from "../src/capy/application/conversation.mjs"
+import { ToolBridgeHub } from "../src/capy/application/tool-bridge.mjs"
 import { CapyError } from "../src/capy/domain/errors.mjs"
 import { HISTORY_TRUNCATION_PREFIX } from "../src/capy/application/tool-sniff.mjs"
 import { parseClientTools, readMediaDeclaration } from "../src/capy/application/tool-mapping.mjs"
@@ -632,6 +637,41 @@ test("能力头不从无关字段、损坏 JSON 或不完整值中推断剥离�
   } }), { co_author_guard: { can_parse: false } })
 })
 
+// 仅模拟 Capy 设备和两条上游流。真实回合、注册表、网关及两套编码器共用同一次投递。
+function publicFallback(frames, { disconnect = false, store } = {}) {
+  const conversations = new ConversationRegistry({ store })
+  const log = []
+  const app = {
+    sessionJwt: async () => randomUUID(),
+    async createJam(_, org, input) {
+      log.push("create")
+      return { id: input.jamId, primaryMachine: { kind: "device" }, ask: null }
+    },
+    getJam: async () => ({ status: "idle" }),
+    interruptJam: async () => {},
+    getContextUsage: async () => undefined,
+  }
+  const chat = new ChatUseCase({
+    app, conversations, ids: { ulid: randomUUID, uuid: randomUUID }, clock: Date,
+    device: { ensure: async () => ({ id: "demo" }) },
+    toolBridge: new ToolBridgeHub(), toolsEnabled: true, nativeBridgePrimary: true,
+    realtime: { async *stream() {
+      log.push("realtime")
+      if (disconnect) throw new Error("offline")
+      yield done
+    } },
+    publicApi: { async *streamThread() {
+      log.push("public")
+      yield* frames
+      yield { event: "run", data: JSON.stringify({ phase: "end" }) }
+    } },
+  })
+  return { fetch: gateway({ app, chat, conversations }), conversations, log }
+}
+
+const assistantFrame = text => ({ event: "assistant", data: JSON.stringify({ callId: "c1", text }) })
+const droppedFrame = { event: "turn", data: JSON.stringify({ phase: "end", outcome: "dropped" }) }
+
 for (const responses of [false, true]) {
   const route = responses ? responseUrl : url
   const protocol = responses ? "Responses" : "Chat"
@@ -653,6 +693,71 @@ for (const responses of [false, true]) {
   }
 
   for (const stream of [false, true]) {
+    const mode = protocol + (stream ? " SSE" : " JSON")
+    const request = extra => ({ ...post({ ...body, stream, ...extra }), headers: { "x-capy-session": "public" } })
+
+    test(mode + " 公开流短帧不回退前缀，交付正文和落盘摘要一致", async t => {
+      const dir = mkdtempSync(path.join(tmpdir(), "capy-public-"))
+      t.after(() => rmSync(dir, { recursive: true, force: true }))
+      const store = new FileConversationStore({ dir })
+      const { fetch, log } = publicFallback([
+        ...["你", "你好", "你"].map(assistantFrame),
+        { event: "transcript", data: JSON.stringify({ source: "assistant", callId: "c1", text: "你好！" }) },
+      ], { store })
+      const raw = await (await fetch(route, request())).text()
+      assert.deepEqual(log, ["create", "realtime", "public"])
+      const { content } = readOutput(raw, stream)
+      assert.equal(content, "你好！")
+      if (responses && stream) {
+        const pieces = raw.split("\n").filter(line => line.startsWith("data: {"))
+          .map(line => JSON.parse(line.slice(6))).filter(event => event.type === "response.output_text.delta")
+        assert.equal(pieces.map(event => event.delta).join(""), content)
+      }
+      const [saved] = store.loadAll()
+      assert.equal(saved.entries[0].replyHash, replyDigest({ role: "assistant", content }))
+      assert.equal(saved.responses.length, responses ? 1 : 0)
+    })
+
+    for (const [label, frames, required, disconnect] of [
+      ["实时流空结束后强制工具", [assistantFrame("正文")], true, false],
+      ["实时流首帧前断开后强制工具", [assistantFrame("正文")], true, true],
+      ["空结束", []],
+      ["纯空白", [assistantFrame("  ")]],
+      ["正文被丢弃", [assistantFrame("旧答"), droppedFrame]],
+      ["丢弃后另有正文", [assistantFrame("旧答"), droppedFrame, assistantFrame("后答")]],
+    ]) {
+      test(mode + " 公开流" + label + "不提交成功引用", async () => {
+        const { fetch, conversations, log } = publicFallback(frames, { disconnect })
+        const fn = { name: "lookup", parameters: { type: "object" } }
+        const tools = [responses ? { type: "function", ...fn } : { type: "function", function: fn }]
+        const reply = await fetch(route, request(required ? { tools, tool_choice: "required" } : {}))
+        const raw = await reply.text()
+        assert.deepEqual(log, ["create", "realtime", "public"])
+        assert.match(raw, required ? /tool_choice=required/ : /未收到最终答复/)
+        if (stream) assert.match(raw, responses ? /event: response\.failed/ : /"error":/)
+        else assert.ok(JSON.parse(raw).error)
+        assert.doesNotMatch(raw, /response\.completed|"finish_reason":"stop"|后答/)
+        // SSE 关闭下游后才会 return 上游生成器，等错误收尾再核对注册表。
+        await new Promise(resolve => setImmediate(resolve))
+        assert.equal(conversations.responses.size, 0)
+        const [entry] = conversations.entries.values()
+        assert.equal(entry.needsProbe, true)
+        assert.equal(entry.busy, false)
+      })
+    }
+
+    test(mode + " 地区拒绝前或分片间的心跳透传，不放出拒绝正文", async () => {
+      const refusal = "The free version of this model, supported by ads, is available only in these countries"
+      const heartbeat = { type: "keepalive" }
+      for (const events of [[heartbeat, delta(refusal)], [delta(refusal.slice(0, 20)), heartbeat, delta(refusal.slice(20))]]) {
+        const fetch = gateway({ chat: { stream: () => eventsOf(...events, done) } })
+        const raw = await (await fetch(route, request())).text()
+        assert.match(raw, /region_unsupported/)
+        assert.doesNotMatch(raw, /The free version|response\.completed|"finish_reason":"stop"/)
+        if (stream) assert.match(raw, /: keepalive\n\n/)
+      }
+    })
+
     test(`${protocol} ${stream ? "SSE" : "JSON"} 裁剪后空流、快速失败和无效工具都不先发提示`, async () => {
       const error = { type: "error", error: new CapyError("upstream_unavailable", "fixture") }
       for (const events of [[], [done], [error], [{ type: "reasoning", text: "r" }, { type: "keepalive" }, delta("  "), done],

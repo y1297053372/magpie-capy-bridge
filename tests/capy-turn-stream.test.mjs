@@ -280,6 +280,48 @@ for (const source of ["未配置实时通道", "首帧前异常", "空 done"]) {
   });
 }
 
+test("未启用实时通道时公开流纯空白先查线程错误，无详情才报缺少正文", async () => {
+  for (const failure of [null, new CapyError("insufficient_quota", "quota")]) {
+    const { stream, ctx, entry, log } = fixture([], { realtime: false });
+    ctx.options.publicApi.streamThread = async function* () {
+      yield { event: "assistant", data: JSON.stringify({ callId: "piece", text: "  " }) };
+      yield { event: "done" };
+    };
+    ctx.chat.jamFailure = async () => { log.push("probe"); return failure; };
+    const output = await Array.fromAsync(stream);
+    assert.equal(output.at(-1).type, "error");
+    if (failure) assert.equal(output.at(-1).error, failure);
+    else assert.match(output.at(-1).error.message, /未收到最终答复/u);
+    assert.equal(output.some(event => event.type === "done"), false);
+    assert.equal(ctx.turn.completedNormally, false);
+    assert.equal(entry.needsProbe, true);
+    assert.deepEqual(log, failure
+      ? ["create", "probe", "interrupt", "commit", "unlock"]
+      : ["create", "probe", "commit", "unlock"]);
+  }
+});
+
+test("公开流正文被丢弃后忽略改答，保留上游错误并立即关闭订阅", async () => {
+  const { stream, ctx, entry, log } = fixture([done]);
+  ctx.options.publicApi.streamThread = async function* () {
+    try {
+      yield { event: "assistant", data: JSON.stringify({ callId: "piece", text: "旧答" }) };
+      yield { event: "turn", data: JSON.stringify({ phase: "end", outcome: "dropped" }) };
+      yield { event: "transcript", data: JSON.stringify({ source: "assistant", text: "新答" }) };
+      yield { event: "error", data: JSON.stringify({ code: "unauthorized", message: "expired" }) };
+      throw new Error("不应在终态错误后继续读取");
+    } finally {
+      log.push("closed");
+    }
+  };
+  const output = await Array.fromAsync(stream);
+  assert.deepEqual(output.map(event => event.type), ["delta", "error"]);
+  assert.equal(output[0].text, "旧答");
+  assert.equal(output[1].error.kind, "session_expired");
+  assert.equal(entry.needsProbe, true);
+  assert.deepEqual(log, ["create", "closed", "interrupt", "commit", "unlock"]);
+});
+
 test("复用线程无首帧时只报错，不走公开流", async () => {
   const { stream, log } = fixture([], { reused: true });
   const result = await Array.fromAsync(stream);

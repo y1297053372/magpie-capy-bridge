@@ -10,6 +10,7 @@ import {
   encodeResponsesCompletion, encodeResponsesStream, encodeResponsesToolStream, parseResponsesRequest,
 } from "../src/capy/protocol/responses.mjs";
 import { decodeSseStream, SseParser } from "../src/capy/protocol/sse.mjs";
+import { buildTurnInput } from "../src/capy/application/turn-projection.mjs";
 
 const meta = { model: "m", id: "audit", created: 1 };
 const call = { id: "c1", name: "read", arguments: "{}" };
@@ -18,6 +19,23 @@ const chat = messages => parseChatRequest({ model: "m", messages }).messages;
 const responses = (input, instructions) => parseResponsesRequest({ model: "m", input, instructions }).messages;
 const invalid = error => error instanceof CapyError && error.kind === "invalid_request";
 const invalid400 = error => invalid(error) && error.status === 400;
+
+test("Chat 和 Responses 文本块别名产生一致的提醒、真实提问与工具关系", () => {
+  for (const type of ["text", "input_text", "output_text"]) {
+    const content = text => [{ type, text }];
+    const messages = [
+      { role: "user", content: content("job_list") },
+      { role: "user", content: content("请解释 job_list") },
+      { role: "assistant", content: content("answer") },
+      { role: "tool", tool_call_id: "call", content: content("result") },
+    ];
+    const left = chat(messages), right = responses(messages);
+    assert.deepEqual(left, right);
+    assert.ok(left.every(m => m.content[0].type === "text"));
+    assert.deepEqual(buildTurnInput(left).map(f => f.intent), ["context", "instruction", "reply", "tool"]);
+    assert.equal(buildTurnInput(left)[0].contextKind, "background");
+  }
+});
 
 for (const [name, parse] of [["Chat", chat], ["Responses", responses]]) {
   test(name + " 拒绝畸形消息与 content，不静默丢掉部分输入", () => {

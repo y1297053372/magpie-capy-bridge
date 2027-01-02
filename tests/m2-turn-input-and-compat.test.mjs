@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { parseRequestSessionIdentity } from "../src/capy/adapters/compat/client-identity.mjs";
+import { extractClientWorkDirFromMessages, parseRequestSessionIdentity } from "../src/capy/adapters/compat/client-identity.mjs";
 import {
   classifySyntheticToolResult, isBackgroundNoticeMessage, isCompactionSummaryHead,
 } from "../src/capy/adapters/compat/client-messages.mjs";
@@ -13,13 +15,101 @@ import { buildTurnInput, isPassiveUser, promptMessages } from "../src/capy/appli
 import { latestToolReturn } from "../src/capy/application/tool-recovery.mjs";
 import { namedImageReturn } from "./fixtures/multimodal-read.mjs";
 import { decideTurn, hasPassiveOnlyTail } from "../src/capy/application/turn-decision.mjs";
-import { createGatewayFetch } from "../src/capy/adapters/host/http-gateway.mjs";
+import { clientWorkDirOf, createGatewayFetch } from "../src/capy/adapters/host/http-gateway.mjs";
 import { parseChatRequest } from "../src/capy/protocol/openai.mjs";
 import { parseResponsesRequest } from "../src/capy/protocol/responses.mjs";
 
 const imageUrl = "data:image/png;base64,AA==";
 const imagePart = type => ({ type, url: imageUrl });
 const marker = { type: "text", text: "Attached image(s) from tool result:" };
+
+test("目录来源仅接受独立快照，正文引用和混合输入不能覆盖有效目录头", () => {
+  const dir = dirname(fileURLToPath(import.meta.url));
+  const header = resolve(dir, "..");
+  const init = { headers: { "x-magpie-work-dir": encodeURIComponent(header) } };
+  const env = `<environment_context>\n<cwd>${dir}</cwd>\n<shell>pwsh</shell>\n</environment_context>`;
+  const dsh = "Current working directory: " + JSON.stringify(dir) + ".";
+  const reminder = body => "<system-reminder>\n" + body + "\n</system-reminder>";
+  const runtime = reminder("The following information describes your current session:\n\n" + dsh + "\n\nMCP resources updated.");
+  const user = content => ({ role: "user", content });
+  for (const content of [env, reminder(env), dsh, reminder(dsh), runtime, dsh + "\n" + env]) {
+    assert.equal(clientWorkDirOf("", init, [user(content)]), dir);
+  }
+  for (const message of [
+    user("请解释\n" + env), user(env + "\n这是示例"), user("请解释\n" + dsh), user(dsh + " 示例"),
+    user(reminder("引用路径\n" + dsh)), user(runtime + "\n请解释"),
+    user(env.replaceAll("shell", "unknown")), user(env.replace("</cwd>", "</cwd><cwd>other</cwd>")),
+    user(env.replace("pwsh", "x".repeat(4096))), user(env.replace("<cwd>", "<cwd>first</cwd><cwd>")),
+    user([{ type: "text", text: env }, imagePart("image")]),
+    { ...user(env), toolCallId: "call" }, { ...user(env), name: "named" },
+    { ...user(env), source: { kind: "memory" } }, { ...user(env), role: "tool" }, { ...user(dsh), role: "assistant" },
+  ]) {
+    assert.equal(extractClientWorkDirFromMessages([message]), "");
+    assert.equal(clientWorkDirOf("", init, [message]), header);
+  }
+  assert.equal(extractClientWorkDirFromMessages([user(dsh), user("示例\n" + env.replace(dir, header))]), dir);
+  assert.equal(extractClientWorkDirFromMessages([{ role: "developer", content: env }]), dir);
+  assert.equal(extractClientWorkDirFromMessages([{ role: "system", content: dsh }]), dir);
+});
+
+test("MCP 安装发现与生成助手共用 YAML 条目，支持乱序、注释、嵌套和实时更新", () => {
+  const home = mkdtempSync(resolve(tmpdir(), "capy-mcp-entries-"));
+  try {
+    const profile = resolve(home, "profiles", "fixture");
+    mkdirSync(profile, { recursive: true });
+    const file = resolve(profile, "cordis.patch.yml");
+    const source = [
+      '- name: "@deepseek-ai/dsh-mcp-client"',
+      '  config: { command: "before" }',
+      '  id: magpie-mcp-direct',
+      '- insert:',
+      '    - id: magpie-mcp-nested',
+      '      # comment', '      # comment', '      # comment', '      # comment',
+      '      name: "@deepseek-ai/dsh-mcp-client"',
+      '      config: { args: [one, two] }',
+      '    - config:',
+      '        - { name: "@deepseek-ai/dsh-mcp-client", id: magpie-mcp-inline, config: { enabled: true } }',
+      '    - id: magpie-mcp-unrelated',
+      '      name: "other"',
+      '      config: !!js "ignored"',
+      '    - { name: "@deepseek-ai/dsh-mcp-client", id: unrelated }',
+      '    - { name: "@deepseek-ai/dsh-mcp-client", id: magpie-mcp-direct }',
+    ].join("\n");
+    writeFileSync(file, source);
+    const run = (args, extraEnv = {}) => {
+      const result = spawnSync(process.execPath, args, {
+        cwd: home, windowsHide: true, encoding: "utf8", timeout: 15000,
+        env: { ...process.env, DSH_HOME: home, DSH_MCP_PROFILE: "fixture", ...extraEnv },
+      });
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout;
+    };
+    const isolatedEnv = {
+      PATH: dirname(process.execPath),
+      LOCALAPPDATA: resolve(home, "no-dsh-local"),
+      HOME: resolve(home, "no-dsh-home"),
+      USERPROFILE: resolve(home, "no-dsh-home"),
+      DSH_APP_DIR: "",
+    };
+    for (const extraEnv of [isolatedEnv, {}]) {
+      writeFileSync(file, source);
+      run([fileURLToPath(new URL("../scripts/setup-dsh-mcp-on-demand.mjs", import.meta.url))], extraEnv);
+      const patch = readFileSync(resolve(home, "cordis.patch.yml"), "utf8");
+      assert.deepEqual([...patch.matchAll(/^- id: (.+)$/gmu)].map(m => m[1]),
+        ["magpie-mcp-direct", "magpie-mcp-nested", "magpie-mcp-inline"]);
+      writeFileSync(file, source.replace("before", "after"));
+      const configs = run(["-e", 'const load = require("./mcp-on-demand-patch.cjs");'
+        + 'console.log(JSON.stringify(["direct","nested","inline"].map(id => load("magpie-mcp-" + id))))'], extraEnv);
+      assert.deepEqual(JSON.parse(configs), [
+        { command: "after", toolLoading: "on-demand" },
+        { args: ["one", "two"], toolLoading: "on-demand" },
+        { enabled: true, toolLoading: "on-demand" },
+      ]);
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
 
 test("F5 标准工具结果图片按 toolCallId 关联，普通附件收集跳过它们", async () => {
   const responses = parseResponsesRequest({

@@ -495,6 +495,20 @@ test("edit 和 apply_patch 报告替换和文件移动，写操作失败时不�
     assert.deepEqual(shapeClientResult(handler, {}, "denied", true), failureResult("denied"));
 });
 
+test("补丁入参和结果清单共用四种字段及其优先级", () => {
+  const target = tool("apply_patch", { input: { type: "string" } }, ["input"]);
+  const patch = "*** Update File: a\n*** Move to: b\n*** Add File: c\n*** Delete File: d";
+  const keys = ["patchText", "patch", "diff", "input"];
+  for (const [i, key] of keys.entries()) {
+    const params = Object.fromEntries(keys.slice(i).map(name => [name, name === key ? patch : "*** Add File: other"]));
+    assert.equal(callArgs(buildClientCall("apply_patch", params, target)).input, patch);
+    assert.deepEqual(shapeClientResult("apply_patch", params, "ok"), {
+      kind: "apply_patch", added: ["c"], modified: ["a"], deleted: ["d"],
+      moved: [{ from: "a", to: "b" }], isError: false,
+    });
+  }
+});
+
 test("图片按首个有效数据和媒体类型生成文件名，无数据或失败时返回错误", () => {
   const images = [null, { data: "" }, { data: "QQ==", mediaType: "image/jpeg" }, { data: "Qg==" }];
   assert.deepEqual(shapeImageResult("folder\\demo.png", { images }), {

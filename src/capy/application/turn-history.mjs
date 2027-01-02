@@ -1,9 +1,9 @@
 import {
   ambiguousHistoryChange, findPrefixMismatch, hashDigests, memoryPrefix, replyDigest, rewindPointOf,
 } from "./conversation.mjs";
-import { historyProjectionOf, validDigest, verifiedPoints } from "./history-digest.mjs";
+import { historyProjectionOf, openingPromptOf, validDigest, verifiedPoints } from "./history-digest.mjs";
 import { inspectMessage, isPassiveUser, isRuntimeMemory, isUserPrompt } from "./turn-projection.mjs";
-import { hasValidCompactionTail } from "./compaction-detect.mjs";
+import { hasValidCompactionTail, isCompactionSummaryMessage } from "./compaction-detect.mjs";
 export { isSnapshotOnly, isTurnUpdate } from "./turn-projection.mjs";
 
 const MAX_TAIL = 16;
@@ -75,9 +75,7 @@ export function declaredHistory(messages, digests, canReconcile, hasToolReturn =
     return { echo, next: count + 1 };
   }
 
-  // 识别答复后的单条追问（用于死桥回退），以及零 assistant/tool/摘要的首轮提问指纹。
-  // 首轮全 user 请求中，客户端或插件附带的独立 <system-reminder> 与额外上下文 user 块不阻断首轮判定，
-  // 所有非提醒真实 user 块合算为统一首轮指纹，确保同首轮重试仍被识别而新对话可正常建支。
+  // 识别答复后的单条追问（用于死桥回退）。
   function questionAtTail(from) {
     let question;
     for (let i = from; i < messages.length; i++) {
@@ -92,29 +90,17 @@ export function declaredHistory(messages, digests, canReconcile, hasToolReturn =
   }
 
   function openingPromptDigestOf() {
-    if (hasToolReturn || !onlyUsers) return "";
-    const prompts = [];
-    let hasContextFrame = false;
-    for (let i = 0; i < messages.length; i++) {
-      const m = messages[i];
-      if (m.toolCallId || m.toolCalls?.length) return "";
-      if (digests[i] === "system") continue;
-      const view = inspectMessage(m);
-      if (view.reminder === "compaction") return "";
-      if (m.role === "user" && ["snapshot", "turn_update", "clock_reminder"].includes(view.kind)) {
-        hasContextFrame = true;
-        continue;
-      }
-      // 摘要、图片回声或空白等非真实提问一律退出首轮判定，确保「压缩摘要 + 提问」继续走压缩切换。
-      if (!isUserPrompt(m)) return "";
-      prompts.push(digests[i]);
-      if (prompts.length > MAX_TAIL) return "";
+    if (hasToolReturn || !onlyUsers || messages.some(m => m.toolCallId || m.toolCalls?.length)) return;
+    const { digest, count, skipped } = openingPromptOf(messages, digests);
+    // 裸 UU 保留原有对账语义。多块首问须附带上下文帧才能另开分支。
+    if (!count || count > MAX_TAIL || (count > 1 && !skipped.length)) return;
+    for (const i of skipped) {
+      const view = inspectMessage(messages[i]);
+      if (view.reminder === "compaction" || !["snapshot", "turn_update", "clock_reminder"].includes(view.kind)) return;
     }
-    if (prompts.length === 1) return prompts[0];
-    // 裸 UU（无任何上下文帧）保持原有历史整理/对账语义；
-    // 携带系统提醒/运行时上下文帧的全 user 首轮中若含额外插件 user 块，合算为统一首轮指纹。
-    if (prompts.length > 1 && hasContextFrame) return hashDigests(prompts);
-    return "";
+    // 兼容摘要头在普通投影里可能仍属核心，不能因夹有上下文帧而抢先另开分支。
+    if (positions.length > 1 && isCompactionSummaryMessage(messages[positions[0]])) return;
+    return digest;
   }
 
   const onlyUsers = positions.every(i => messages[i].role === "user");
@@ -127,11 +113,12 @@ export function declaredHistory(messages, digests, canReconcile, hasToolReturn =
   }
 
   function isDistinctOpening(entry, mismatch) {
-    if (!firstTurn || hasToolReturn || !Boolean(firstQuestionDigest)
-      || previousPrefix(entry, mismatch)
-      || (messages.length === 1 && digests[0] === entry.sentHistory?.first)) return false;
-    const priorPrompt = entry.sentHistory?.firstPrompt ?? entry.sentHistory?.first;
-    return Boolean(priorPrompt) && firstQuestionDigest !== priorPrompt;
+    const prior = entry.sentHistory;
+    if (!firstTurn || !prior || previousPrefix(entry, mismatch)
+      || (messages.length === 1 && digests[0] === prior.first)) return false;
+    // 旧快照的 first 可能是运行时上下文。缺少核心首条的印证时，首问未知。
+    const priorPrompt = prior.firstPrompt ?? (prior.first === prior.coreFirst ? prior.first : undefined);
+    return validDigest(priorPrompt) && firstQuestionDigest !== priorPrompt;
   }
 
   function independentBranch(entry, restarted, mismatch) {
@@ -236,7 +223,7 @@ export function declaredHistory(messages, digests, canReconcile, hasToolReturn =
     if (!canReconcile || mode === "off" || !prior?.first || !Number.isSafeInteger(prior.count) || prior.count < 2
       || !positions.length || digests[positions[0]] === prior.first) return false;
     return mode === "always" ? positions.length <= prior.count
-      : inspectMessage(messages[positions[0]]).reminder === "compaction";
+      : isCompactionSummaryMessage(messages[positions[0]]);
   }
 
   function changed(entry, mode = "auto") {

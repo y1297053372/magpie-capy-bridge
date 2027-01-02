@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { CapyError } from "../src/capy/domain/errors.mjs";
 import { parseChatRequest } from "../src/capy/protocol/openai.mjs";
+import { parseClientTools } from "../src/capy/application/tool-mapping.mjs";
 import {
   encodeResponsesCompletion,
   encodeResponsesStream,
@@ -73,6 +74,23 @@ for (const flag of ["isError", "is_error"]) {
     assert.equal(parseChatRequest({ model: "m", messages: [{ ...tool, role: "user" }] }).messages[0].isError, undefined);
   });
 }
+
+test("Chat 与 Responses 的函数工具保留 inputSchema，非空 parameters 优先", () => {
+  const inputSchema = { type: "object", properties: { path: { type: "string" } }, required: ["path"] };
+  const standard = { type: "object", properties: {} };
+  for (const parameters of [undefined, null, standard, false]) {
+    const fn = { name: "read", inputSchema, parameters };
+    const wrapped = { type: "function", function: fn };
+    for (const request of [
+      parseChatRequest({ model: "m", messages: [{ role: "user", content: "read" }], tools: [wrapped] }),
+      parseResponsesRequest({ model: "m", input: "read", tools: [wrapped] }),
+      parseResponsesRequest({ model: "m", input: "read", tools: [{ type: "function", ...fn }] }),
+    ]) {
+      assert.deepEqual(request.tools[0].function, { name: "read", parameters: parameters ?? inputSchema });
+      assert.deepEqual(parseClientTools(request.tools), parseClientTools([wrapped]));
+    }
+  }
+});
 
 test("parseResponsesRequest：显式空工具表和无可用函数的声明均区别于省略 tools", () => {
   const base = { model: "m", input: "hi" };

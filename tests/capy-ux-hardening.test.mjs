@@ -117,6 +117,28 @@ test("纯 shell 客户端读文件回退支持范围、clientRoot、特殊路径
   }
 });
 
+test("Shell 回退识别 filePath，file_read 无法确认完整内容时不附全文件摘要", t => {
+  const hub = new ToolBridgeHub();
+  const jam = "shell-page";
+  t.after(() => hub.cancel(jam));
+  hub.register(jam, { clientTools: parseClientTools([commandTool()]), clientRoot: path.resolve("demo") });
+  for (const page of [{}, { offset: 20, limit: 2 }]) {
+    const replies = [];
+    const held = hub.hold(jam, { handler: "file_read", params: { filePath: "note.txt", ...page },
+      respond: envelope => replies.push(envelope.result) });
+    const [call] = hub.callsForDelivery(jam, hub.flushHeld(jam));
+    assert.equal(call.id, held.callId);
+    const { cmd } = JSON.parse(call.arguments);
+    assert.ok(cmd.includes(path.resolve("demo", "note.txt")));
+    assert.equal(hub.settle(jam, call.id, { content: "one\ntwo\n[exit code: 0]" }), true);
+    assert.equal(replies[0].kind, "read");
+    assert.equal(replies[0].path, "note.txt");
+    assert.deepEqual(replies[0].content, { text: "one\ntwo" });
+    assert.equal(Object.hasOwn(replies[0], "sha"), false);
+  }
+  assert.match(shapeClientResult("file_read", { path: "note.txt" }, "one\ntwo").sha, /^[a-f0-9]{64}$/u);
+});
+
 test("shell 读回退的成功、缺失和其他失败结果不会把 stderr 当文件内容", () => {
   const params = { path: "missing file.txt", offset: 2, limit: 3 };
   assert.deepEqual(shapeClientResult("read", params, "line two\nline three\n[exit code: 0]", false, undefined, {

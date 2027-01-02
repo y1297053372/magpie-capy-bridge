@@ -45,6 +45,30 @@ test("region refusal fake 200 text is blocked and never yielded as assistant tex
   assert.equal(normalOut, "正常回答：地区限制可以讨论");
 });
 
+test("地区拒绝前缀跨心跳和推理保持暂存，final 确认拒绝时不泄露前缀", async () => {
+  const heartbeat = { type: "keepalive" };
+  const reasoning = { type: "reasoning", text: "thinking" };
+  const prefix = "The free version";
+  async function* source(last) {
+    yield { type: "delta", text: prefix };
+    yield heartbeat;
+    yield reasoning;
+    yield last;
+    yield { type: "done" };
+  }
+  const guarded = guardRegionRefusalStream(source({
+    type: "final", text: prefix + " of this model, supported by ads, is available only in these countries",
+  }));
+  assert.equal((await guarded.next()).value, heartbeat);
+  assert.equal((await guarded.next()).value, reasoning);
+  await assert.rejects(guarded.next(), { kind: "region_unsupported" });
+
+  const normal = source({ type: "delta", text: " is ready" });
+  assert.deepEqual(await Array.fromAsync(guardRegionRefusalStream(normal)), [
+    heartbeat, reasoning, { type: "delta", text: prefix + " is ready" }, { type: "done" },
+  ]);
+});
+
 test("proxied WebSocket wrapper forwards proxy option to builtin ws impl", async () => {
   const calls = [];
   class FakeWs { constructor(url, opts) { calls.push({ url, opts }); return { url }; } }

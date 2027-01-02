@@ -211,12 +211,51 @@ export function isStandaloneClockText(text) {
     && /^<system-reminder>\s*Time sampled while preparing turn \d+, step \d+(?:[.,:] ?[0-9][0-9T:+.Z /-]*)?\s*<\/system-reminder>$/u.test(value.trim());
 }
 
+function codexSnapshotDir(text) {
+  if (text.length > 4096) return;
+  return /^<environment_context>\s*<cwd>([^\r\n<>]+)<\/cwd>(?:\s*<(shell|current_date|timezone)>[^\r\n<>]+<\/\2>)*\s*<\/environment_context>$/u.exec(text)?.[1];
+}
+
 export function isClientSnapshotText(raw) {
   const value = typeof raw === "string" ? raw : "";
-  if (value.length > 4096) return false;
   if (value.startsWith("<environment_context>"))
-    return /^<environment_context>\s*<cwd>[^\r\n<>]+<\/cwd>(?:\s*<(shell|current_date|timezone)>[^\r\n<>]+<\/\1>)*\s*<\/environment_context>$/u.test(value);
+    return codexSnapshotDir(value) !== undefined;
   return /^<system-reminder>\r?\n# currentDate\r?\nToday's date is \d{4}-\d{2}-\d{2}\.\r?\n<\/system-reminder>$/u.test(value);
+}
+
+// 独立目录声明可以连续出现。只有完整 DSH 会话提醒允许同帧包含其他运行时段落。
+export function workDirFromSnapshot(message) {
+  if (!["user", "system", "developer"].includes(message?.role)) return "";
+  const view = message.role === "user" ? message : { ...message, role: "user" };
+  if (!plainUserTextMessage(view)) return "";
+  const raw = textOfContent(view.content);
+  if (!boundedText(raw) || (!raw.includes("Current working directory:") && !raw.includes("<cwd>"))) return "";
+  const text = raw.trim();
+  const frame = closedFrame(text);
+  const wrapped = frame?.tag === "system-reminder";
+  const kind = (wrapped || view.source) ? classifyContextMessage(view) : undefined;
+  if (view.source && kind !== "runtime" && kind !== "environment") return "";
+  const runtime = wrapped && kind === "runtime" && classifyReminder(text) === "runtime";
+  const lines = (wrapped ? frame.body : text).split("\n");
+  let dir = "";
+  for (const [index, rawLine] of lines.entries()) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (!runtime && line.startsWith("<environment_context>")) {
+      const env = lines.slice(index).join("\n").trim();
+      return codexSnapshotDir(env)?.trim() ?? "";
+    }
+    const match = /^Current working directory:\s*("(?:[^"\\]|\\.)*")\.?$/u.exec(line);
+    if (!match) {
+      if (runtime) continue;
+      return "";
+    }
+    try {
+      const value = JSON.parse(match[1]);
+      if (value.trim()) dir = value;
+    } catch { return ""; }
+  }
+  return dir;
 }
 
 export function isBackgroundNoticeMessage(message) {

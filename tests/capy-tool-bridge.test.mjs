@@ -305,6 +305,25 @@ for (const route of ["read", "file_read", "mcp", "proxy"]) {
   })
 }
 
+test("探测及绑定后的 Read 均保留明确成功，非零退出码仍判错", t => {
+  const hub = new ToolBridgeHub()
+  const jam = "read-status"
+  t.after(() => hub.cancel(jam))
+  const context = hub.register(jam, { clientTools: [{ ...openCodeRead, description: "" }] })
+  const replies = []
+  for (const exitCode of [0, 0, 1]) {
+    const held = hub.hold(jam, { handler: "read", params: { path: "demo.png" },
+      respond: envelope => replies.push(envelope.result) })
+    const [call] = hub.callsForDelivery(jam, hub.flushHeld(jam))
+    assert.equal(call.id, held.callId)
+    assert.equal(hub.settle(jam, call.id, {
+      isError: false, exitCode, content: "Error: literal caption", images: [{ data: "QQ==" }],
+    }), true)
+    assert.equal(context.readMediaCapability.state, "media")
+  }
+  assert.deepEqual(replies.map(result => result.kind), ["media", "media", "failure"])
+})
+
 test("无效媒体、外链、普通数据、错误和非零退出码不确认 Read 能力，也不重试", t => {
   const hub = new ToolBridgeHub()
   const valid = { images: [{ mediaType: "image/png", data: "QQ==" }] }

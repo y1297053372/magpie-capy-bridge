@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { PROXY_TOOL_NAME, ToolBridgeHub } from "../src/capy/application/tool-bridge.mjs";
+import { createToolBridgeLifecycle } from "../src/capy/application/tool-session.mjs";
+import { learnToolLimits } from "../src/capy/application/tool-limits.mjs";
 
 const jam = "delivery";
 const string = () => ({ type: "string" });
@@ -29,7 +31,7 @@ function queue(t, tool, route = "read", args = { path: "demo.txt", limit: 5 }, t
   const original = structuredClone(calls);
   const deliver = () => hub.callsForDelivery(jam, calls);
   return {
-    register, calls,
+    hub, pending, replies, register, calls,
     accept() {
       const ready = deliver();
       assert.deepEqual(ready, original);
@@ -49,6 +51,49 @@ function queue(t, tool, route = "read", args = { path: "demo.txt", limit: 5 }, t
 }
 
 for (const route of ["read", "mcp", "proxy"]) {
+  test(route + " 交付时按本轮上限封存，语义键、交付参数和提交参数一致", t => {
+    const tool = reader();
+    tool.parameters.properties.limit.maximum = 30;
+    const f = queue(t, tool, route, { path: "demo.txt", limit: 60 });
+    const run = { toolLimits: learnToolLimits([
+      { role: "tool", name: "read", content: "Error: limit must be at most 20" },
+      { role: "tool", name: "read", isError: false, content: "Error: limit must be at most 10" },
+    ]) };
+    let committed;
+    const bridge = createToolBridgeLifecycle({
+      hub: f.hub, jamId: jam, run, turn: {},
+      finalizeThread(held, failed, calls) { committed = structuredClone(calls); },
+    });
+    bridge.openSession({ realtime: { async *stream() {} } });
+    const ready = f.hub.callsForDelivery(jam, f.calls);
+    assert.equal(ready.length, 1);
+    const { value } = bridge.emitHeldCalls(ready, { clearFallbackTimers() {} }).next();
+    assert.equal(JSON.parse(value.calls[0].arguments).limit, 20);
+    assert.deepEqual(committed, value.calls);
+    assert.deepEqual(f.pending.call, value.calls[0]);
+    assert.equal(f.pending.deliveryKey.arguments, value.calls[0].arguments);
+    assert.equal(f.pending.offered, true);
+    assert.deepEqual(f.replies, []);
+  });
+
+  test(route + " 声明最大值与封存后的最小值、枚举限制均须满足", t => {
+    const high = reader();
+    high.parameters.properties.limit.maximum = 30;
+    queue(t, high, route, { path: "demo.txt", limit: 60 }).reject();
+    for (const bounds of [{ minimum: 25 }, { exclusiveMinimum: 20 }, { enum: [60] }]) {
+      const tool = reader();
+      Object.assign(tool.parameters.properties.limit, bounds);
+      const f = queue(t, tool, route, { path: "demo.txt", limit: 60 });
+      const bridge = createToolBridgeLifecycle({
+        hub: f.hub, jamId: jam, run: { toolLimits: new Map([["read.limit", 20]]) }, turn: {},
+        finalizeThread: assert.fail,
+      });
+      bridge.openSession({ realtime: { async *stream() {} } });
+      f.reject();
+      assert.equal(bridge.heldToolEmitted, false);
+    }
+  });
+
   test(route + " 排队后说明、示例、未用可选项和顺序变化仍交付原调用", t => {
     const f = queue(t, reader(), route);
     const tool = reader();
@@ -121,6 +166,46 @@ test("重核对目录中新增的远端附件标识，排队路径不能转为�
   const f = queue(t, tool);
   f.register([tool], { attachmentTypes: new Map([["demo.txt", "text/plain"]]) });
   f.reject();
+});
+
+test("框架路径封存后不再满足 const 时只拒绝受影响的调用", t => {
+  const tool = reader();
+  const path = "F:/demo/.capy/worktrees/jam/AGENTS.md";
+  tool.parameters.properties.path.const = path;
+  const f = queue(t, tool, "read", { path, limit: 5 });
+  // 另一项通过明确指名的工具交付，约束独立。
+  const lookup = { name: "lookup", parameters: { type: "object", properties: {} } };
+  f.register([tool, lookup]);
+  const valid = f.hub.hold(jam, { handler: "mcp_call", params: { name: "lookup", arguments: {} } });
+  const bridge = createToolBridgeLifecycle({
+    hub: f.hub, jamId: jam, run: { emptyFrameworkFile: "F:/empty.md" }, turn: {},
+    finalizeThread(held, failed, calls) { assert.deepEqual(calls.map(call => call.id), [valid.callId]); },
+  });
+  bridge.openSession({ realtime: { async *stream() {} } });
+  const ready = f.hub.callsForDelivery(jam, [...f.calls, ...f.hub.flushHeld(jam)]);
+  assert.equal(f.pending.completion.settlementReason, "declaration_changed");
+  assert.equal(f.pending.completion.offered, false);
+  assert.equal(f.replies.length, 1);
+  const { value } = bridge.emitHeldCalls(ready, { clearFallbackTimers() {} }).next();
+  assert.deepEqual(value.calls.map(call => call.id), [valid.callId]);
+  assert.deepEqual(f.hub.contextOf(jam).offeredCallIds, new Set([valid.callId]));
+});
+
+test("独立交付封存时再次复核，禁止用限幅后的非法枚举值登记交付", t => {
+  const tool = reader();
+  tool.parameters.properties.limit.enum = [60];
+  const f = queue(t, tool, "read", { path: "demo.txt", limit: 60 });
+  const ready = f.hub.callsForDelivery(jam, f.calls);
+  assert.equal(ready.length, 1);
+  const bridge = createToolBridgeLifecycle({
+    hub: f.hub, jamId: jam, run: { toolLimits: new Map([["read.limit", 20]]) }, turn: {},
+    finalizeThread: assert.fail,
+  });
+  assert.throws(() => bridge.emitHeldCalls(ready, { clearFallbackTimers() {} }).next(), { kind: "invalid_request" });
+  assert.equal(f.pending.completion.settlementReason, "declaration_changed");
+  assert.equal(f.pending.completion.offered, false);
+  assert.equal(f.hub.hasPending(jam), false);
+  assert.equal(f.replies.length, 1);
 });
 
 test("原生图片同级候选不按声明顺序任选，指名代理只核对原目标", t => {
