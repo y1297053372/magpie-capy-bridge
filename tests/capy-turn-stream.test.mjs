@@ -8,7 +8,7 @@ import { ToolBridgeHub } from "../src/capy/application/tool-bridge.mjs";
 import { hashDigests, messageDigestsOf } from "../src/capy/application/conversation.mjs";
 import { digest } from "../src/capy/application/history-digest.mjs";
 import { bridgeContextBlockReason, resolveToolTrackStrategy } from "../src/capy/application/legacy-tool-envelope.mjs";
-import { streamThreadTurn, withTurnLease } from "../src/capy/application/turn-stream.mjs";
+import { streamThreadTurn, turnLeaseWaitMs, withTurnLease } from "../src/capy/application/turn-stream.mjs";
 import { PromptToolBridge } from "../src/capy/application/tools.mjs";
 
 const tools = [{ type: "function", function: { name: "opaque_probe", parameters: { type: "object" } } }];
@@ -584,4 +584,13 @@ test("主轨桥接通知不计数，其他通知第六次熔断且只中断一�
   assert.ok(event.error instanceof CapyError);
   assert.match(event.error.message, /累计 6 次.*上限 5 次.*wait/u);
   assert.deepEqual(log, ["register", "create", "interrupt", "close", "unregister", "commit", "unlock"]);
+});
+
+test("turnLeaseWaitMs 默认等上一轮收尾，环境变量可调且有上限", () => {
+  assert.equal(turnLeaseWaitMs({}), 90000);
+  assert.equal(turnLeaseWaitMs({ MAGPIE_CAPY_TURN_LEASE_WAIT_MS: "0" }), 0);
+  assert.equal(turnLeaseWaitMs({ MAGPIE_CAPY_TURN_LEASE_WAIT_MS: "5000" }), 5000);
+  assert.equal(turnLeaseWaitMs({ MAGPIE_CAPY_TURN_LEASE_WAIT_MS: "99999999" }), 600000);
+  assert.equal(turnLeaseWaitMs({ MAGPIE_CAPY_TURN_LEASE_WAIT_MS: "abc" }), 90000);
+  assert.equal(turnLeaseWaitMs({ MAGPIE_CAPY_TURN_LEASE_WAIT_MS: "-1" }), 90000);
 });

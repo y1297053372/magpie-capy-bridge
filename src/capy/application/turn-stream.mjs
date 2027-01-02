@@ -23,12 +23,21 @@ function isAdsBlocked(error) {
     || isAdsNotLoadedMessage(error?.message);
 }
 
+// 同一复用键的上一轮可能还在跑工具（实测工具轮次可持续数分钟）。
+// 等待太短会把并发请求直接拒成 503，客户端重试后仍撞同一把锁。
+// 默认等 90 秒让上一轮收尾，可用环境变量调整（0 = 不等待，立即拒绝）。
+export function turnLeaseWaitMs(env = process.env) {
+  const raw = Number(env.MAGPIE_CAPY_TURN_LEASE_WAIT_MS);
+  if (!Number.isFinite(raw) || raw < 0) return 90000;
+  return Math.min(raw, 600000);
+}
+
 // 覆盖复用探测、预检、流前暂停和生成器提前关闭。重建时 release 始终指向最新租约。
 export async function* withTurnLease({ options, run, compaction }, streamTurn) {
   const finish = compaction?.summary ? undefined : options.conversations?.beginRequest?.();
   let unlock = () => {};
   const acquire = async (key) => {
-    const lease = await options.conversations.acquire(key, { waitMs: 1500 });
+    const lease = await options.conversations.acquire(key, { waitMs: turnLeaseWaitMs() });
     if (!lease.busy)
       unlock = onceRelease(lease.release);
     if (run.signal?.aborted)
