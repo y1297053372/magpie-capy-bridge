@@ -4,7 +4,7 @@ import test from "node:test";
 import { classifySyntheticToolResult } from "../src/capy/adapters/compat/client-messages.mjs";
 import { collectAttachments } from "../src/capy/application/attachments.mjs";
 import { checkReturnWithQuestion, selectIsolatedBranch } from "../src/capy/application/branch-isolation.mjs";
-import { hashDigests, messageDigestsOf, replyDigest, sentHistoryOf } from "../src/capy/application/history-digest.mjs";
+import { digest, hashDigests, messageDigestsOf, replyDigest, sentHistoryOf } from "../src/capy/application/history-digest.mjs";
 import {
   inspectSidechat, isQuestion, isSyntheticToolResult, sidechatMessages, sidechatScope, verifiedPrefix,
 } from "../src/capy/application/sidechat-fork.mjs";
@@ -304,4 +304,46 @@ test("每次核对都重新采集六种本机活动，任意组合都阻止宿�
   }
   ctx.options.conversations.isHostRestartedHeld = () => false;
   assert.equal(activitySnapshot(ctx, entry).restarted, false);
+});
+
+test("R+Q 多条本地记录共享历史前缀时先细查，不因候选多直接拒绝", () => {
+  const card2 = { role: "assistant", content: "", toolCalls: [
+    { id: "a", name: "read", arguments: "{}" }, { id: "b", name: "read", arguments: "{}" }] };
+  const ra = { role: "tool", toolCallId: "a", content: "ok-a" };
+  const rb = { role: "tool", toolCallId: "b", content: "ok-b" };
+  const messages = [goal, card2, ra, rb, question];
+  const digests = messageDigestsOf(messages);
+  const prefixHash = hashDigests(digests.slice(0, 1));
+  const base = (key, jamId) => ({
+    key, jamId, useHeadless: true, accountKey: "account", orgId: "org", modelId: "model",
+    targetKey: "target", lastUsed: 1, sentCount: 1, prefixHash, ownerHash: "owner",
+    sentHistory: sentHistoryOf([goal], digests.slice(0, 1), root), generation: 2, revision: 3,
+    recoveryRootHash: rootHash, lastBatchRoot: rootHash,
+  });
+  const parent = { ...base(scope, "parent-jam"), heldTool: true, replyHash: replyDigest(card2),
+    toolRecovery: { batchId: "batch", state: "offered", generation: 2, ownerRevision: 3, ownerHash: "owner",
+      rootHash, sentCount: 1, prefixHash, count: 2, batchHash: hashDigests(["a", "b"]) } };
+  // 同目录旧分支：历史前缀对得上，但没有工具批次证据，细查应筛掉而不是整单拒绝。
+  const stale = { ...base("stale-key", "stale-jam"), forkOf: digest(scope), heldTool: false };
+  // 已完成候选：历史正好到新问题为止，但同样没有批次证据，不能与继承候选并列成歧义。
+  const completed = { ...base("done-key", "done-jam"), forkOf: digest(scope), heldTool: false,
+    sentCount: 4, prefixHash: hashDigests(digests.slice(0, 4)),
+    sentHistory: sentHistoryOf(messages.slice(0, 4), digests.slice(0, 4), root) };
+  const select = entries => {
+    const registry = { entries: new Map(entries.map(e => [e.key, e])), max: 50, responses: new Map(),
+      now: () => 2, ttlMs: 100000, matchesDisk: () => true };
+    const ctx = { account: "account", session: { orgId: "org" }, modelId: "model",
+      request: { messages }, run: {}, bridgeClientRoot: root,
+      options: { conversations: registry }, toolBridgeHub: { contextOf: () => undefined },
+      offersByEntry: new WeakMap(),
+      incoming: { results: [ra, rb], calls: ["a", "b"], userTail: true },
+      reuse: { inputDigests: () => digests, useHeadless: true, targetKey: "target", ownerHash: "owner",
+        hasPending: () => false, hasReservation: () => false } };
+    return selectIsolatedBranch(ctx, scope, false);
+  };
+  assert.equal(select([parent, stale]).kind, "inherited");
+  assert.equal(select([parent, completed]).kind, "inherited");
+  // 两条都带同一批次证据才是真歧义，照旧拒绝。
+  const twin = { ...parent, key: "twin-key", jamId: "twin-jam", forkOf: digest(scope) };
+  assert.throws(() => select([parent, twin]), toolConflict);
 });

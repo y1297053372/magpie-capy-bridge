@@ -148,7 +148,8 @@ export function selectIsolatedBranch(ctx, scope, weak, facts = ctx.facts ?? ctx.
   const goal = core.find(i => input[i].active);
   const candidates = entries.filter(local);
   const same = candidates.filter(e => offset(e) > 0);
-  if (rq && same.length > 1 && !weak) reject(ctx, "multiple");
+  // 多条本地记录的历史前缀都对得上不等于归属有歧义：同目录旧分支常共享前缀。
+  // 先走下面的逐项细查（工具批次指纹、回复指纹、已完成边界），细查后仍剩多条才拒绝。
   const possible = [];
   for (const entry of entries) {
     const own = local(entry);
@@ -187,8 +188,12 @@ export function selectIsolatedBranch(ctx, scope, weak, facts = ctx.facts ?? ctx.
     if (rq && !candidates.length) observe(ctx, "rq_ambiguity", "unverified", incoming.results.length);
     return;
   }
-  if (possible.length !== 1) reject(ctx, "multiple");
-  const { entry, first, kind } = possible[0];
+  // 工具批次指纹核对通过的继承候选是执行者证据；仅历史前缀对得上的已完成候选
+  // 不能与之并列成歧义。两条以上批次证据、或同级候选仍多条时照旧拒绝。
+  const proven = possible.filter(p => p.kind === "inherited" || p.kind === "dangling");
+  const narrowed = proven.length === 1 ? proven : possible;
+  if (narrowed.length !== 1) reject(ctx, "multiple");
+  const { entry, first, kind } = narrowed[0];
   if (rq && String(options.rqAmbiguity).trim().toLowerCase() === "reject") reject(ctx, "policy");
   if (run.files?.length || registry.entries.size >= registry.max || !branchScopeAvailable(ctx)
     || !parentMatchesDisk(ctx, entry)) reject(ctx, "unverified");
