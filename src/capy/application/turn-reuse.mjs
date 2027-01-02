@@ -9,7 +9,7 @@ import {
 import { executorHash, matchesHead, ownsBatch, responseRecord, sameExecutor } from "./response-lineage.mjs";
 import { declaredHistory } from "./turn-history.mjs";
 import { verifiedPoints, withToolChoice } from "./history-digest.mjs";
-import { classifyMessage, isPassiveUser, isUserPrompt, promptMessages } from "./turn-projection.mjs";
+import { hasModelSwitchInFacts, isPassiveUser, isUserPrompt, promptMessages, turnFactsOf } from "./turn-projection.mjs";
 import { resolveCompactionSwitchMode } from "./compaction-detect.mjs";
 import {
   canResumeCancelledOffer, canResumeOffer, classifyLateToolReturn, hasCancelledOffer, interruptedInput,
@@ -19,10 +19,9 @@ import {
   verifyRecoveryRoot, verifyToolReturn,
 } from "./tool-recovery.mjs";
 import { hasPassiveOnlyTail, isContextOnly, decideTurn, hasInterruptedTurn, needsReuseProbe } from "./turn-decision.mjs";
-import { HISTORY_RECOVERY_INSTRUCTION } from "./turn-prompt.mjs";
+import { deltaFactsOf, HISTORY_RECOVERY_INSTRUCTION } from "./turn-prompt.mjs";
 import { inspectSidechat, matchesBranchTarget } from "./sidechat-fork.mjs";
 import { checkReturnWithQuestion, selectIsolatedBranch } from "./branch-isolation.mjs";
-import { isModelSwitchNotice } from "../adapters/compat/client-messages.mjs";
 
 const PROBE_TIMEOUT_MS = 6000;
 
@@ -71,28 +70,28 @@ const BRANCH_MISMATCHES = new Set([
   "memory_reply", "memory_prefix", "history_mismatch", "rewind_mismatch", "no_rewind_points",
 ]);
 
-function hasAnsweredHistory(messages, start, requireNotice) {
+function hasAnsweredHistory(messages, facts, start, requireNotice) {
   let question = false, notice = false;
   for (let i = messages.length - 1; i >= start; i--) {
     const m = messages[i];
     if (m.role === "assistant" || m.role === "tool") {
       if (!question || (requireNotice && !notice) || m.role !== "assistant" || m.name
         || m.toolCalls?.length || m.toolCallId || !replyDigest(m)) return false;
-      return messages.slice(0, i).some(isUserPrompt);
+      return facts.some((fact, index) => index < i && fact.active);
     }
-    if (isModelSwitchNotice(m)) {
-      if (i >= messages.length - 16) notice = true;
-    } else if (isUserPrompt(m, i, messages) && !isHistoryImageEcho(m, messages[i - 1])) question = true;
+    // 即使通知在最近的窗口中，也不能跨越上一次答复。
+    if (facts[i].modelSwitch) notice = true;
+    else if (facts[i].active) question = true;
   }
   return false;
 }
 
-function toolHistoryItem(m, i, messages) {
-  return m.role === "tool" || m.toolCalls?.length || isHistoryImageEcho(m, messages[i - 1]);
+function toolHistoryItem(m, i, messages, facts) {
+  return m.role === "tool" || m.toolCalls?.length || isHistoryImageEcho(m, messages[i - 1], facts[i]);
 }
 
-function withoutToolHistory(messages) {
-  return messages.filter((m, i) => !toolHistoryItem(m, i, messages));
+function withoutToolHistory(messages, facts = turnFactsOf(messages)) {
+  return messages.filter((m, i) => !toolHistoryItem(m, i, messages, facts));
 }
 
 // 在规划、创建及绑定时重读原桥、目录和核对点。切换通知不提供执行者或交付证明。
@@ -136,14 +135,18 @@ function freshBranchPlan(ctx, candidate, sameScope, plan) {
     return;
   }
   const { messages } = request;
+  const { facts } = reuse;
   if (run.hasPreviousResponseId || (matched && !["matched", "system_shift"].includes(plan.kind))
-    || !hasAnsweredHistory(messages, matched ? plan.start : 0, !held)
+    || (!held && !hasModelSwitchInFacts(facts))
+    || !hasAnsweredHistory(messages, facts, matched ? plan.start : 0, !held)
     || !freshSourceAvailable(ctx, candidate)) return blocked();
   const cleaned = held ? stripHeldToolBatch(messages, candidate.toolRecovery, {
     allowAbsent: messages.length > candidate.sentCount,
-  }) : hasCompleteToolHistory(messages) ? { messages, count: 0 } : null;
+  }, facts) : hasCompleteToolHistory(messages, facts) ? { messages, count: 0 } : null;
   if (!cleaned) return blocked();
-  reuse.freshHistory = candidate.filteredToolHistory ? withoutToolHistory(cleaned.messages) : cleaned.messages;
+  const cleanedFacts = cleaned.messages.length === messages.length ? facts : turnFactsOf(cleaned.messages);
+  reuse.freshHistory = candidate.filteredToolHistory ? withoutToolHistory(cleaned.messages, cleanedFacts) : cleaned.messages;
+  reuse.freshFacts = reuse.freshHistory.length === cleaned.messages.length ? cleanedFacts : turnFactsOf(reuse.freshHistory);
   options.logger?.event?.("history_resume_branch", {
     mode: held ? "host_restart_held" : "model_switch",
     reason: plan.reason ?? plan.kind ?? "",
@@ -215,7 +218,7 @@ function createReuseChecks(ctx) {
     const activity = activitySnapshot(ctx, other);
     // 子分支仍记录原始前缀。后续切换不得把父分支曾剥离的工具轨迹重新带回。
     if (reuse.freshHistory && other !== candidate && activity.heldTool
-      && stripHeldToolBatch(reuse.freshHistory, other.toolRecovery, { allowAbsent: true })?.count !== 0) return false;
+      && stripHeldToolBatch(reuse.freshHistory, other.toolRecovery, { allowAbsent: true }, reuse.freshFacts)?.count !== 0) return false;
     if (plan?.kind === "fresh_branch" && !activity.heldTool && !inFlight(activity)
       && !activity.hasContext && !activity.hasSession
       && reuse.history?.isDistinctOpening?.(other,
@@ -354,7 +357,8 @@ function createReuseChecks(ctx) {
     const prior = candidate.sentHistory;
     if (prior.toolChoiceHash !== inputDigests().toolChoiceHash) historyBlocked(candidate, "tool_history");
     const sameRoot = prior.rootHash !== undefined ? prior.rootHash === hashDigests([bridgeClientRoot])
-      : !bridgeClientRoot || run.verifiedRoot?.(request.messages.slice(0, reuse.memoryTurn.echo)) === bridgeClientRoot;
+      : !bridgeClientRoot || run.verifiedRoot?.(request.messages.slice(0, reuse.memoryTurn.echo),
+        reuse.facts.slice(0, reuse.memoryTurn.echo)) === bridgeClientRoot;
     if (!sameRoot || (run.currentClientRoot && run.currentClientRoot() !== bridgeClientRoot))
       historyBlocked(candidate, "memory_root");
   };
@@ -439,7 +443,7 @@ function resumeInterrupted(ctx, candidate, sameScope) {
   const input = interruptedInput(candidate, {
     isCompatible: () => sameScope && candidate.useHeadless && useHeadless && toolBridgeHub && realtimeAvailable
       && options.nativeBridgePrimary !== false && !run.files?.length && !toolChoiceRequiresCall(request.toolChoice),
-    clientRoot: bridgeClientRoot, messages: request.messages, inputDigests,
+    clientRoot: bridgeClientRoot, messages: request.messages, inputDigests, facts: reuse.facts,
   }, reason => historyBlocked(candidate, reason));
   checkInterruptedSource(candidate);
   reuse.interruptedRecovery = input;
@@ -453,7 +457,7 @@ function checkRecoveryRoot({ bridgeClientRoot, run, request, reuse }, candidate)
     reuse.inputDigests, request.messages.length);
 }
 
-function matchReturn(ctx, candidate) {
+function matchReturn(ctx, candidate, deltaFacts) {
   const { options, request, run, requestNo, modelId, nativeReturn, realtimeClient, toolBridgeHub,
     offersByEntry, timeoutInterrupts, reuse } = ctx;
   const { acquired, hadReuseEntry, checks: { canResume, historyBlocked } } = reuse;
@@ -467,7 +471,7 @@ function matchReturn(ctx, candidate) {
       historyBlocked(candidate, "unverified_results");
     return;
   }
-  const batch = latestToolReturn(reuse.deltaMessages, candidate);
+  const batch = latestToolReturn(reuse.deltaMessages, candidate, deltaFacts);
   if (!batch) return;
   const received = { request: requestNo, count: batch.results.length };
   toolBridgeHub?.delivery?.("returned", received);
@@ -475,7 +479,8 @@ function matchReturn(ctx, candidate) {
     if (!acquired || !toolBridgeHub || candidate.modelId !== modelId) throw unconfirmedToolResult();
     const offer = offersByEntry.get(candidate);
     const includesPrefix = reuse.deltaMessages.length < request.messages.length;
-    const indexes = nativeReturn && recoveryQuestions(offer, batch, request.messages, !includesPrefix && (hadReuseEntry || run.deltaInput));
+    const indexes = nativeReturn && recoveryQuestions(offer, batch, request.messages,
+      !includesPrefix && (hadReuseEntry || run.deltaInput), false, reuse.facts);
     if (indexes && canResume(candidate, offer)) {
       if (timeoutInterrupts.has(candidate.jamId)) throw threadUnavailable("busy");
       reuse.timedOutRecovery = { offer, indexes, includesPrefix };
@@ -500,12 +505,13 @@ function matchReturn(ctx, candidate) {
 const previousUnavailable = () =>
   new CapyError("invalid_request", "previous_response_id 对应的线程当前不可复用，请重发完整对话历史");
 
-function checkReplyEcho(ctx, candidate, messages) {
+function checkReplyEcho(ctx, candidate, messages, facts) {
   if (!(ctx.run.outputId || (ctx.toolBridgeHub && candidate.nodeId)) || candidate.heldTool || !candidate.replyHash
     || ctx.incoming || candidate.toolRecovery) return;
   let seen = false;
-  for (const m of messages) {
-    if (classifyMessage(m) !== "core") continue;
+  for (let i = 0; i < messages.length; i++) {
+    if (facts[i].kind !== "core") continue;
+    const m = messages[i];
     if (m.role !== "assistant" || m.toolCalls?.length) break;
     if (seen || replyDigest(m) !== candidate.replyHash)
       throw localRecoveryConflict("上轮助手答复已被改写，无法继续原线程。请去掉引用并重发完整历史。");
@@ -525,7 +531,7 @@ async function reusePrevious(ctx, candidate) {
   if (request.previousResponseId && !options.conversations.isCurrentResponse?.(request.previousResponseId, candidate, run.conversation))
     throw previousUnavailable();
   if (candidate.ownerHash && candidate.ownerHash !== reuse.ownerHash) {
-    if (isContextOnly(request.messages))
+    if (isContextOnly(request.messages, 0, undefined, reuse.facts))
       throw new CapyError("invalid_request", "仅收到上下文快照，请携带本轮用户问题重试");
     throw previousUnavailable();
   }
@@ -566,10 +572,11 @@ async function reusePrevious(ctx, candidate) {
   if (hasInterruptedTurn(candidate)) {
     resumeInterrupted(ctx, candidate, candidate.modelId === modelId);
   } else {
-    if (isContextOnly(reuse.deltaMessages) || isContextOnly(reuse.deltaMessages, 0, isPassiveUser))
+    const deltaFacts = deltaFactsOf(request.messages, reuse.deltaMessages, reuse.facts);
+    if (isContextOnly(reuse.deltaMessages, 0, undefined, deltaFacts) || isContextOnly(reuse.deltaMessages, 0, isPassiveUser, deltaFacts))
       throw new CapyError("invalid_request", "仅收到上下文快照，请携带本轮用户问题重试");
-    checkReplyEcho(ctx, candidate, reuse.deltaMessages);
-    matchReturn(ctx, candidate);
+    checkReplyEcho(ctx, candidate, reuse.deltaMessages, deltaFacts);
+    matchReturn(ctx, candidate, deltaFacts);
   }
   if (!reuse.returnBatch) checkDisk();
 
@@ -608,7 +615,7 @@ async function reusePrevious(ctx, candidate) {
 // 只读定位到同一批完整回声才允许等前代退出。活桥、超时和取消仍走各自的核对顺序。
 // 网关可能在选支之前就需要查找新落盘的 previous_response_id。
 export async function refreshReturnSnapshot(ctx, {
-  account, session, request, run, incoming, modelId, scope, derived, targetKey, inputDigests,
+  account, session, request, run, incoming, modelId, scope, derived, targetKey, inputDigests, facts = run.turnInput,
 }) {
   const { options } = ctx;
   const hub = options.toolBridge;
@@ -627,7 +634,7 @@ export async function refreshReturnSnapshot(ctx, {
       if (responseId && !matchesHead(responseRecord(entry, ref.lastUsed, ref.node ?? {}), entry, responseId, run.conversation))
         return false;
       const digests = inputDigests?.() ?? withToolChoice(messageDigestsOf(request.messages), request.toolChoice);
-      const input = hostRestartInput(entry, incoming, request.messages, digests, run.clientWorkDir?.trim() ?? "");
+      const input = hostRestartInput(entry, incoming, request.messages, digests, run.clientWorkDir?.trim() ?? "", facts);
       return Boolean(input && hub.invocations.inspectDelivery(entry, input.ids));
     },
   });
@@ -661,7 +668,7 @@ async function selectConversation(ctx) {
   });
   if (nativeReturn && !resultJam && !reuse.sidechat)
     await refreshReturnSnapshot(ctx, { account, session, request, run, incoming, modelId,
-      scope: key, derived: weak, targetKey, inputDigests });
+      scope: key, derived: weak, targetKey, inputDigests, facts: reuse.facts });
   const branch = selectIsolatedBranch(ctx, key, weak);
   if (branch) {
     reuse.sidechat = branch;
@@ -680,7 +687,7 @@ async function selectConversation(ctx) {
     // 原桥回填先按已有批次及中断检查点核对，不能提前改变拒收顺序。
     if (!ctx.nativeReturn && options.conversations.store?.matches) reuse.checks.checkDisk(key, true);
     reuse.history = declaredHistory(request.messages, inputDigests(), !ctx.nativeReturn && options.reuseOnCompaction !== false,
-      !branch?.opening && Boolean(incoming || latestToolReturn(request.messages)));
+      !branch?.opening && Boolean(incoming || latestToolReturn(request.messages, reuse.facts)), reuse.facts);
     key = declaredKey();
     if (!key) throw new CapyError("invalid_request", "存在多个会话分支，请携带所选分支的完整历史或另开会话");
   }
@@ -690,16 +697,18 @@ async function selectConversation(ctx) {
   return branch?.opening ? undefined : resultJam;
 }
 
-function compactionPrompt({ options, request, promptInstruction }, candidate) {
-  if (candidate.filteredToolHistory && request.messages.some(toolHistoryItem)) throw unconfirmedToolResult();
-  return buildPrompt(promptMessages(request.messages, Boolean(options.toolBridge), { includeUpdates: true }), {
+function compactionPrompt({ options, request, promptInstruction, reuse }, candidate) {
+  const { facts } = reuse;
+  if (candidate.filteredToolHistory && request.messages.some((m, i) => toolHistoryItem(m, i, request.messages, facts)))
+    throw unconfirmedToolResult();
+  return buildPrompt(promptMessages(request.messages, Boolean(options.toolBridge), { includeUpdates: true, facts }), {
     toolInstruction: promptInstruction, allowTruncation: false, nonce: options.ids.uuid(),
   });
 }
 
 // 未装配原生桥时 incoming 为空，仍不能把本轮工具回填当作已完成的保留历史。
-function hasCompactionToolReturn({ incoming, toolBridgeHub, request }) {
-  return Boolean(incoming || (!toolBridgeHub && latestToolReturn(request.messages)));
+function hasCompactionToolReturn({ incoming, toolBridgeHub, request, reuse }) {
+  return Boolean(incoming || (!toolBridgeHub && latestToolReturn(request.messages, reuse.facts)));
 }
 
 function claimCompaction(ctx, candidate, sameScope) {
@@ -731,7 +740,7 @@ function planConversation(ctx, candidate, sameScope) {
   if (compaction?.claim) return { action: "compact" };
   const compactionSwitchMode = resolveCompactionSwitchMode(options.compactionSwitchMode);
   const plan = decideTurn(candidate, {
-    messages: request.messages, digests: inputDigests(), history, derived, sameScope, compactionSwitchMode,
+    messages: request.messages, digests: inputDigests(), history, facts: reuse.facts, derived, sameScope, compactionSwitchMode,
     isolated: Boolean(reuse.sidechat && !reuse.sidechat.opening && reuse.sidechat.key === candidate.key),
     restarted: Boolean(history && !nativeReturn && reuse.checks.restarted(candidate)),
     deltaInput: run.deltaInput && !reuse.sidechat, toolReturn: nativeReturn ? incoming : null, now: options.clock.now(),
@@ -746,7 +755,7 @@ function planConversation(ctx, candidate, sameScope) {
     } else if (!sameScope || plan.action !== "reuse" || !["matched", "system_shift", "memory_shift"].includes(plan.kind)) {
       throw unconfirmedToolResult();
     } else if (!candidate.heldTool && plan.kind !== "memory_shift") {
-      const echo = request.messages.find((m, i) => i >= plan.start && classifyMessage(m) === "core");
+      const echo = request.messages.find((_, i) => i >= plan.start && reuse.facts[i].kind === "core");
       if (!candidate.replyHash || replyDigest(echo) !== candidate.replyHash) throw unconfirmedToolResult();
     }
     plan.missing = "reject";
@@ -834,13 +843,13 @@ async function recoverTools(ctx, candidate, plan, { allowHostRestart = false } =
     if (!toolBridgeHub.invocations?.legacyRecoveryReady?.()) reject("legacy_ledger");
   }
   const hostRestart = allowHostRestart || reuse.checks.restarted(candidate);
-  const input = recoveryInput(candidate, latestToolReturn(request.messages, candidate), request.messages, inputDigests(),
-    bridgeClientRoot, run.verifiedRoot, reject, { allowHostRestart: hostRestart });
+  const input = recoveryInput(candidate, latestToolReturn(request.messages, candidate, reuse.facts), request.messages, inputDigests(),
+    bridgeClientRoot, run.verifiedRoot, reject, { allowHostRestart: hostRestart }, reuse.facts);
   checkRecoverySource(candidate);
   const history = candidate.filteredToolHistory ? withoutToolHistory(input.history) : input.history;
   if (candidate.filteredToolHistory) {
     for (const index of input.selected)
-      if (isHistoryImageEcho(request.messages[index], request.messages[index - 1])) input.selected.delete(index);
+      if (isHistoryImageEcho(request.messages[index], request.messages[index - 1], reuse.facts[index])) input.selected.delete(index);
   }
   const prompt = buildPrompt(promptMessages(history), {
     toolInstruction: [responseDirective, cwdNote, HISTORY_RECOVERY_INSTRUCTION].filter(Boolean).join("\n"),
@@ -875,7 +884,7 @@ async function recoverClosedBatch(ctx, candidate, sameScope, prepareDevice) {
       || !ctx.realtimeAvailable || run.files?.length || toolChoiceRequiresCall(request.toolChoice)
       || !sameExecutor(candidate, run.conversation) || (run.responseId && options.conversations.responses.has(run.responseId)))
       throw unconfirmedToolResult();
-    const input = hostRestartInput(candidate, incoming, request.messages, reuse.inputDigests(), bridgeClientRoot);
+    const input = hostRestartInput(candidate, incoming, request.messages, reuse.inputDigests(), bridgeClientRoot, reuse.facts);
     if (!input) throw unconfirmedToolResult();
     const cached = options.device.peek?.(ctx.session);
     let deviceId = cached?.id || candidate.target?.deviceId || "";
@@ -921,7 +930,7 @@ async function recoverClosedBatch(ctx, candidate, sameScope, prepareDevice) {
     || toolChoiceRequiresCall(request.toolChoice) || ids.size !== point.count
     || hashDigests([...ids].sort()) !== point.batchHash || hashDigests([bridgeClientRoot]) !== point.rootHash
     || !options.conversations.canRecover(candidate, run.responseId)) throw unconfirmedToolResult();
-  const input = classifyLateToolReturn(candidate, { ids }, request.messages, reuse.inputDigests());
+  const input = classifyLateToolReturn(candidate, { ids }, request.messages, reuse.inputDigests(), { facts: reuse.facts });
   if (!input?.indexes.size) throw unconfirmedToolResult("请提供能核对本批次的完整历史和新问题。");
   reuse.closedBatch = point;
   await recoverQuestion(ctx, candidate, input.indexes, prepareDevice, "上一次工具操作的结果未确认。");
@@ -969,7 +978,7 @@ async function recoverCancelled(ctx, candidate, sameScope, prepareDevice) {
     observe("scope_rejected");
     throw unconfirmedToolResult();
   }
-  const input = classifyLateToolReturn(candidate, offer, request.messages, reuse.inputDigests());
+  const input = classifyLateToolReturn(candidate, offer, request.messages, reuse.inputDigests(), { facts: reuse.facts });
   if (!input) {
     observe("history_rejected");
     throw unconfirmedToolResult();
@@ -1008,14 +1017,16 @@ function prepareReuseInput(ctx, candidate, plan, sameScope) {
       historyBlocked(candidate, "branch_unavailable", plan.invalid?.mismatch);
     // 核验后的续聊已有独立的投递视图，其余受保护分支仍剥离全部工具轨迹。
     const protect = candidate.heldTool || candidate.filteredToolHistory;
-    const history = reuse.freshHistory ?? (protect ? withoutToolHistory(request.messages) : request.messages);
-    const visible = promptMessages(history, Boolean(options.toolBridge));
+    const history = reuse.freshHistory ?? (protect ? withoutToolHistory(request.messages, reuse.facts) : request.messages);
+    const facts = reuse.freshFacts ?? (history.length === request.messages.length ? reuse.facts : turnFactsOf(history));
+    const visible = promptMessages(history, Boolean(options.toolBridge), { facts });
     // 普通首问分支也叫 fresh_branch。只有 freshBranchPlan 核验过的续聊可收缩历史。
     const resume = plan.kind === "fresh_branch" && Boolean(reuse.freshHistory);
     let keptUsers;
     const prompt = buildPrompt(visible, {
       toolInstruction: promptInstruction, nonce: options.ids.uuid(),
-      allowTruncation: resume, priorityUserIndex: resume ? visible.findLastIndex(isUserPrompt) : undefined,
+      allowTruncation: resume, priorityUserIndex: resume
+        ? (visible.length === history.length ? facts.findLastIndex(fact => fact.active) : visible.findLastIndex(isUserPrompt)) : undefined,
       onTruncate: indexes => { keptUsers = indexes; },
     });
     if (protect || keptUsers) {
@@ -1029,7 +1040,7 @@ function prepareReuseInput(ctx, candidate, plan, sameScope) {
       let index = 0;
       reuse.branchIndexes = new Set();
       request.messages.forEach((m, i) => {
-        if (m !== view[index] || (protect && isHistoryImageEcho(m, request.messages[i - 1]))) return;
+        if (m !== view[index] || (protect && isHistoryImageEcho(m, request.messages[i - 1], reuse.facts[i]))) return;
         if (m.role === "user" && (!keptUsers || keptUsers.has(index))) reuse.branchIndexes.add(i);
         index++;
       });
@@ -1048,9 +1059,10 @@ function prepareReuseInput(ctx, candidate, plan, sameScope) {
     checkMemorySource(candidate);
   } else {
     reuse.deltaMessages = request.messages.slice(plan.start);
-    if (isContextOnly(reuse.deltaMessages, 0, isPassiveUser)) historyBlocked(candidate, "snapshot_only");
-    if (plan.kind !== "repeated") checkReplyEcho(ctx, candidate, reuse.deltaMessages);
-    if (plan.kind !== "reconciled") matchReturn(ctx, candidate);
+    const deltaFacts = deltaFactsOf(request.messages, reuse.deltaMessages, reuse.facts);
+    if (isContextOnly(reuse.deltaMessages, 0, isPassiveUser, deltaFacts)) historyBlocked(candidate, "snapshot_only");
+    if (plan.kind !== "repeated") checkReplyEcho(ctx, candidate, reuse.deltaMessages, deltaFacts);
+    if (plan.kind !== "reconciled") matchReturn(ctx, candidate, deltaFacts);
   }
 }
 
@@ -1177,7 +1189,7 @@ async function reuseConversation(ctx) {
   }
   if (reuse.historyRecovery && !devicePrepared) await prepareDevice();
   if (nativeReturn && !devicePrepared) throw unconfirmedToolResult();
-  if (!key && (isContextOnly(ctx.request.messages, 0, isPassiveUser) || hasPassiveOnlyTail(ctx.request.messages)))
+  if (!key && (isContextOnly(ctx.request.messages, 0, isPassiveUser, reuse.facts) || hasPassiveOnlyTail(ctx.request.messages, reuse.facts)))
     throw historyBlockError({}, "snapshot_only");
 }
 
@@ -1189,6 +1201,7 @@ export async function prepareTurnReuse({
   realtimeClient = options.realtime, realtimeAvailable, requestNo, toolBridgeHub = options.toolBridge,
   toolBridge, bridgeClientRoot, promptInstruction, responseDirective, cwdNote,
 }) {
+  const facts = turnFactsOf(request.messages, run.turnInput);
   const hasPending = jamId => {
     // 选路也会查询其他分支。只结算已取得租约的当前 jam，父桥和竞争者保持只读。
     if (jamId && reuse.acquired?.entry?.jamId === jamId && !reuse.acquired.busy && reuse.acquired.isCurrent?.() === true
@@ -1198,17 +1211,17 @@ export async function prepareTurnReuse({
   };
   // 设备请求可能已在隧道登记，但尚未进入工具桥队列。
   const hasReservation = jamId => toolBridgeHub?.invocations?.hasPendingForJam?.(jamId);
-  const sidechat = inspectSidechat(request.messages);
+  const sidechat = inspectSidechat(request.messages, facts);
   if (sidechat && (run.deltaInput || run.reuseEntry || request.previousResponseId || !options.conversations
     || options.reuseEnabled === false || !toolBridgeHub || !realtimeAvailable || options.nativeBridgePrimary === false))
     throw unconfirmedToolResult();
-  const incoming = !sidechat?.opening && toolBridgeHub && realtimeClient ? latestToolReturn(request.messages) : null;
+  const incoming = !sidechat?.opening && toolBridgeHub && realtimeClient ? latestToolReturn(request.messages, facts) : null;
   const nativeReturn = incoming && options.nativeBridgePrimary !== false;
   if (nativeReturn && !incoming.userTail && !realtimeAvailable)
     throw new CapyError("upstream_unavailable", "Capy 实时通道暂时不可用，请稍后重试");
   let digests;
   const reuse = {
-    hasPending, hasReservation, sidechat,
+    facts, hasPending, hasReservation, sidechat,
     ownerHash: !request.previousResponseId && !run.conversation && run.reuseEntry?.ownerHash || executorHash(run.conversation),
     inputDigests: () => (digests ??= withToolChoice(compaction?.digests ?? messageDigestsOf(request.messages), request.toolChoice)),
     toolBridgeActive: Boolean(toolBridgeHub && realtimeAvailable && Array.isArray(request.tools)),

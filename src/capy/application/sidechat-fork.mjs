@@ -1,34 +1,34 @@
 import { textOfContent } from "../domain/chat.mjs";
 import { unconfirmedToolResult } from "../domain/errors.mjs";
 import { hashDigests, memoryPrefix, replyDigest } from "./history-digest.mjs";
-import { classifySyntheticToolResult, isToolImageEchoText } from "../adapters/compat/client-messages.mjs";
 import { matchesHeldCheckpoint, verifiedOffer } from "./tool-recovery.mjs";
-import {
-  inspectMessage, isSyntheticToolResult, isSystemRole, isUserPrompt, messageTextWithoutAttachments,
-} from "./turn-projection.mjs";
+import { messageTextWithoutAttachments, turnFactsOf } from "./turn-projection.mjs";
 
-export { isSyntheticToolResult, isUserPrompt as isQuestion };
+export { isSyntheticToolResult, isUserPrompt as isQuestion } from "./turn-projection.mjs";
 
 function reject() {
   throw unconfirmedToolResult("无法核对侧边对话继承的完整工具批次和新问题，已保留原会话。");
 }
 
-function auxiliary(message, previous) {
+function auxiliary(message, fact) {
   if (message.toolCallId || message.toolCalls?.length) return false;
-  if (isSystemRole(message.role)) return true;
-  if (message.role !== "user") return false;
-  return inspectMessage(message, previous).kind !== "core" || isToolImageEchoText(textOfContent(message.content));
+  return fact.kind === "system" || (fact.role === "user" && (fact.kind !== "core" || fact.contextKind === "tool_image"));
+}
+
+function syntheticResult({ toolRelation }) {
+  return toolRelation?.kind === "result" && toolRelation.synthetic !== "none";
 }
 
 // 在普通回填识别前定位唯一继承批次。首问以后的助手消息只能由已建子线程核对。
-export function inspectSidechat(messages) {
-  const result = messages.findIndex(isSyntheticToolResult);
+export function inspectSidechat(messages, facts) {
+  const input = turnFactsOf(messages, facts);
+  const result = input.findIndex(syntheticResult);
   if (result < 0) return;
   let first = result;
   const groups = [];
   for (let i = result - 1; i >= 0; i--) {
     const m = messages[i];
-    if (auxiliary(m, messages[i - 1])) continue;
+    if (auxiliary(m, input[i])) continue;
     if (m.role !== "assistant" || !m.toolCalls?.length || m.toolCallId) break;
     first = i;
     groups.push(m);
@@ -41,29 +41,32 @@ export function inspectSidechat(messages) {
   let question, next = messages.length;
   for (let i = result; i < messages.length; i++) {
     const m = messages[i];
-    if (auxiliary(m, messages[i - 1])) continue;
+    if (auxiliary(m, input[i])) continue;
     if (m.role === "tool") {
-      if (question !== undefined || m.toolCalls?.length || classifySyntheticToolResult(m) !== "fork" || !remaining.delete(m.toolCallId)) reject();
+      if (question !== undefined || m.toolCalls?.length || input[i].toolRelation?.synthetic !== "fork" || !remaining.delete(m.toolCallId)) reject();
     } else if (m.role === "assistant") {
       next = i;
       break;
     } else {
-      if (remaining.size || question !== undefined || !isUserPrompt(m)) reject();
+      if (remaining.size || question !== undefined || !input[i].active) reject();
       question = i;
     }
   }
-  if (question === undefined || remaining.size || messages.slice(next).some(isSyntheticToolResult)) reject();
+  if (question === undefined || remaining.size) reject();
+  for (let i = next; i < input.length; i++) if (syntheticResult(input[i])) reject();
   const echo = { role: "assistant", content: groups.map(m => textOfContent(m.content)).join(""), toolCalls: calls };
   return { first, ids, echo, question, opening: next === messages.length, batchHash: hashDigests([...ids].sort()) };
 }
 
-export function verifiedPrefix(entry, fork, messages, digests) {
+export function verifiedPrefix(entry, fork, messages, digests, facts) {
   const prior = entry.sentHistory;
   if (!prior || !entry.replyHash || !entry.sentCount || !entry.prefixHash || prior.count > entry.sentCount) return false;
+  const goal = turnFactsOf(messages, facts).findIndex(fact => fact.active);
+  if (goal < 0) return false;
   function matches(end, echo) {
     if (replyDigest(echo) !== entry.replyHash) return false;
     const prefix = digests.slice(0, end).filter(d => d !== "system");
-    if (prefix[0] !== prior.first || !messages.slice(0, end).some(isUserPrompt)) return false;
+    if (prefix[0] !== prior.first || goal >= end) return false;
     return (prefix.length === prior.count && hashDigests(prefix) === prior.hash)
       || (prefix.length === prior.count - 1 && prior.withoutMemory && memoryPrefix(messages, digests, end) === prior.withoutMemory);
   }
@@ -96,7 +99,7 @@ export function parentMatchesDisk(ctx, parent) {
 }
 
 // 同步读取父核对点，跨过这个边界只保留子键和输入证据。父回填可立即推进或释放原桥。
-export function sidechatScope(ctx, scope, verifyParent) {
+export function sidechatScope(ctx, scope, verifyParent, facts = ctx.facts ?? ctx.reuse.facts ?? ctx.run.turnInput) {
   const { options, account, session, modelId, bridgeClientRoot, request, reuse } = ctx;
   const { sidechat: fork, targetKey, inputDigests } = reuse;
   const registry = options.conversations;
@@ -120,18 +123,19 @@ export function sidechatScope(ctx, scope, verifyParent) {
   });
   if (!parent || (verifyParent && !verifyParent(parent)) || !verifiedOffer(ctx, parent, fork)
     || !parentMatchesDisk(ctx, parent)) reject();
-  const boundary = verifiedPrefix(parent, fork, request.messages, digests);
+  const boundary = verifiedPrefix(parent, fork, request.messages, digests, facts);
   if (!boundary) reject();
   fork.first = boundary;
   return child;
 }
 
 // 原输入只用于核对与下标。投递视图去掉工具轨迹、图片回声和历史附件，尾部只取新问题。
-export function sidechatMessages(messages, fork) {
+export function sidechatMessages(messages, fork, facts) {
+  const input = turnFactsOf(messages, facts);
   const history = [];
   for (let i = 0; i < fork.first; i++) {
     const m = messages[i];
-    if (m.role === "tool" || m.toolCalls?.length || (m.role === "user" && auxiliary(m, messages[i - 1]))) continue;
+    if (m.role === "tool" || m.toolCalls?.length || (m.role === "user" && auxiliary(m, input[i]))) continue;
     const content = messageTextWithoutAttachments(m);
     if (content.trim()) history.push({ role: m.role, content });
   }

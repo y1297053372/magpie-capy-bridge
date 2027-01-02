@@ -1,5 +1,5 @@
 import { textOfContent } from "../domain/chat.mjs";
-import { isPassiveUser, isSystemRole, isTurnUpdate } from "./turn-projection.mjs";
+import { isSystemRole, turnFactsOf } from "./turn-projection.mjs";
 import { classifyContextMessage, isCompactionSummaryHead } from "../adapters/compat/client-messages.mjs";
 
 export function resolveCompactionSwitchMode(value) {
@@ -30,8 +30,9 @@ export function isCompactionSummaryMessage(message) {
 
 // start > 0 表示检查点外有追加，追加段只能含用户输入和系统消息。
 // start === 0 时只要求最后一段用户输入含新问题，工具配对始终覆盖整份历史。
-export function hasValidCompactionTail(messages, start = 0) {
+export function hasValidCompactionTail(messages, start = 0, facts) {
   if (!Array.isArray(messages) || !Number.isSafeInteger(start) || start < 0 || start >= messages.length) return false;
+  const input = turnFactsOf(messages, facts);
   const pending = new Set();
   let first, tail = start;
   for (let i = 0; i < messages.length; i++) {
@@ -42,7 +43,7 @@ export function hasValidCompactionTail(messages, start = 0) {
     if (isSystemRole(role)) continue;
     first ??= i;
     if (plainUser(message)) {
-      if (pending.size && !isTurnUpdate(message)) return false;
+      if (pending.size && !input[i].turnUpdate) return false;
       continue;
     }
     if (start > 0 && i >= start) return false;
@@ -58,9 +59,10 @@ export function hasValidCompactionTail(messages, start = 0) {
     } else return false;
   }
   if (pending.size) return false;
-  // 仅检查末段。摘要本身或它后面的独立快照都不能替代新问题。
+  // 仅检查末段。摘要、独立快照和预处理后的附件标签都不能替代新问题。
   for (let i = messages.length - 1; i >= tail; i--) {
-    if (isSystemRole(messages[i].role) || isPassiveUser(messages[i])) continue;
+    const fact = input[i];
+    if (fact.passive || !fact.active) continue;
     if (i !== first || !isCompactionSummaryMessage(messages[i])) return true;
   }
   return false;

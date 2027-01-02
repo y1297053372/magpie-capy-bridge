@@ -7,11 +7,12 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { extractClientWorkDirFromMessages, parseRequestSessionIdentity } from "../src/capy/adapters/compat/client-identity.mjs";
 import {
-  classifySyntheticToolResult, isBackgroundNoticeMessage, isCompactionSummaryHead,
+  classifySyntheticToolResult, hasValidContextSource, isBackgroundNoticeMessage, isCompactionSummaryHead,
+  isTruncatedMemorySnapshot, workDirFromSnapshot,
 } from "../src/capy/adapters/compat/client-messages.mjs";
 import { collectAttachments, isToolImageEcho, toolImagesByCall } from "../src/capy/application/attachments.mjs";
 import { settleMatchedResults } from "../src/capy/application/tool-session.mjs";
-import { buildTurnInput, isPassiveUser, promptMessages } from "../src/capy/application/turn-projection.mjs";
+import { buildTurnInput, isPassiveUser, latestWorkDirFromFacts, promptMessages } from "../src/capy/application/turn-projection.mjs";
 import { latestToolReturn } from "../src/capy/application/tool-recovery.mjs";
 import { namedImageReturn } from "./fixtures/multimodal-read.mjs";
 import { decideTurn, hasPassiveOnlyTail } from "../src/capy/application/turn-decision.mjs";
@@ -22,6 +23,42 @@ import { parseResponsesRequest } from "../src/capy/protocol/responses.mjs";
 const imageUrl = "data:image/png;base64,AA==";
 const imagePart = type => ({ type, url: imageUrl });
 const marker = { type: "text", text: "Attached image(s) from tool result:" };
+
+test("来源证据只接受已知类型与合法参数，内部回声和推断快照不冒充显式声明", () => {
+  const user = (content, source) => ({ role: "user", content, source });
+  const valid = { kind: "runtime_snapshot", version: "v1.2", replaces: false, replaced: true };
+  assert.equal(hasValidContextSource(valid), true);
+  assert.equal(buildTurnInput([user("context", valid)])[0].provenance, "explicit");
+  for (const source of [
+    undefined, null, {}, { kind: "unverified" }, { kind: "unknown" }, { ...valid, version: 65536 },
+    { ...valid, version: "broken" }, { ...valid, replaces: 1 }, { ...valid, replaced: "false" },
+  ]) {
+    assert.equal(hasValidContextSource(source), false);
+    assert.equal(buildTurnInput([user("hello", source)])[0].provenance, "protocol");
+  }
+  const internal = { kind: "tool-image-echo" };
+  const snapshot = "MNEMON RUNTIME MEMORY SNAPSHOT\r\nUSER.md (user profile) …";
+  assert.equal(isTruncatedMemorySnapshot(snapshot), true);
+  assert.equal(isTruncatedMemorySnapshot(snapshot + "\nquestion"), false);
+  assert.equal(hasValidContextSource(internal), false);
+  const facts = buildTurnInput([user("preview", internal), user(snapshot), user([marker, imagePart("image")])]);
+  assert.deepEqual(facts.map(f => f.provenance), ["compat", "compat", "compat"]);
+  assert.deepEqual(facts.map(f => f.kind), ["tool_image_echo", "snapshot", "tool_image_echo"]);
+});
+
+test("工作目录优先从同批事实倒查，缺省或长度失配仍使用原消息的独立目录声明", () => {
+  const messages = ["user", "developer", "system", "assistant", "tool"].map(role => ({
+    role, content: 'Current working directory: "F:/project/' + role + '".',
+  }));
+  const facts = buildTurnInput(messages);
+  assert.deepEqual(facts.map(f => f.workDir), messages.map(workDirFromSnapshot));
+  assert.equal(latestWorkDirFromFacts(facts), "F:/project/system");
+  assert.equal(latestWorkDirFromFacts(facts.slice(3)), "");
+  const guarded = messages.map(({ role }) => ({ role, get content() { assert.fail("重复读取目录"); } }));
+  assert.equal(extractClientWorkDirFromMessages(guarded, facts), "F:/project/system");
+  assert.equal(extractClientWorkDirFromMessages(messages, facts.slice(0, 1)), "F:/project/system");
+  assert.equal(extractClientWorkDirFromMessages(messages), "F:/project/system");
+});
 
 test("目录来源仅接受独立快照，正文引用和混合输入不能覆盖有效目录头", () => {
   const dir = dirname(fileURLToPath(import.meta.url));

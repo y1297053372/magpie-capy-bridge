@@ -12,7 +12,7 @@ import {
 import { ToolBridgeHub } from "../src/capy/application/tool-bridge.mjs";
 import { decideTurn } from "../src/capy/application/turn-decision.mjs";
 import { declaredHistory } from "../src/capy/application/turn-history.mjs";
-import { classifyMessage } from "../src/capy/application/turn-projection.mjs";
+import { buildTurnInput, classifyMessage } from "../src/capy/application/turn-projection.mjs";
 import { PROMPT_CHAR_LIMIT, textOfContent } from "../src/capy/domain/chat.mjs";
 import { CapyError } from "../src/capy/domain/errors.mjs";
 
@@ -77,6 +77,25 @@ test("只从连续末尾用户段取问题，追加范围不跨越确认或旧�
   for (const messages of [[], [summary, update], [system, developer], [question, ack, update],
     [...prefix, update], [...short, { ...question, toolCallId: "t" }], [{ ...question, toolCalls: [{ id: "t" }] }]])
     assert.equal(hasValidCompactionTail(messages), false);
+});
+
+test("压缩尾段复用整份历史的更新和提问事实，工具配对仍覆盖追加边界之前", () => {
+  const prefix = [summary, calls("a", "b"), result("b"), update, result("a")];
+  const image = user([{ type: "image_url", url: "data:image/png;base64,AA==" }]);
+  for (const [tail, expected] of [
+    [[image, system, update], false], [[image, question, update], true],
+    [[user([{ type: "text", text: "[图片: demo.png]" }])], false],
+    [[question, result("a")], false],
+  ]) {
+    const messages = [...prefix, ...tail];
+    const facts = buildTurnInput(messages);
+    const guarded = messages.map(m => ({ ...m, get content() { assert.fail("重复判定压缩消息"); } }));
+    for (const start of [0, prefix.length]) {
+      assert.equal(hasValidCompactionTail(messages, start), expected);
+      assert.equal(hasValidCompactionTail(guarded, start, facts), expected);
+      assert.equal(hasValidCompactionTail(messages, start, facts.slice(1)), expected);
+    }
+  }
 });
 
 test("工具核对覆盖整个历史，允许并行回填乱序，拒绝孤立、缺失、重复和跨问题回填", () => {

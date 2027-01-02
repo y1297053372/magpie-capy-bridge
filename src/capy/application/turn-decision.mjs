@@ -1,6 +1,6 @@
 import { phaseOfEntry, THREAD_PHASE } from "../domain/thread-fsm.mjs";
 import { findPrefixMismatch, hashDigests, replyDigest, shiftedHistoryOffset } from "./conversation.mjs";
-import { classifyMessage, isPassiveUser, isSnapshotOnly, isSystemRole, isTurnUpdate } from "./turn-projection.mjs";
+import { isPassiveUser, isSnapshotOnly, isSystemRole, isTurnUpdate, turnFactsOf } from "./turn-projection.mjs";
 
 const STALE_PROBE_MS = 300_000;
 
@@ -13,12 +13,16 @@ export function hasInterruptedTurn(entry) {
 }
 
 // 仅略过普通答复回声。调用、回填和合成图片仍按各自路径处理。
-export function isContextOnly(messages, start = 0, isUpdate = isSnapshotOnly) {
+export function isContextOnly(messages, start = 0, isUpdate = isSnapshotOnly, facts) {
+  const field = isUpdate === isSnapshotOnly ? "snapshotOnly" : isUpdate === isTurnUpdate ? "turnUpdate"
+    : isUpdate === isPassiveUser ? "passive" : undefined;
+  const input = field && turnFactsOf(messages, facts);
   let found = false;
   for (let i = start; i < messages.length; i++) {
     const message = messages[i];
     if (message.role === "assistant" && !message.toolCalls?.length) continue;
-    if (isSystemRole(message.role) || (message.role === "user" && isUpdate(message, i, messages))) {
+    if (isSystemRole(message.role) || (message.role === "user"
+      && (field ? input[i][field] : isUpdate(message, i, messages)))) {
       found = true;
       continue;
     }
@@ -29,24 +33,21 @@ export function isContextOnly(messages, start = 0, isUpdate = isSnapshotOnly) {
 
 // 新建或未命中复用映射时，若最后一条普通助手答复之后仅剩时钟、后台通知、记忆或快照等被动消息，
 // 同样没有本轮实际用户问题，不能静默新建线程。
-export function hasPassiveOnlyTail(messages) {
+export function hasPassiveOnlyTail(messages, facts) {
   if (!Array.isArray(messages) || !messages.length) return false;
-  let lastNonUser = -1;
+  const input = turnFactsOf(messages, facts);
   let hasUserTail = false;
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i];
     if (isSystemRole(message.role)) continue;
     if (message.role === "user" && !message.toolCallId && !message.toolCalls?.length) {
+      if (!input[i].passive) return false;
       hasUserTail = true;
       continue;
     }
-    lastNonUser = i;
-    break;
+    return hasUserTail && message.role === "assistant" && !message.toolCalls?.length;
   }
-  if (!hasUserTail || lastNonUser < 0) return false;
-  const anchor = messages[lastNonUser];
-  if (anchor.role !== "assistant" || anchor.toolCalls?.length) return false;
-  return isContextOnly(messages, lastNonUser + 1, isPassiveUser);
+  return false;
 }
 
 const reject = reason => ({ action: "reject", reason, probe: "none" });
@@ -123,10 +124,11 @@ export function decideTurn(entry, input) {
   const { messages, digests, history, derived, sameScope, deltaInput, toolReturn, now } = input;
   const state = phaseOfEntry(entry);
   if (state.phase === THREAD_PHASE.RETIRED) return reject("retired");
+  const facts = turnFactsOf(messages, input.facts ?? history?.facts);
   if (!entry?.jamId) {
     if (toolReturn) return reject("unconfirmed_tool");
-    if ((history && isContextOnly(messages, 0, isTurnUpdate)) || isContextOnly(messages, 0, isPassiveUser)
-      || hasPassiveOnlyTail(messages))
+    if ((history && isContextOnly(messages, 0, isTurnUpdate, facts)) || isContextOnly(messages, 0, isPassiveUser, facts)
+      || hasPassiveOnlyTail(messages, facts))
       return reject("snapshot_only");
     return { action: "create", start: 0, probe: "none" };
   }
@@ -157,16 +159,18 @@ export function decideTurn(entry, input) {
       return reject("tool_history");
     if (matched && !repeated && offset > 0 && entry.replyHash) {
       // 追加用户段可以省略答复。若带了回声，则不允许在它之前插入新的核心消息。
-      let firstCore = -1;
+      let firstCore = -1, insertedContext = false;
       for (let i = offset; i < messages.length; i++) {
         const m = messages[i];
-        if (classifyMessage(m, messages[i - 1]) !== "core") continue;
+        if (facts[i].kind !== "core") {
+          if (facts[i].kind !== "system") insertedContext = true;
+          continue;
+        }
         if (firstCore < 0) firstCore = i;
         if (m.role === "assistant") {
           if (i !== firstCore || m.toolCallId || m.name || replyDigest(m) !== entry.replyHash)
             return reject("memory_reply");
-          if (i > offset && messages.slice(offset, i).some(item => !isSystemRole(item.role))
-            && history.projectedBoundary?.(entry)) {
+          if (insertedContext && history.projectedBoundary?.(entry)) {
             // 旧前缀原样保留、在答复前增插上下文，也必须走只读换位核验。
             return changedTurn(entry, state, input, { prefixMatch: true });
           }
@@ -187,7 +191,7 @@ export function decideTurn(entry, input) {
     || (deltaInput && offset > 0 && entry.replyHash && replyDigest(messages[offset]) === entry.replyHash));
   const start = deltaInput && !includesPrefix ? 0 : repeated ? messages.length - 1 : offset;
   const update = history && !toolReturn && state.phase !== THREAD_PHASE.WAITING_TOOL ? isTurnUpdate : isSnapshotOnly;
-  if (isContextOnly(messages, start, update)) return reject("snapshot_only");
+  if (isContextOnly(messages, start, update, facts)) return reject("snapshot_only");
   const kind = repeated ? "repeated" : deltaInput ? "incremental" : !offset ? "retry"
     : raw && offset === entry.sentCount ? "matched" : "system_shift";
   return {

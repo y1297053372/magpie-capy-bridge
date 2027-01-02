@@ -1,7 +1,7 @@
 import { buildDeltaPrompt, buildPrompt, fitPromptText, textOfContent } from "../domain/chat.mjs";
 import { CapyError } from "../domain/errors.mjs";
 import { sidechatMessages } from "./sidechat-fork.mjs";
-import { classifyMessage, promptMessages } from "./turn-projection.mjs";
+import { promptMessages, turnFactsOf } from "./turn-projection.mjs";
 
 const SIDECHAT_INSTRUCTION = "这是独立的对话分支。历史只供参考，旧工具操作可能已执行，结果未知。请只用文字回答新问题，不要调用工具、重放旧操作或断言操作已经完成。";
 
@@ -19,8 +19,19 @@ export function stripLeadingAssistantEcho(messages) {
   return messages.slice(start);
 }
 
-export function extractUserFollowupText(messages) {
-  if (messages.length === 0 || !messages.every((message) => message?.role === "user"))
+// 恢复和记忆换位可能只选取部分下标。只有原消息的连续尾段能沿用同一批事实。
+export function deltaFactsOf(messages, delta, facts) {
+  const offset = messages.length - delta.length;
+  if (offset < 0 || (delta !== messages && !delta.every((m, i) => m === messages[offset + i])))
+    return turnFactsOf(delta);
+  const input = turnFactsOf(messages, facts);
+  return offset ? input.slice(offset) : input;
+}
+
+export function extractUserFollowupText(messages, facts) {
+  // 可见消息已经筛过。保留随问题投递的上下文和附件标签，只需核对角色。
+  const input = Array.isArray(facts) && facts.length === messages.length ? facts : messages;
+  if (messages.length === 0 || !input.every(message => message?.role === "user"))
     return "";
   return messages.map((message) => textOfContent(message.content).trim()).filter(Boolean).join("\n\n");
 }
@@ -29,17 +40,19 @@ export function extractUserFollowupText(messages) {
 export function buildTurnPrompt({
   request, run, reused, entry, deltaMessages, continuation, historyKind, transition,
   interruptedRecovery, timedOutRecovery, compactionNotice, nativeBridgePrimary,
-  toolHash, toolInstruction, promptInstruction, turnInstruction, ids, sidechat, toolBridgeHub,
+  toolHash, toolInstruction, promptInstruction, turnInstruction, ids, sidechat, toolBridgeHub, facts = run.turnInput,
 }) {
   let prompt = "";
   if (reused && !continuation) {
+    const deltaFacts = deltaFactsOf(request.messages, deltaMessages, facts);
     const visible = promptMessages(deltaMessages, Boolean(toolBridgeHub), {
-      includeUpdates: historyKind === "memory_shift" && !sidechat,
+      includeUpdates: historyKind === "memory_shift" && !sidechat, facts: deltaFacts,
     });
     const followup = run.deltaInput && !sidechat ? visible : stripLeadingAssistantEcho(visible);
-    const deltaText = () => extractUserFollowupText(followup) || buildDeltaPrompt(followup, 0);
+    const userText = () => extractUserFollowupText(followup, followup.length === deltaMessages.length ? deltaFacts : undefined);
+    const deltaText = () => userText() || buildDeltaPrompt(followup, 0);
     if (interruptedRecovery) {
-      prompt = [HISTORY_RECOVERY_INSTRUCTION, extractUserFollowupText(followup)].join("\n\n");
+      prompt = [HISTORY_RECOVERY_INSTRUCTION, userText()].join("\n\n");
     } else if (!nativeBridgePrimary && entry.toolHash && !toolHash) {
       if (run.reuseEntry || run.deltaInput || historyKind === "memory_shift" || entry.filteredToolHistory) {
         prompt = deltaText();
@@ -67,12 +80,13 @@ export function buildTurnPrompt({
   if (!reused) {
     if (sidechat) {
       if (!sidechat.opening) throw new CapyError("invalid_request", "无法确认侧边对话的原线程，已停止重建");
-      prompt = buildPrompt(sidechatMessages(request.messages, sidechat), {
+      prompt = buildPrompt(sidechatMessages(request.messages, sidechat, facts), {
         toolInstruction: [turnInstruction, SIDECHAT_INSTRUCTION].filter(Boolean).join("\n"), nonce: ids.uuid(), allowTruncation: false,
       });
       if (prompt === null) throw new CapyError("invalid_request", "侧边对话文字历史过长，请另开会话并补充必要背景");
     } else {
-      prompt = transition?.prompt ?? buildPrompt(promptMessages(request.messages, Boolean(toolBridgeHub)), { toolInstruction: promptInstruction, nonce: ids.uuid() });
+      prompt = transition?.prompt ?? buildPrompt(promptMessages(request.messages, Boolean(toolBridgeHub), { facts }),
+        { toolInstruction: promptInstruction, nonce: ids.uuid() });
     }
   }
   if (compactionNotice && reused)
@@ -87,15 +101,16 @@ export function buildTurnPrompt({
 
 // 附件按原始下标选取，不能用剥离回声后的长度。恢复和记忆换位可以选择不连续的消息。
 export function selectAttachmentScope({
-  messages, deltaMessages, reused, interruptedRecovery, timedOutRecovery, historyRecovery, memoryTurn, sidechat, branchIndexes,
+  messages, deltaMessages, reused, interruptedRecovery, timedOutRecovery, historyRecovery, memoryTurn, sidechat, branchIndexes, facts,
 }) {
   if (branchIndexes) return { selectedIndexes: branchIndexes, deltaStart: 0 };
   if (sidechat?.opening) return { selectedIndexes: new Set([sidechat.question]), deltaStart: sidechat.question };
   if (sidechat) {
+    const input = turnFactsOf(messages, facts);
     const deltaStart = memoryTurn?.indexes[0] ?? messages.length - deltaMessages.length;
     const selectedIndexes = new Set();
     for (let i = deltaStart; i < messages.length; i++) {
-      if (messages[i].role === "user" && classifyMessage(messages[i]) === "core") selectedIndexes.add(i);
+      if (input[i].role === "user" && input[i].kind === "core" && !input[i].passive) selectedIndexes.add(i);
     }
     return { selectedIndexes, deltaStart };
   }

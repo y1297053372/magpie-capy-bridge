@@ -5,8 +5,9 @@ import { join } from "node:path";
 import test from "node:test";
 import { FileConversationStore } from "../src/capy/adapters/capy/conversation-store.mjs";
 import { beginThreadTransition } from "../src/capy/application/thread-transition.mjs";
-import { decideTurn } from "../src/capy/application/turn-decision.mjs";
+import { decideTurn, hasPassiveOnlyTail } from "../src/capy/application/turn-decision.mjs";
 import { declaredHistory } from "../src/capy/application/turn-history.mjs";
+import { buildTurnInput } from "../src/capy/application/turn-projection.mjs";
 import { ChatUseCase } from "../src/capy/application/chat.mjs";
 import {
   DEFAULT_THREAD_TTL_MS,
@@ -810,6 +811,30 @@ async function turnCase(c) {
   return { ...f, run, messages, entry };
 }
 
+test("声明历史保留回填标志，决策直接复用显式或历史中的被动尾段事实", () => {
+  const opening = [{ role: "user", content: "首问" }];
+  const first = messageDigestsOf(opening);
+  const initial = buildTurnInput(opening);
+  assert.equal(declaredHistory(opening, first, true, initial).firstTurn, true);
+  assert.equal(declaredHistory(opening, first, true, true).firstTurn, false);
+  assert.equal(declaredHistory(opening, first, true, true, initial).firstTurn, false);
+
+  let reads = 0;
+  const messages = [...opening, { role: "assistant", content: "答复" },
+    { role: "user", get content() { reads++; return memorySnapshot.content; } }];
+  const digests = messageDigestsOf(messages);
+  const expected = decideTurn(null, { messages, digests });
+  const facts = buildTurnInput(messages);
+  const history = declaredHistory(messages, digests, true, facts);
+  assert.equal(history.facts, facts);
+  assert.equal(expected.reason, "snapshot_only");
+  reads = 0;
+  assert.equal(hasPassiveOnlyTail(messages, facts), true);
+  assert.deepEqual(decideTurn(null, { messages, digests, facts }), expected);
+  assert.deepEqual(decideTurn(null, { messages, digests, history }), expected);
+  assert.equal(reads, 0);
+});
+
 for (const c of turnCases) {
   test("会话决策：" + c.name, async () => {
     const { entry, messages, options } = await turnCase(c);
@@ -819,6 +844,10 @@ for (const c of turnCases) {
     const before = structuredClone({ messages, entry, digests });
     const decision = decideTurn(entry, input);
     assert.deepEqual(decision, decideTurn(entry, input));
+    const facts = buildTurnInput(messages);
+    const shared = declaredHistory(messages, digests, true, facts);
+    assert.equal(shared.facts, facts);
+    assert.deepEqual(decideTurn(entry, { ...input, history: shared, facts }), decision);
     assert.deepEqual({ messages, entry, digests }, before);
     assert.equal(decision.action, c.reason ? "reject" : c.kind === "rewind" ? "fork" : "reuse");
     assert.equal(decision.kind, c.kind);

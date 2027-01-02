@@ -4,6 +4,7 @@ import test from "node:test";
 
 import * as conversation from "../src/capy/application/conversation.mjs";
 import * as historyDigest from "../src/capy/application/history-digest.mjs";
+import { buildTurnInput } from "../src/capy/application/turn-projection.mjs";
 
 const sha256Head = value => createHash("sha256").update(value).digest("hex").slice(0, 32);
 const message = (role, content, extra = {}) => ({ role, content, ...extra });
@@ -31,11 +32,13 @@ const {
   normalizedPoints,
   normalizedSentHistory,
   normalizedToolRecovery,
+  openingPromptOf,
   replyDigest,
   rewindPointOf,
   sentHistoryOf,
   shiftedHistoryOffset,
   validDigest,
+  withToolChoice,
 } = historyDigest;
 
 test("history-digest preserves the conversation re-export identities", () => {
@@ -195,6 +198,34 @@ test("memoryPrefix skips system and memory while tagging failed tools", () => {
   const expected = sha256Head([digests[1], "error-" + digests[2], digests[3]].join("\n"));
   assert.equal(memoryPrefix(messages, digests, messages.length, 4), expected);
   assert.equal(memoryPrefix(messages, digests, 2, 1), sha256Head(""));
+});
+
+test("复用事实后各前缀的 v1 序列化结果与 396fe65 基线一致", () => {
+  const messages = [
+    message("system", "initial"),
+    message("user", "runtime", { source: { kind: "runtime-context", version: 2 } }),
+    message("user", "inspect"),
+    message("user", memoryText),
+    message("user", "follow up"),
+    message("assistant", "", { toolCalls: [{ id: "r", name: "read", arguments: "{}" }] }),
+    message("tool", "read result", { toolCallId: "r" }),
+    message("user", [{ type: "image_url", url: "data:image/png;base64,QQ==" }]),
+    message("user", [{ type: "text", text: "[From the result of read (tool call r):]" },
+      { type: "input_image", url: "data:image/png;base64,QQ==" }]),
+    message("developer", "updated"),
+    message("user", [{ type: "text", text: "[图片: remote.png]", attachmentDigest: "remote" }]),
+  ];
+  const snapshots = messages.map((_, i) => {
+    const prefix = messages.slice(0, i + 1);
+    const digests = withToolChoice(messageDigestsOf(prefix), "required");
+    const facts = buildTurnInput(prefix);
+    const history = sentHistoryOf(prefix, digests, "F:/project/demo", undefined, facts);
+    assert.deepEqual(history, sentHistoryOf(prefix, digests, "F:/project/demo"));
+    assert.deepEqual(openingPromptOf(prefix, digests, facts), openingPromptOf(prefix, digests));
+    assert.deepEqual(historyProjectionOf(prefix, digests, facts), historyProjectionOf(prefix, digests));
+    return history;
+  });
+  assert.equal(sha256Head(JSON.stringify(snapshots)), "775b13a645b4d754864d2ecf1885f8f6");
 });
 
 test("sentHistoryOf records memory, root and turn-tail metadata", () => {

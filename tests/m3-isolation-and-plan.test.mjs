@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { classifySyntheticToolResult } from "../src/capy/adapters/compat/client-messages.mjs";
 import { collectAttachments } from "../src/capy/application/attachments.mjs";
-import { selectIsolatedBranch } from "../src/capy/application/branch-isolation.mjs";
+import { checkReturnWithQuestion, selectIsolatedBranch } from "../src/capy/application/branch-isolation.mjs";
 import { hashDigests, messageDigestsOf, replyDigest, sentHistoryOf } from "../src/capy/application/history-digest.mjs";
 import {
   inspectSidechat, isQuestion, isSyntheticToolResult, sidechatMessages, sidechatScope, verifiedPrefix,
@@ -36,9 +36,12 @@ const environment = user("<environment_context><cwd>F:/project/demo</cwd></envir
 const notice = user("<task_notification>done</task_notification>");
 const summary = user("The conversation so far was compacted\nEarlier details");
 
-test("侧聊只使用 compat 方言分类器，不保留旧模板、图片和提醒正则", () => {
+test("侧聊通过 TurnInput 复用 compat 方言分类器，不保留旧模板、图片和提醒正则", () => {
   const source = readFileSync(new URL("../src/capy/application/sidechat-fork.mjs", import.meta.url), "utf8");
-  assert.match(source, /classifySyntheticToolResult.*from "\.\.\/adapters\/compat\/client-messages\.mjs"/u);
+  const projection = readFileSync(new URL("../src/capy/application/turn-projection.mjs", import.meta.url), "utf8");
+  assert.match(projection, /classifySyntheticToolResult[^;]*from "\.\.\/adapters\/compat\/client-messages\.mjs"/u);
+  assert.match(source, /turnFactsOf[^;]*from "\.\/turn-projection\.mjs"/u);
+  assert.doesNotMatch(source, /classifySyntheticToolResult|isToolImageEchoText|inspectMessage/u);
   for (const literal of [
     "MNEMON RUNTIME MEMORY SNAPSHOT", "TOOL_OUTCOME_UNKNOWN", "The history inherited by this branch",
     "[image omitted", "request preview", "Attached image", "<system-reminder>", "<task", "job_list",
@@ -179,6 +182,48 @@ function branchFixture(sidechat) {
   };
   return { ctx, parent, registry, digests, select: () => selectIsolatedBranch(ctx, scope, false) };
 }
+
+test("普通分支与侧聊复用同批首问和追问事实，仍按原始前缀核对", () => {
+  for (const sidechat of [false, true]) {
+    const { ctx, parent, digests, select } = branchFixture(sidechat);
+    Object.assign(parent.toolRecovery, {
+      batchId: "batch", state: "offered", generation: 2, ownerRevision: 3, ownerHash: "owner",
+    });
+    const expected = select();
+    const facts = buildTurnInput(ctx.request.messages);
+    assert.deepEqual(selectIsolatedBranch(ctx, scope, false, facts.slice(1)), expected);
+    // 历史投影仍须读取媒体和来源，重新判定普通用户则会触及 name。
+    ctx.request.messages = ctx.request.messages.map(m => m.role === "user"
+      ? { ...m, get name() { assert.fail("重复判定用户消息"); } } : m);
+    assert.deepEqual(selectIsolatedBranch(ctx, scope, false, facts), expected);
+    ctx.reuse.facts = facts;
+    assert.deepEqual(select(), expected);
+    if (sidechat) {
+      assert.equal(verifiedPrefix(parent, ctx.reuse.sidechat, ctx.request.messages, digests, facts), 1);
+      assert.equal(sidechatScope(ctx, scope), expected.key);
+    }
+  }
+});
+
+test("带追问回填按原始尾段取回声事实，等长替换后仍须核对实际消息", () => {
+  const { ctx, parent } = branchFixture(false);
+  Object.assign(parent.toolRecovery, {
+    batchId: "batch", state: "offered", generation: 2, ownerRevision: 3, ownerHash: "owner",
+  });
+  ctx.run.conversationKey = scope;
+  ctx.reuse.ownerHash = parent.ownerHash;
+  const messages = ctx.request.messages = [goal, card, notice, result, question];
+  ctx.reuse.deltaMessages = messages.slice(1);
+  const batch = { userTail: true, calls: ["c"], results: [result] };
+  const check = () => checkReturnWithQuestion(ctx, parent, batch, { proof: true });
+  assert.doesNotThrow(check);
+  ctx.run.turnInput = buildTurnInput(messages);
+  messages[2] = { ...notice, get content() { assert.fail("重复判定回声中的通知"); } };
+  ctx.reuse.deltaMessages = messages.slice(1);
+  assert.doesNotThrow(check);
+  ctx.reuse.deltaMessages = [card, user("插入的问题"), result, question];
+  assert.throws(check, toolConflict);
+});
 
 test("旧版侧聊按 VERSION=1 公式取子键，逐项核对原桥且父条目只读", () => {
   const { ctx, parent, registry, digests, select } = branchFixture(true);

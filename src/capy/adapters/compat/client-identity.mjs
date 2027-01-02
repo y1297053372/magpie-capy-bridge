@@ -1,4 +1,5 @@
 import { digest } from "../../application/history-digest.mjs";
+import { latestWorkDirFromFacts } from "../../application/turn-projection.mjs";
 import { workDirFromSnapshot } from "./client-messages.mjs";
 
 function clean(value) {
@@ -116,8 +117,9 @@ export function resolveConversationIdentity(input, init, route = "") {
   };
 }
 
-export function extractClientWorkDirFromMessages(messages) {
+export function extractClientWorkDirFromMessages(messages, facts) {
   if (!Array.isArray(messages)) return "";
+  if (Array.isArray(facts) && facts.length === messages.length) return latestWorkDirFromFacts(facts);
   for (let i = messages.length - 1; i >= 0; i--) {
     const dir = workDirFromSnapshot(messages[i]);
     if (dir) return dir;

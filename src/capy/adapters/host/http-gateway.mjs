@@ -13,8 +13,7 @@ import { sameExecutor } from "../../application/response-lineage.mjs"
 import { sealToolCalls } from "../../application/turn-finalize.mjs"
 import { latestToolReturn } from "../../application/tool-recovery.mjs"
 import { refreshReturnSnapshot } from "../../application/turn-reuse.mjs"
-import { classifySyntheticToolResult } from "../compat/client-messages.mjs"
-import { isPassiveUser } from "../../application/turn-projection.mjs"
+import { buildTurnInput, hasSyntheticToolResultInFacts } from "../../application/turn-projection.mjs"
 import { applyResponseOptions, parseResponseOptions, responseFormatDirective } from "../../application/request-options.mjs"
 import { guardRegionRefusalStream } from "../../application/response-guards.mjs"
 import { learnToolLimits } from "../../application/tool-limits.mjs"
@@ -199,8 +198,8 @@ export function isExistingDirectory(value) {
 // 非 assistant 的运行时上下文快照发出，Codex CLI 则在 `<environment_context><cwd>...</cwd></environment_context>`
 // 中声明工作目录（换目录时追加新快照，取最后一条）；Magpie 的 x-magpie-work-dir 正则会连
 // 双引号和末尾句号一起抓走，因此以消息里的快照为优先精确源。
-export function extractDshWorkDir(messages) {
-  return extractClientWorkDirFromMessages(messages)
+export function extractDshWorkDir(messages, facts) {
+  return extractClientWorkDirFromMessages(messages, facts)
 }
 
 export function cleanHeaderWorkDir(raw) {
@@ -218,13 +217,13 @@ export function cleanHeaderWorkDir(raw) {
   return value
 }
 
-export function existingMessageRoot(messages) {
-  const fromMessage = extractDshWorkDir(messages)
+export function existingMessageRoot(messages, facts) {
+  const fromMessage = extractDshWorkDir(messages, facts)
   return isExistingDirectory(fromMessage) ? path.resolve(fromMessage.trim()) : ""
 }
 
-export function clientWorkDirOf(input, init, messages) {
-  const fromMessage = existingMessageRoot(messages)
+export function clientWorkDirOf(input, init, messages, facts) {
+  const fromMessage = existingMessageRoot(messages, facts)
   if (fromMessage) return fromMessage
   const fromHeader = cleanHeaderWorkDir(decodeHeaderPath(requestHeader(input, init, "x-magpie-work-dir")))
   if (isExistingDirectory(fromHeader)) return path.resolve(fromHeader)
@@ -399,27 +398,27 @@ async function encodeOutput(events, meta, usageState, { isResponses, stream, onC
 }
 
 // 复用边界由持锁的会话层决定。按原始消息下标延迟选择，允许发送时才补传前缀。
-function bindUploads(prepared, uploadAttachments, session, signal) {
+function bindUploads(prepared, uploadAttachments, session, signal, facts) {
   return async (start, end = Infinity, indexes) => {
     const selected = prepared.attachments.filter(a => a.messageIndex >= start && a.messageIndex < end
-      && (!indexes || indexes.has(a.messageIndex)) && !isPassiveUser(prepared.messages[a.messageIndex]))
+      && (!indexes || indexes.has(a.messageIndex)) && !facts[a.messageIndex].passive)
     if (!selected.length) return []
     const entries = await uploadAttachments(session, await prepared.materialize(selected, signal), signal)
     return entries.map(entry => entry.file)
   }
 }
 
-function previousResponse(conversations, responseId, messages, session, conversation, stream) {
+function previousResponse(conversations, responseId, incoming, session, conversation, stream) {
   const entry = conversations.getResponse(responseId, { accountKey: accountKey(session), orgId: session.orgId })
   if (entry && (!conversations.isCurrentResponse || conversations.isCurrentResponse(responseId, entry, conversation))) return entry
   // 同一执行者的流式旧回填按已有 SSE 协议交付失败终态，生成器在取锁前拒绝。
-  if (entry && stream && sameExecutor(entry, conversation) && latestToolReturn(messages)) return entry
+  if (entry && stream && sameExecutor(entry, conversation) && incoming) return entry
   if (entry) {
     const reason = "previous_response_id 已落后、归属不符或缺少版本证据，请去掉引用并重发完整对话历史。"
-    if (latestToolReturn(messages)) throw unconfirmedToolResult(reason)
+    if (incoming) throw unconfirmedToolResult(reason)
     throw new CapyError("invalid_request", reason)
   }
-  if (latestToolReturn(messages))
+  if (incoming)
     throw unconfirmedToolResult("previous_response_id 不存在或已过期。")
   throw new CapyError("invalid_request", "previous_response_id 不存在或已过期")
 }
@@ -438,53 +437,54 @@ async function handleCompletion(deps, { session, input, init, route, signal, isR
   const explicitResponseConversation = isResponses && responseConversationDeclared(body)
   const directive = responseFormatDirective(responseOptions.responseFormat)
   if (directive) request.responseDirective = directive
-  const messages = sanitizeMessageUserMessages(request.messages)
-  const isSyntheticToolResult = message => classifySyntheticToolResult(message) !== "none"
-  if ((body.previous_response_id || explicitResponseConversation) && messages.some(isSyntheticToolResult))
-    throw unconfirmedToolResult("侧边对话不能借用原会话的响应引用或增量输入。")
-  const workDir = decodeHeaderPath(requestHeader(input, init, "x-magpie-work-dir"))
-  const clientWorkDir = clientWorkDirOf(input, init, messages)
-  const promptTokens = estimateTokensOfMessages(messages)
-  const { models } = await loadCatalogFor(session, signal)
-  const modelId = resolveModelId(request.model, models)
-  const model = models.find(item => item.id === modelId)
-  const reasoningMode = reasoningModeOf(request, model)
-  const prepared = await collectAttachments(messages, {
+  const cleaned = sanitizeMessageUserMessages(request.messages)
+  const prepared = await collectAttachments(cleaned, {
     defer: true,
     fetchImpl: deps.fetchImpl,
     directFetch: deps.attachmentFetch,
     ...(signal ? { signal } : {}),
   })
+  const { messages } = prepared
+  const turnInput = buildTurnInput(messages)
+  if ((body.previous_response_id || explicitResponseConversation) && hasSyntheticToolResultInFacts(turnInput))
+    throw unconfirmedToolResult("侧边对话不能借用原会话的响应引用或增量输入。")
+  const workDir = decodeHeaderPath(requestHeader(input, init, "x-magpie-work-dir"))
+  const clientWorkDir = clientWorkDirOf(input, init, messages, turnInput)
+  const promptTokens = estimateTokensOfMessages(cleaned)
+  const { models } = await loadCatalogFor(session, signal)
+  const modelId = resolveModelId(request.model, models)
+  const model = models.find(item => item.id === modelId)
+  const reasoningMode = reasoningModeOf(request, model)
   const conversation = conversationOf(input, init, route)
   if (request.conversationId && (!isResponses || explicitResponseConversation)) conversation.conversationId = request.conversationId
   const responseId = isResponses ? `resp_${ids.ulid()}` : `chatcmpl-${ids.ulid()}`
   // 摘要先认领一次。即使正文恰好是工具 JSON，也不能转成客户端工具，或查找主线程引用。
-  const compaction = deps.compactionBridge && chat.prepareCompaction(conversation, modelId, prepared.messages)
-  if (!compaction?.summary && isResponses && request.previousResponseId && chat.options?.conversations) {
-    const incoming = latestToolReturn(prepared.messages)
-    if (incoming) await refreshReturnSnapshot(chat, {
-      account: accountKey(session), session, request: { ...request, messages: prepared.messages },
-      run: { conversation, clientWorkDir, signal }, incoming, modelId,
+  const compaction = deps.compactionBridge && chat.prepareCompaction(conversation, modelId, messages)
+  let previousEntry
+  if (!compaction?.summary && isResponses && request.previousResponseId) {
+    const incoming = latestToolReturn(messages, undefined, turnInput)
+    if (incoming && chat.options?.conversations) await refreshReturnSnapshot(chat, {
+      account: accountKey(session), session, request: { ...request, messages },
+      run: { conversation, clientWorkDir, signal, turnInput }, incoming, modelId,
     })
+    previousEntry = previousResponse(deps.conversations, request.previousResponseId, incoming, session, conversation, request.stream)
   }
-  const previousEntry = !compaction?.summary && isResponses && request.previousResponseId
-    ? previousResponse(deps.conversations, request.previousResponseId, messages, session, conversation, request.stream)
-    : undefined
 
   // SSE 返回后仍可取消。只唤醒当前请求，由持有线程的生成器统一中断。
   const readerAbort = new AbortController()
   const runSignal = signal ? AbortSignal.any([signal, readerAbort.signal]) : readerAbort.signal
   const key = accountKey(session)
-  const inherited = request.messages.findLastIndex(isSyntheticToolResult)
+  const inherited = turnInput.findLastIndex(({ toolRelation }) => toolRelation?.kind === "result" && toolRelation.synthetic !== "none")
   const toolLimits = learnToolLimits(inherited < 0 ? request.messages : request.messages.slice(inherited + 1))
   if (toolLimits.size > 0) logger.event("tool_limits_learned", { limits: [...toolLimits] })
   let activeThreadId = ""
   const run = {
     signal: runSignal,
     modelId,
+    turnInput,
     ...(reasoningMode ? { reasoningMode } : {}),
     ...(prepared.attachments.length ? {
-      uploadFiles: bindUploads(prepared, uploadAttachments, session, runSignal),
+      uploadFiles: bindUploads(prepared, uploadAttachments, session, runSignal, turnInput),
     } : {}),
     ...(workDir ? { workDir } : {}),
     ...(clientWorkDir ? { clientWorkDir, verifiedRoot: existingMessageRoot } : {}),
@@ -504,7 +504,7 @@ async function handleCompletion(deps, { session, input, init, route, signal, isR
     onVariantFallback: () => { minimalGate.markUnsupported(key) },
     ...(configuredVariant === "minimal" && !minimalGate.isUnsupported(key) ? { promptVariant: "minimal" } : {}),
   }
-  const chatRequest = { ...request, messages: prepared.messages, ...(compaction?.summary ? { tools: [] } : {}) }
+  const chatRequest = { ...request, messages, ...(compaction?.summary ? { tools: [] } : {}) }
   const events = request.stream && run.uploadFiles
     ? await chat.openAttachmentStream(session, chatRequest, run)
     : chat.stream(session, chatRequest, run)

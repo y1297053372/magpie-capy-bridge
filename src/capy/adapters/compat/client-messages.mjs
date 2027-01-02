@@ -60,6 +60,10 @@ function contextSource(source) {
     ...replaces !== undefined ? { replaces } : {}, ...replaced !== undefined ? { replaced } : {} };
 }
 
+export function hasValidContextSource(source) {
+  return Boolean(contextSource(source));
+}
+
 function boundedText(text) {
   return typeof text === "string" && text.length <= CONTEXT_FRAME_MAX_BYTES
     && Buffer.byteLength(text, "utf8") <= CONTEXT_FRAME_MAX_BYTES;
@@ -97,6 +101,47 @@ export function isToolImageEchoText(text) {
   if (typeof text !== "string") return false;
   const trimmed = text.trim();
   return trimmed === "Attached image(s) from tool result:" || trimmed === TOOL_MEDIA_ECHO || MAGPIE_TOOL_IMAGE_ECHO.test(trimmed);
+}
+
+const IMAGE_PART_TYPES = new Set(["image_url", "input_image", "image"]);
+const INLINE_TOOL_IMAGE = /^data:(image\/[a-z0-9.+-]+);base64,([a-z0-9+/]+={0,2})$/iu;
+
+export function imagePartOf(part) {
+  return Boolean(part && typeof part === "object" && IMAGE_PART_TYPES.has(part.type));
+}
+
+export function imageUrlOf(part) {
+  const raw = part?.image_url;
+  return typeof raw === "string" ? raw
+    : raw && typeof raw.url === "string" ? raw.url
+      : typeof part?.url === "string" ? part.url : "";
+}
+
+// 仅识别结算时能原样提取的内联图片。外链和混合消息仍按用户附件处理。
+export function isInlineToolImagePart(part) {
+  return imagePartOf(part) && INLINE_TOOL_IMAGE.test(imageUrlOf(part));
+}
+
+export function imageDataOf(part) {
+  const match = INLINE_TOOL_IMAGE.exec(imageUrlOf(part));
+  return match ? { mediaType: match[1], data: match[2] } : null;
+}
+
+// 固定标记可单条识别。文件名回声须由附件层先核对紧邻的工具结果。
+export function markedImageEcho(message) {
+  if (message?.role !== "user" || !Array.isArray(message.content)) return false;
+  const [marker, ...images] = message.content;
+  return ["text", "input_text"].includes(marker?.type)
+    && isToolImageEchoText(marker.text)
+    && images.length > 0 && images.every(isInlineToolImagePart);
+}
+
+export function isToolImageEcho(message) {
+  return (message?.role === "user" && message.source?.kind === "tool-image-echo") || markedImageEcho(message);
+}
+
+export function isTruncatedMemorySnapshot(text) {
+  return typeof text === "string" && /^MNEMON RUNTIME MEMORY SNAPSHOT\r?\nUSER\.md \(user profile\) …$/u.test(text);
 }
 
 export function isRuntimeMemoryMessage(message) {
@@ -309,7 +354,7 @@ export function classifySyntheticToolResult(message) {
 
 export function isSnapshotText(text) {
   if (typeof text !== "string") return false;
-  return !text.trim() || /^MNEMON RUNTIME MEMORY SNAPSHOT\r?\nUSER\.md \(user profile\) …$/u.test(text)
+  return !text.trim() || isTruncatedMemorySnapshot(text)
     || ["clock", "memory"].includes(classifyContextMessage({ role: "user", content: text }));
 }
 

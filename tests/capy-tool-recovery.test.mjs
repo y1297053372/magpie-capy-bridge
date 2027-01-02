@@ -6,7 +6,7 @@ import {
   repeatedToolReturn, settledHistory, standaloneClock, stripHeldToolBatch, subscriptionFailureReason,
   verifyRecoveryRoot, verifyToolReturn,
 } from "../src/capy/application/tool-recovery.mjs";
-import { isUserPrompt } from "../src/capy/application/turn-projection.mjs";
+import { buildTurnInput, isUserPrompt, latestWorkDirFromFacts } from "../src/capy/application/turn-projection.mjs";
 import {
   hashDigests, messageDigestsOf, replyDigest, sentHistoryOf,
 } from "../src/capy/application/conversation.mjs";
@@ -36,6 +36,33 @@ test("latestToolReturn 只取末批，跨过系统项、合成图片和时钟，
   const batch = latestToolReturn(messages);
   assert.deepEqual(batch, { results: [a, b], calls: ["b", "a"], userTail: true, historyOnly: false, start: 3 });
   assert.equal(batch.results[1], b);
+});
+
+test("latestToolReturn 复用事实并保留拆分回声核对，剥离批次后按新数组分类", () => {
+  const body = answer("正在查询");
+  const call = calls("a");
+  const entry = { replyHash: replyDigest({ ...call, content: body.content }) };
+  let reads = 0;
+  const follow = { role: "user", get content() { reads++; return "追问"; } };
+  const pure = user(image.content.slice(1));
+  const messages = [user("目标"), body, call, result("a"), pure, clock(1), follow];
+  const facts = buildTurnInput(messages);
+  const plain = latestToolReturn(messages);
+  const verified = latestToolReturn(messages, entry);
+  assert.equal(plain.start, 2);
+  assert.equal(verified.echoStart, 1);
+  reads = 0;
+  assert.deepEqual(latestToolReturn(messages, facts), plain);
+  assert.deepEqual(latestToolReturn(messages, entry, facts), verified);
+  assert.equal(reads, 0);
+  assert.equal(isHistoryImageEcho(pure, messages[3], facts[4]), true);
+  const point = { batchHash: hashDigests(["a"]), count: 1 };
+  const stripped = stripHeldToolBatch(messages, point, facts);
+  assert.deepEqual(stripped, stripHeldToolBatch(messages, point));
+  assert.deepEqual(stripped.messages, [messages[0], body, messages[5], follow]);
+  const delta = messages.slice(2);
+  assert.deepEqual(latestToolReturn(delta, facts), latestToolReturn(delta));
+  assert.deepEqual(latestToolReturn(delta, facts.slice(2)), latestToolReturn(delta));
 });
 
 test("按持久批次摘要隔离旧工具调用，保留其他模型完成的工具轮次", () => {
@@ -438,6 +465,26 @@ test("recoveryInput 保留早先历史和原附件下标，只隔离故障批次
   });
   inserted[1] = user("changed");
   assert.throws(() => recover(inserted), { message: "history_count", counts: { priorCount: 6, prefixCount: 7 } });
+});
+
+test("旧快照目录校验只收到与已核实首末用户消息对齐的事实", () => {
+  const prefix = [user('Current working directory: "F:/project/demo".'), answer("旧答复"),
+    user('Current working directory: "F:/project/other".'), answer("答复"), user("最后一问")];
+  const call = calls("a");
+  const messages = [...prefix, call, result("a"), image, user("新问题")];
+  const facts = buildTurnInput(messages);
+  const entry = { sentHistory: sentHistoryOf(prefix, messageDigestsOf(prefix)), replyHash: replyDigest(call) };
+  const batch = latestToolReturn(messages, facts);
+  const digests = messageDigestsOf(messages);
+  const expected = recoveryInput(entry, batch, messages, digests, clientRoot, () => clientRoot, reject);
+  const recovered = recoveryInput(entry, batch, messages, digests, clientRoot, (users, verified) => {
+    assert.deepEqual(users, [prefix[0], prefix[4]]);
+    assert.equal(verified[0], facts[0]);
+    assert.equal(verified[1], facts[4]);
+    assert.equal(verified.length, 2);
+    return latestWorkDirFromFacts(verified);
+  }, reject, facts);
+  assert.deepEqual(recovered, expected);
 });
 
 test("recoveryInput 要求完整故障批次、历史目标及新增问题", () => {

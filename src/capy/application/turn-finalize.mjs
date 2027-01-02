@@ -98,7 +98,7 @@ function commitBinding(ctx, event, key, entry, patch) {
 function bindReused(ctx, event, patch) {
   const {
     entry, key, acquired, conversations, run,
-    messages, inputDigests, incremental, derived, bridgeClientRoot, memoryTurn,
+    messages, inputDigests, incremental, derived, bridgeClientRoot, memoryTurn, facts,
   } = ctx;
   if (!event.failed) {
     const lastBatchRoot = event.type === "complete" && ctx.bridge?.batchSettled && !incremental
@@ -115,7 +115,8 @@ function bindReused(ctx, event, patch) {
     if (!derived && !incremental && entry.prefixHash !== patch.prefixHash)
       patch.previousPrefixHash = entry.prefixHash;
     patch.sentCount = messages.length;
-    patch.sentHistory = derived || !event.fullPrefix ? undefined : sentHistoryOf(messages, digests, bridgeClientRoot, memoryTurn?.memory);
+    patch.sentHistory = derived || !event.fullPrefix ? undefined
+      : sentHistoryOf(messages, digests, bridgeClientRoot, memoryTurn?.memory, facts);
     if (ctx.historyKind === "memory_shift" && ctx.declaredScope && !incremental && patch.sentHistory) {
       const { points, shiftPoint } = shiftedRewindPoints(entry, messages, digests, memoryTurn);
       patch.rewindPoints = points;
@@ -124,7 +125,7 @@ function bindReused(ctx, event, patch) {
     patch.msgDigests = digests;
   }
   if (event.type === "deliver" && patch.toolRecovery?.batchId && !patch.sentHistory)
-    patch.sentHistory = sentHistoryOf(messages, patch.msgDigests, bridgeClientRoot);
+    patch.sentHistory = sentHistoryOf(messages, patch.msgDigests, bridgeClientRoot, undefined, facts);
   if (event.commitInterrupted) {
     if (!acquired?.isCurrent?.() || !conversations.commitInterruptedTurn(entry, patch, run.responseId))
       throw new CapyError("upstream_unavailable", "恢复问题已发送，但未能保存答复记录。请核对原会话和工具状态，避免重复提交。", { hint: "" });
@@ -137,7 +138,7 @@ function bindReused(ctx, event, patch) {
 function bindNew(ctx, event, patch) {
   const {
     key, run, conversations, startGeneration, acquired, thread, account, orgId,
-    targetKey, target, useHeadless, messages, inputDigests, incremental, derived, bridgeClientRoot,
+    targetKey, target, useHeadless, messages, inputDigests, incremental, derived, bridgeClientRoot, facts,
   } = ctx;
   const bindKey = key || (event.bindResponse && run.responseId ? `resp:${run.responseId}` : "");
   if (!bindKey || !conversations) return;
@@ -150,7 +151,8 @@ function bindNew(ctx, event, patch) {
   const initial = {
     ...patch, jamId: thread.id, accountKey: account, orgId, targetKey, target, useHeadless,
     sentCount, msgDigests, prefixHash: hashDigests(msgDigests),
-    sentHistory: (derived || incremental) && !patch.toolRecovery?.batchId ? undefined : sentHistoryOf(messages, msgDigests, bridgeClientRoot),
+    sentHistory: (derived || incremental) && !patch.toolRecovery?.batchId ? undefined
+      : sentHistoryOf(messages, msgDigests, bridgeClientRoot, undefined, facts),
     derived: derived?.snapshot,
   };
   if (ctx.sidechat) {

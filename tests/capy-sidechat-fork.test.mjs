@@ -10,8 +10,8 @@ import { ChatUseCase } from "../src/capy/application/chat.mjs";
 import { ConversationRegistry, hashMessages } from "../src/capy/application/conversation.mjs";
 import { ToolBridgeHub } from "../src/capy/application/tool-bridge.mjs";
 import { latestToolReturn, verifyToolReturn } from "../src/capy/application/tool-recovery.mjs";
-import { inspectSidechat } from "../src/capy/application/sidechat-fork.mjs";
-import { classifyMessage } from "../src/capy/application/turn-projection.mjs";
+import { inspectSidechat, sidechatMessages } from "../src/capy/application/sidechat-fork.mjs";
+import { buildTurnInput, classifyMessage } from "../src/capy/application/turn-projection.mjs";
 import { parseChatRequest } from "../src/capy/protocol/openai.mjs";
 import { parseResponsesRequest } from "../src/capy/protocol/responses.mjs";
 
@@ -46,6 +46,30 @@ function placeholder({ id }, i) {
     content: [{ type: "text", text: templates[i] }],
   };
 }
+test("侧聊沿原始下标复用占位、图片和上下文事实，过滤历史后仍只投递新问题", () => {
+  const call = { id: "one", name: "read", arguments: "{}" };
+  const card = { role: "assistant", content: "", toolCalls: [call] };
+  const result = placeholder(call, 0);
+  const messages = [user("目标"), memory("old"), card, clock, result, image, question, answer, user("下一问")];
+  const facts = buildTurnInput(messages);
+  const fork = inspectSidechat(messages);
+  assert.equal(fork.question, 6);
+  assert.equal(fork.opening, false);
+  assert.deepEqual(inspectSidechat(messages, facts.slice(1)), fork);
+  const expected = sidechatMessages(messages, fork);
+  assert.deepEqual(expected, [messages[0], question]);
+  const guarded = messages.map((m, i) => [1, 3, 4, 5].includes(i)
+    ? { ...m, get content() { assert.fail("重复读取侧聊上下文或工具占位"); } } : m);
+  assert.deepEqual(inspectSidechat(guarded, facts), fork);
+  const projected = sidechatMessages(guarded, fork, facts);
+  assert.deepEqual(projected, expected);
+  assert.equal(projected.at(-1), question);
+  const repeated = [...messages, result];
+  const repeatedFacts = buildTurnInput(repeated);
+  assert.throws(() => inspectSidechat(repeated), toolConflict);
+  assert.throws(() => inspectSidechat([...guarded, guarded[4]], repeatedFacts), toolConflict);
+});
+
 function history() {
   return [
     { role: "system", content: "system" }, user("原始任务"), answer, user("获取信息"), answer, user("上下文"),

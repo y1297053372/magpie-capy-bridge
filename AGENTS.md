@@ -23,7 +23,7 @@
 - `invocations.mjs` 管理版本 1 防重账本与交付证明（delivery manifest）。`tool-recovery.mjs` 核对回填，`tool-session.mjs` 分开结算结果和提取追问。
 - `src/capy/adapters/capy/store-factory.mjs` 按 `MAGPIE_CAPY_STORE` 选择 `sqlite-conversation-store.mjs` 或 `conversation-store.mjs`，两者共用 `src/capy/adapters/capy/snapshot-reconciler.mjs` 的版本 1 快照校验、容量淘汰计划与三方合并。`src/capy/adapters/platform/sqlite-adapter.mjs` 按需加载运行时内置驱动。
 - `src/{credential,quota,refresh-lock,usage-cache}.mjs`：仍在生产使用的通用小模块，注释里的其他插件名是 MIT 归属说明，保留。
-- `tests/*.test.mjs` 覆盖离线语义与回归测试（当前 3454 项）。跨 Agent 与不可变引用专项分别见 `tests/capy-cross-agent-matrix.test.mjs` 和 `tests/capy-response-lineage.test.mjs`。
+- `tests/*.test.mjs` 覆盖离线语义与回归测试（当前 3480 项）。跨 Agent 与不可变引用专项分别见 `tests/capy-cross-agent-matrix.test.mjs` 和 `tests/capy-response-lineage.test.mjs`。
 - `docs/internals.md`：协议与实现参考，必须与代码同步。
 - `scripts/`：`check.mjs`（品牌/元数据门禁 + 全量测试）、`doctor.mjs`（只读自检，支持 `--offline`、`--json`）、`privacy-scan.mjs`（提交前脱敏扫描）、`setup-dsh-mcp-on-demand.mjs`（可选的 DSH on-demand MCP 补丁）、`setup-dsh-compaction-bridge.mjs`（可选的 DSH 压缩桥接 Cordis 插件安装/卸载脚本）、`check-dsh-compaction.mjs`（离线压缩回放入口，8 个实验模块归档于 `scripts/experiments/dsh-compaction/`）、`npm-name.mjs`、`publish-npm.mjs`。
 - `assets/capy-icon.png`：图标源文件（512×512 PNG）。
@@ -32,7 +32,7 @@
 
 ## 常用命令
 
-- `node scripts/check.mjs .` 执行品牌和元数据检查（9 项）及全部语义测试（当前 3454 项）。
+- `node scripts/check.mjs .` 执行品牌和元数据检查（9 项）及全部语义测试（当前 3480 项）。
 - `node scripts/doctor.mjs --offline`：本地自检。去掉 `--offline` 可对比公开版本清单。
 - `node --test tests/*.test.mjs`：只跑测试。
 - `node scripts/privacy-scan.mjs`：提交前脱敏扫描（当前 0 处）。

@@ -233,12 +233,13 @@ export function createToolBridgeLifecycle({
 }
 
 // 只选择本批最后一项之后的真实输入。分类和附件选取都使用原始下标及其前一条消息。
-export function toolFollowUp(results, messages) {
+export function toolFollowUp(results, messages, facts) {
   const last = messages.lastIndexOf(results.at(-1));
   if (last < 0) return;
+  const input = Array.isArray(facts) && facts.length === messages.length ? facts : undefined;
   const indexes = new Set();
   for (let i = last + 1; i < messages.length; i++) {
-    if (isUserPrompt(messages[i], i, messages)) indexes.add(i);
+    if (input ? input[i].active : isUserPrompt(messages[i], i, messages)) indexes.add(i);
   }
   if (indexes.size) return { indexes, messages: Array.from(indexes, i => messages[i]) };
 }

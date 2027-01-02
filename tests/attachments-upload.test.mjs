@@ -5,12 +5,13 @@ import os from "node:os";
 import path from "node:path";
 import { CapyAuthPlugin } from "../index.mjs";
 import { AttachmentUploads, collectAttachments, isToolImageEcho, toolImagesByCall } from "../src/capy/application/attachments.mjs";
-import { buildTurnInput, isPassiveUser } from "../src/capy/application/turn-projection.mjs";
+import { buildTurnInput, isPassiveUser, isToolImageEcho as projectionImageEcho } from "../src/capy/application/turn-projection.mjs";
 import { toolFollowUp } from "../src/capy/application/tool-session.mjs";
 import { parseChatRequest } from "../src/capy/protocol/openai.mjs";
 import { parseResponsesRequest } from "../src/capy/protocol/responses.mjs";
 import { RealtimeClient } from "../src/capy/adapters/capy/realtime-client.mjs";
 import { SystemClock } from "../src/capy/adapters/platform/system-clock.mjs";
+import { isInlineToolImagePart, isToolImageEcho as compatImageEcho } from "../src/capy/adapters/compat/client-messages.mjs";
 
 process.env.MAGPIE_CAPY_THREAD_PERSIST = "0";
 const STATE_DIR = mkdtempSync(path.join(os.tmpdir(), "capy-attachment-state-"));
@@ -26,6 +27,42 @@ writeFileSync(path.join(STATE_DIR, "model-catalog.json"), JSON.stringify({
   }],
 }));
 
+test("原始图片回声与工具结算只接受同一组可提取的内联图片", async () => {
+  assert.equal(isToolImageEcho, compatImageEcho);
+  assert.equal(projectionImageEcho, compatImageEcho);
+  const tool = { role: "tool", toolCallId: "a", content: "done" };
+  const marker = { type: "text", text: "Attached media from tool result:" };
+  const inline = "data:image/png;base64,QQ==";
+  for (const part of [
+    { type: "image_url", image_url: { url: inline } },
+    { type: "input_image", image_url: inline },
+    { type: "image", url: inline },
+  ]) {
+    assert.ok(isInlineToolImagePart(part));
+    for (const content of [[part], [marker, part]]) {
+      const messages = [tool, { role: "user", content }];
+      const fact = buildTurnInput(messages)[1];
+      assert.equal(fact.kind, "tool_image_echo");
+      assert.equal(fact.active, false);
+      assert.equal(fact.passive, true);
+      assert.equal(toolImagesByCall(messages).get("a").length, 1);
+      assert.deepEqual((await collectAttachments(messages, { defer: true })).attachments, []);
+    }
+  }
+  for (const part of [
+    { type: "image", url: "data:image/png;base64," },
+    { type: "input_image", url: "data:text/plain;base64,QQ==" },
+    { type: "image_url", url: "https://example.org/pic.png" },
+    { type: "file", url: inline },
+  ]) {
+    assert.equal(isInlineToolImagePart(part), false);
+    const messages = [tool, { role: "user", content: [part] }];
+    assert.equal(buildTurnInput(messages)[1].kind, "core");
+    assert.equal(toolImagesByCall(messages).size, 0);
+    assert.equal((await collectAttachments(messages, { defer: true })).attachments.length, 1);
+  }
+});
+
 for (const responses of [false, true]) {
   test((responses ? "Responses" : "Chat") + " 工具后纯远程图片与带回声标记的真实追问按用户附件延迟投递", async () => {
     const url = "https://example.org/followup.png";
@@ -38,6 +75,11 @@ for (const responses of [false, true]) {
       const request = responses
         ? parseResponsesRequest({ model: "m", input: [{ type: "function_call_output", call_id: "a", output: "done" }, user] })
         : parseChatRequest({ model: "m", messages: [{ role: "tool", tool_call_id: "a", content: "done" }, user] });
+      const raw = buildTurnInput(request.messages)[1];
+      assert.equal(raw.contextKind, null);
+      assert.equal(raw.kind, "core");
+      assert.equal(raw.active, true);
+      assert.equal(raw.passive, false);
       const downloads = [];
       const prepared = await collectAttachments(request.messages, { defer: true, directFetch: async target => {
         downloads.push(target);

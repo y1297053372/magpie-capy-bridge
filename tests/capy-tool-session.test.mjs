@@ -3,8 +3,9 @@ import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
 import {
   createNativeToolTracker, createToolBridgeLifecycle, nativeToolCallOf, nativeToolClientStatus,
-  NATIVE_TOOL_LIMIT, settleMatchedResults, watchDeviceStall,
+  NATIVE_TOOL_LIMIT, settleMatchedResults, toolFollowUp, watchDeviceStall,
 } from "../src/capy/application/tool-session.mjs";
+import { buildTurnInput } from "../src/capy/application/turn-projection.mjs";
 import { ToolBridgeHub } from "../src/capy/application/tool-bridge.mjs";
 import { latestToolReturn } from "../src/capy/application/tool-recovery.mjs";
 import { turnEventOf } from "../src/capy/domain/thread-fsm.mjs";
@@ -248,6 +249,23 @@ test("真实回填保留 isError 三态，明确成功的工具正文可以以 E
   settleMatchedResults(hub, jam, 1, results, results);
   assert.deepEqual(replies.map(item => item.isError), [false, true, true]);
   assert.equal(replies[0].content[0].text, "Error: literal text");
+});
+
+test("toolFollowUp 复用原批事实，不重读追问，切片后仍按当前数组选择下标", () => {
+  const results = [result("a"), result("b")];
+  const echo = user(image("AA==").content.slice(1));
+  let reads = 0;
+  const follow = { role: "user", get content() { reads++; return "继续"; } };
+  const messages = [user("目标"), results[0], results[1], echo, user(" "), follow];
+  const facts = buildTurnInput(messages);
+  const expected = toolFollowUp(results, messages);
+  assert.deepEqual(expected, { indexes: new Set([5]), messages: [follow] });
+  reads = 0;
+  assert.deepEqual(toolFollowUp(results, messages, facts), expected);
+  assert.equal(reads, 0);
+  const delta = messages.slice(1);
+  assert.deepEqual(toolFollowUp(results, delta, facts), { indexes: new Set([4]), messages: [follow] });
+  assert.deepEqual(toolFollowUp(results, delta, facts.slice(1)), toolFollowUp(results, delta));
 });
 
 test("同一订阅确认并复核后只结算一次，合成图片按编号匹配，追问按原下标独立返回", async () => {

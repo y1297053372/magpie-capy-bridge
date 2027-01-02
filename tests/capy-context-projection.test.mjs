@@ -3,9 +3,10 @@ import test from "node:test";
 import { parseChatRequest } from "../src/capy/protocol/openai.mjs";
 import { parseResponsesRequest } from "../src/capy/protocol/responses.mjs";
 import {
-  hashDigests, historyProjectionOf, messageDigestsOf, normalizedSentHistory, replyDigest, sentHistoryOf, shiftedRewindPoints, withToolChoice,
+  hashDigests, historyProjectionOf, messageDigestsOf, normalizedSentHistory, openingPromptOf,
+  replyDigest, sentHistoryOf, shiftedRewindPoints, withToolChoice,
 } from "../src/capy/application/history-digest.mjs";
-import { classifyMessage, isUserPrompt } from "../src/capy/application/turn-projection.mjs";
+import { buildTurnInput, classifyMessage, isUserPrompt } from "../src/capy/application/turn-projection.mjs";
 import { declaredHistory } from "../src/capy/application/turn-history.mjs";
 import { decideTurn } from "../src/capy/application/turn-decision.mjs";
 
@@ -19,6 +20,20 @@ const clock = user("<system-reminder>\r\n2027-01-01，周五，，Web，中文\r
 const runtime = user("运行环境 1", { kind: "runtime-context", version: 1 });
 const memory = user("记忆", { kind: "memory-snapshot", version: 2 });
 const core = [question, call, result];
+
+test("历史投影、首问和记忆位置复用同批事实，不重复判读消息角色约束", () => {
+  const messages = [runtime, question, memory, reply, next];
+  const facts = buildTurnInput(messages);
+  const digests = messageDigestsOf(messages);
+  const guarded = messages.map(m => ({ ...m, get toolCalls() { assert.fail("重复分类"); } }));
+  assert.deepEqual(historyProjectionOf(guarded, digests, facts), historyProjectionOf(messages, digests));
+  assert.deepEqual(openingPromptOf(guarded, digests, facts), { digest: digests[1], count: 1, skipped: [0, 2] });
+  const sent = sentHistoryOf(guarded, digests, "", 2, facts);
+  assert.equal(sent.memoryCoreOffset, 1);
+  assert.equal(sent.memoryCount, 1);
+  assert.equal(sent.firstPrompt, digests[1]);
+  assert.deepEqual(sent, sentHistoryOf(messages, digests, "", 2, facts.slice(1)));
+});
 
 function record(sent, choice) {
   const digests = withToolChoice(messageDigestsOf(sent), choice);

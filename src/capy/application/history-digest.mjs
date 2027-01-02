@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { textOfContent } from "../domain/chat.mjs";
 import { classifyContextMessage, isImagePlaceholderText, isRuntimeMemoryMessage, toolImageEchoCallId } from "../adapters/compat/client-messages.mjs";
-import { classifyMessage, isSystemRole, isToolImageEcho, isUserPrompt } from "./turn-projection.mjs";
+import { isSystemRole, isToolImageEcho, isUserPrompt, turnFactsOf } from "./turn-projection.mjs";
 
 export { isSystemRole } from "./turn-projection.mjs";
 
@@ -113,20 +113,20 @@ function contextSourceOf(message) {
 
 // 核心投影保留真实用户内容、助手调用和工具结果。上下文投影只保留可核对的结构元数据，
 // 媒体投影保留原始下标和归属，但不把图片或文件载荷写入摘要。
-export function historyProjectionOf(messages, digests = messageDigestsOf(messages)) {
+export function historyProjectionOf(messages, digests = messageDigestsOf(messages), facts) {
+  const input = turnFactsOf(messages, facts);
   const core = [];
   const context = [];
   const media = [];
-  let previous;
   for (let index = 0; index < digests.length; index += 1) {
     const message = messages[index] ?? {};
-    const view = classifyMessage(message, previous);
+    const { kind, role } = input[index];
     const parts = mediaPartsOf(message, index);
     for (const part of parts) media.push(part);
     const source = contextSourceOf(message);
-    const echoId = view === "tool_image_echo" && toolImageEchoCallId(message.content?.[0]?.text);
-    if (view !== "core" && !echoId) {
-      const signature = { index, role: typeof message.role === "string" ? message.role : "", kind: view, ...source };
+    const echoId = kind === "tool_image_echo" && toolImageEchoCallId(message.content?.[0]?.text);
+    if (kind !== "core" && !echoId) {
+      const signature = { index, role, kind, ...source };
       context.push({ ...signature, digest: digest(JSON.stringify(signature)) });
     } else {
       // 内联图片与预算占位可互换。文件、远程来源和显式调用编号仍须逐项核对。
@@ -137,7 +137,6 @@ export function historyProjectionOf(messages, digests = messageDigestsOf(message
         : digests[index];
       core.push({ index, digest: value });
     }
-    previous = message;
   }
   return { version: 1, core, context, media };
 }
@@ -191,13 +190,14 @@ export function memoryPrefix(messages, digests, end, skip) {
 
 // 跳过系统消息后，只取开头连续 user 段中的真实提问块。记录指纹与能否开分支分开判断，
 // 读取时还须核对被跳过的 user 块是否均为允许的上下文帧。
-export function openingPromptOf(messages, digests) {
+export function openingPromptOf(messages, digests, facts) {
+  const input = turnFactsOf(messages, facts);
   const prompts = [];
   const skipped = [];
   for (let i = 0; i < digests.length; i++) {
     if (digests[i] === "system") continue;
-    if (messages[i].role !== "user") break;
-    if (isUserPrompt(messages[i], i, messages)) prompts.push(digests[i]);
+    if (input[i].role !== "user") break;
+    if (input[i].active) prompts.push(digests[i]);
     else skipped.push(i);
   }
   return { digest: prompts.length > 1 ? hashDigests(prompts) : prompts[0], count: prompts.length, skipped };
@@ -205,7 +205,8 @@ export function openingPromptOf(messages, digests) {
 
 // 声明会话也需要在重启后区分系统消息移位与非系统历史变化。复用已算出的摘要，
 // 只保留固定大小的前缀信息，不把逐条摘要列表写入快照。
-export function sentHistoryOf(messages, digests, clientRoot, verifiedMemory) {
+export function sentHistoryOf(messages, digests, clientRoot, verifiedMemory, facts) {
+  const input = turnFactsOf(messages, facts);
   const history = [];
   let turnStart = -1;
   let memoryIndex = -1;
@@ -214,8 +215,8 @@ export function sentHistoryOf(messages, digests, clientRoot, verifiedMemory) {
   let previousRole;
   for (let i = 0; i < digests.length; i++) {
     if (digests[i] === "system") continue;
-    const role = messages[i].role;
-    if (isRuntimeMemory(messages[i])) {
+    const { role, memory } = input[i];
+    if (memory) {
       memoryCount++;
       memoryIndex = memoryCount === 1 ? i : -1;
       canRemoveMemory = memoryCount === 1 && (previousRole === "user" || i === verifiedMemory);
@@ -225,13 +226,13 @@ export function sentHistoryOf(messages, digests, clientRoot, verifiedMemory) {
     previousRole = role;
   }
   if (!history.length) return undefined;
-  const projection = historyProjectionOf(messages, digests);
+  const projection = historyProjectionOf(messages, digests, input);
   const core = projection.core.map(item => item.digest);
   const context = projection.context.map(item => item.digest);
   const memoryCoreOffset = memoryIndex >= 0
     ? projection.core.filter(item => item.index < memoryIndex).length : undefined;
   const media = projection.media;
-  const { digest: promptDigest } = openingPromptOf(messages, digests);
+  const { digest: promptDigest } = openingPromptOf(messages, digests, input);
   return {
     count: history.length, hash: hashDigests(history), first: history[0],
     ...promptDigest ? { firstPrompt: promptDigest } : {},

@@ -11,7 +11,7 @@ import {
   LATE_RETURN_NOTICE, RESTART_RETURN_NOTICE, latestToolReturn, recoverStaleHeldTool, settledHistory, verifyToolReturn,
 } from "./tool-recovery.mjs";
 import { prepareTurnReuse } from "./turn-reuse.mjs";
-import { isSyntheticToolResult } from "./sidechat-fork.mjs";
+import { hasSyntheticToolResultInFacts, turnFactsOf } from "./turn-projection.mjs";
 import { beginThreadTransition } from "./thread-transition.mjs";
 import { prepareContextRotation, rotationConfigOf } from "./context-rotation.mjs";
 import { buildTurnPrompt, filterSuppliedFiles, selectAttachmentScope } from "./turn-prompt.mjs";
@@ -67,7 +67,7 @@ async function prepareTransition({ options, session, request, run, withJwt, rele
     session, options, release, checkSource: compacting ? checkSwitchSource : historyRecovery ? checkRecoverySource
       : rewind ? checkForkSource : assertCurrent,
     hasPending, canFork, messages: request.messages, digests: inputDigests(), clientRoot: bridgeClientRoot,
-    derived: derived?.snapshot, historyComplete,
+    derived: derived?.snapshot, historyComplete, facts: reuse.facts,
   });
   let transition = compacting ? startTransition("rotated", shortPrompt)
     : rewind ? startTransition(rewind.kind, rewind.prompt)
@@ -117,7 +117,7 @@ async function* prepareAttachments(ctx, preflightFiles) {
   const { selectedIndexes, deltaStart } = followUp
     ? { selectedIndexes: followUp.indexes, deltaStart: followUp.indexes.values().next().value }
     : selectAttachmentScope({
-      sidechat: reuse.sidechat, branchIndexes: reuse.branchIndexes,
+      sidechat: reuse.sidechat, branchIndexes: reuse.branchIndexes, facts: reuse.facts,
       messages: request.messages, deltaMessages, reused: reuse.reused, interruptedRecovery, timedOutRecovery, historyRecovery, memoryTurn,
     });
   const uploadRange = async (start, end) => {
@@ -306,7 +306,7 @@ export class ChatUseCase {
     if (!compaction?.summary && request.previousResponseId && run.reuseEntry
       && !this.options.conversations?.isCurrentResponse?.(request.previousResponseId, run.reuseEntry, run.conversation)) {
       const reason = "previous_response_id 已失效，请去掉引用并重发完整对话历史。";
-      if (latestToolReturn(request.messages)) throw unconfirmedToolResult(reason);
+      if (latestToolReturn(request.messages, run.turnInput)) throw unconfirmedToolResult(reason);
       throw new CapyError("invalid_request", reason);
     }
     yield* withTurnLease({ options: this.options, run, compaction }, (acquire, release) =>
@@ -314,7 +314,7 @@ export class ChatUseCase {
   }
   async* streamTurn(session, request, run, acquire, release, preflightFiles, compaction) {
     if (compaction?.summary) {
-      if (request.messages.some(isSyntheticToolResult))
+      if (hasSyntheticToolResultInFacts(turnFactsOf(request.messages, run.turnInput)))
         throw new CapyError("invalid_request", "侧边对话继承的工具历史无法直接用于摘要");
       yield* this.streamCompactionSummary(session, request, run, preflightFiles, run.modelId ?? request.model);
       return;
@@ -354,7 +354,7 @@ export class ChatUseCase {
     }
     const continuation = Boolean(reuse.returnBatch?.results.length);
     if (continuation && reuse.returnBatch.userTail)
-      reuse.returnBatch.followUp = toolFollowUp(reuse.returnBatch.results, request.messages);
+      reuse.returnBatch.followUp = toolFollowUp(reuse.returnBatch.results, request.messages, reuse.facts);
     const ctx = {
       chat: this, options: this.options, session, request, run, withJwt, account, modelId, adsModel, compaction,
       release, track, reuse, continuation, attachmentTypes: new Map(),

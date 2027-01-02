@@ -7,7 +7,8 @@ import {
   branchScopeAvailable, matchesBranchTarget, matchesParentRoot, parentMatchesDisk, sidechatScope,
 } from "./sidechat-fork.mjs";
 import { verifiedOffer } from "./tool-recovery.mjs";
-import { classifyMessage, isUserPrompt, projectMessages } from "./turn-projection.mjs";
+import { projectMessages, turnFactsOf } from "./turn-projection.mjs";
+import { deltaFactsOf } from "./turn-prompt.mjs";
 
 function observe(ctx, event, decision, count) {
   try { ctx.options.logger?.event?.(event, { decision, count }); } catch {}
@@ -24,12 +25,12 @@ function explicitExecutor(run) {
 }
 
 // Responses 的正文和调用可分别占用多条消息。只从已核对的边界合并，不改原始数组。
-function toolEcho(messages, start, end) {
+function toolEcho(messages, start, end, facts) {
   const calls = [];
   let content = "", body = false;
   for (let i = start; i < end; i++) {
     const m = messages[i];
-    if (classifyMessage(m) !== "core") continue;
+    if (facts[i].kind !== "core") continue;
     if (m.role !== "assistant" || m.toolCallId || m.name) return;
     const text = textOfContent(m.content ?? "");
     if (!m.toolCalls?.length || text) {
@@ -43,7 +44,7 @@ function toolEcho(messages, start, end) {
 }
 
 // R + Q 真实回填只允许本执行者的当前交付。订阅后的对象、版本和目录仍由原桥逐项复核。
-export function checkReturnWithQuestion(ctx, entry, batch, offer) {
+export function checkReturnWithQuestion(ctx, entry, batch, offer, facts = ctx.facts ?? ctx.reuse.facts ?? ctx.run.turnInput) {
   if (!batch.userTail) return;
   const point = entry.toolRecovery;
   if (!explicitExecutor(ctx.run) || !offer?.proof || !ownsBatch(entry) || point.state !== "offered"
@@ -52,7 +53,8 @@ export function checkReturnWithQuestion(ctx, entry, batch, offer) {
     reject(ctx, "unverified");
   if (batch.calls.length) {
     const delta = ctx.reuse.deltaMessages;
-    const echo = toolEcho(delta, 0, delta.indexOf(batch.results[0]));
+    const input = deltaFactsOf(ctx.request.messages, delta, facts);
+    const echo = toolEcho(delta, 0, delta.indexOf(batch.results[0]), input);
     if (batch.calls.length !== point.count || !entry.replyHash || replyDigest(echo) !== entry.replyHash)
       reject(ctx, "echo_mismatch");
   }
@@ -78,10 +80,10 @@ function rewindEvidence(entry, digests, question, echo) {
     && prefix.slice(0, -1).every((d, i) => d === original[i])) return "edited_reply";
 }
 
-function inheritedBatch(ctx, entry, offset, firstResult, question) {
+function inheritedBatch(ctx, entry, offset, firstResult, question, facts) {
   if (offset <= 0 || offset >= question || !entry.heldTool) return;
   const point = entry.toolRecovery;
-  const echo = toolEcho(ctx.request.messages, offset, firstResult);
+  const echo = toolEcho(ctx.request.messages, offset, firstResult, facts);
   if (!echo || !point || replyDigest(echo) !== entry.replyHash) return;
   const ids = new Set(echo.toolCalls.map(c => c.id));
   if (ids.size !== point.count || ids.size !== echo.toolCalls.length || hashDigests([...ids].sort()) !== point.batchHash) return;
@@ -93,12 +95,12 @@ function inheritedBatch(ctx, entry, offset, firstResult, question) {
 }
 
 // 入口在选择会话锁之前同步调用。返回值只含子键、投递下标和枚举，不保留父对象。
-export function selectIsolatedBranch(ctx, scope, weak) {
+export function selectIsolatedBranch(ctx, scope, weak, facts = ctx.facts ?? ctx.reuse.facts ?? ctx.run.turnInput) {
   const { options, run, request, reuse, incoming, toolBridgeHub, bridgeClientRoot } = ctx;
   const registry = options.conversations;
   const { messages } = request;
   if (reuse.sidechat) {
-    const key = sidechatScope(ctx, scope, parent => !weak || parent.derived?.scope === scope);
+    const key = sidechatScope(ctx, scope, parent => !weak || parent.derived?.scope === scope, facts);
     return { key, ...reuse.sidechat, kind: "sidechat" };
   }
   if (!scope || !registry.entries || !toolBridgeHub || options.nativeBridgePrimary === false
@@ -112,7 +114,8 @@ export function selectIsolatedBranch(ctx, scope, weak) {
   const children = entries.filter(e => e.isolationScope === family);
   if (!entries.length) return;
   // 相同长度只计算一次前缀，避免按候选数量反复遍历长历史。
-  const history = declaredHistory(messages, digests, false, Boolean(incoming));
+  const input = turnFactsOf(messages, facts);
+  const history = declaredHistory(messages, digests, false, Boolean(incoming), input);
   const offset = e => history.offset(e.sentHistory ?? e.derived);
   const matches = children.filter(e => offset(e) > 0);
   // 子支不在父族的 declaredScope 中。撤下旧记忆后仍须沿子锁复核答复和新问题，
@@ -136,13 +139,13 @@ export function selectIsolatedBranch(ctx, scope, weak) {
   }
   const rq = incoming?.userTail;
   if (run.deltaInput && !rq) return;
-  const core = projectMessages(messages).coreIndexes;
+  const core = projectMessages(messages, input).coreIndexes;
   const question = core.at(-1);
-  if (core.length < 3 || !isUserPrompt(messages[question], question, messages)) return;
+  if (core.length < 3 || !input[question].active) return;
   const prior = messages[core.at(-2)];
   const hasCard = prior.toolCalls?.length;
   const firstResult = rq ? messages.indexOf(incoming.results[0]) : question;
-  const goal = core.find(i => isUserPrompt(messages[i], i, messages));
+  const goal = core.find(i => input[i].active);
   const candidates = entries.filter(local);
   const same = candidates.filter(e => offset(e) > 0);
   if (rq && same.length > 1 && !weak) reject(ctx, "multiple");
@@ -161,7 +164,7 @@ export function selectIsolatedBranch(ctx, scope, weak) {
     if (rq || hasCard) {
       if (rq && own && explicitExecutor(run) && entry.heldTool) continue;
       if (goal >= start || (rq && prior.role !== "tool")) continue;
-      if (inheritedBatch(ctx, entry, start, firstResult, question)) {
+      if (inheritedBatch(ctx, entry, start, firstResult, question, input)) {
         if (own && weak && !ctx.offersByEntry.has(entry)) continue;
         possible.push({ entry, first: start, kind: rq ? "inherited" : "dangling" });
       } else if (rq && !entry.heldTool && !entry.toolRecovery && start === question

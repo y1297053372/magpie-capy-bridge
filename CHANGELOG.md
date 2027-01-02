@@ -5,6 +5,8 @@
 
 ## 未发布
 
+- 统一消息事实层（`CanonicalTurnInput`）：网关在附件预处理后一次性生成规范化只读消息事实（`run.turnInput`），工作目录、合成工具结果、分支隔离、压缩尾部、历史投影、模型切换窗口与工具恢复全链路复用同一事实源，消除各层重复解析与判据漂移；下沉纯图片回声与截短记忆快照判据至兼容层，解除 `turn-projection` 对 `attachments` 的依赖。
+- 消除 `scripts/setup-dsh-compaction-bridge.mjs` 中 658 行手工复制的主桥算法副本，改为安装期直接从 8 个纯生产 `.mjs` 模块确定性内联打包生成独立零依赖 CJS，彻底根除压缩桥与主插件双端摘要漂移。
 - 修复普通用户正文夹带 `<environment_context><cwd>` 或目录文本覆盖有效工作目录头的问题，目录提取仅接受独立环境快照与规范运行时提醒。
 - 修复工具结果后紧邻远程图片或附带真实追问的图片回声被双丢或误剥离的问题，Chat 与 Responses 统一文本块归一化并保留工具 `inputSchema`。
 - 修复覆盖写误匹配追加工具、`from/to` 分页范围倒挂、Shell 读回退遗漏 `filePath` 与假全文件摘要、`apply_patch` 缺 `input` 解析以及显式 `isError: false` 被正文错误模板推翻的问题，交付封存参数与目标约束复核保持一致。

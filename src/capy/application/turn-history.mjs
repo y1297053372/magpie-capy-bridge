@@ -2,21 +2,27 @@ import {
   ambiguousHistoryChange, findPrefixMismatch, hashDigests, memoryPrefix, replyDigest, rewindPointOf,
 } from "./conversation.mjs";
 import { historyProjectionOf, openingPromptOf, validDigest, verifiedPoints } from "./history-digest.mjs";
-import { inspectMessage, isPassiveUser, isRuntimeMemory, isUserPrompt } from "./turn-projection.mjs";
+import { turnFactsOf } from "./turn-projection.mjs";
 import { hasValidCompactionTail, isCompactionSummaryMessage } from "./compaction-detect.mjs";
 export { isSnapshotOnly, isTurnUpdate } from "./turn-projection.mjs";
 
 const MAX_TAIL = 16;
 
 // 仅缓存请求自身的不可变证据。每次选支都重新读取条目，不能缓存可用性或锁的状态。
-export function declaredHistory(messages, digests, canReconcile, hasToolReturn = false) {
+export function declaredHistory(messages, digests, canReconcile, hasToolReturn = false, facts) {
+  // 保留第四参的工具回填标志。普通历史也可直接在该位置传入事实数组。
+  if (Array.isArray(hasToolReturn)) {
+    facts = hasToolReturn;
+    hasToolReturn = false;
+  }
+  facts = turnFactsOf(messages, facts);
   const positions = [];
   for (let i = 0; i < digests.length; i++) if (digests[i] !== "system") positions.push(i);
-  const projection = historyProjectionOf(messages, digests);
+  const projection = historyProjectionOf(messages, digests, facts);
   const corePositions = projection.core.map(item => item.index);
   const coreDigests = projection.core.map(item => item.digest);
   const corePrefixes = new Map();
-  const memories = positions.filter(i => isRuntimeMemory(messages[i]));
+  const memories = positions.filter(i => facts[i].memory);
   const prefixes = new Map();
   const removed = new Map();
   let start = messages.length;
@@ -82,8 +88,8 @@ export function declaredHistory(messages, digests, canReconcile, hasToolReturn =
       const m = messages[i];
       if (m.toolCallId || m.toolCalls?.length) return;
       if (digests[i] === "system") continue;
-      if (m.role === "user" && ["snapshot", "turn_update", "clock_reminder"].includes(inspectMessage(m).kind)) continue;
-      if (question !== undefined || !isUserPrompt(m)) return;
+      if (m.role === "user" && ["snapshot", "turn_update", "clock_reminder"].includes(facts[i].kind)) continue;
+      if (question !== undefined || !facts[i].active) return;
       question = i;
     }
     return question;
@@ -91,11 +97,11 @@ export function declaredHistory(messages, digests, canReconcile, hasToolReturn =
 
   function openingPromptDigestOf() {
     if (hasToolReturn || !onlyUsers || messages.some(m => m.toolCallId || m.toolCalls?.length)) return;
-    const { digest, count, skipped } = openingPromptOf(messages, digests);
+    const { digest, count, skipped } = openingPromptOf(messages, digests, facts);
     // 裸 UU 保留原有对账语义。多块首问须附带上下文帧才能另开分支。
     if (!count || count > MAX_TAIL || (count > 1 && !skipped.length)) return;
     for (const i of skipped) {
-      const view = inspectMessage(messages[i]);
+      const view = facts[i];
       if (view.reminder === "compaction" || !["snapshot", "turn_update", "clock_reminder"].includes(view.kind)) return;
     }
     // 兼容摘要头在普通投影里可能仍属核心，不能因夹有上下文帧而抢先另开分支。
@@ -106,7 +112,7 @@ export function declaredHistory(messages, digests, canReconcile, hasToolReturn =
   const onlyUsers = positions.every(i => messages[i].role === "user");
   const firstQuestionDigest = openingPromptDigestOf();
   const firstTurn = Boolean(firstQuestionDigest);
-  const onlySnapshots = onlyUsers && positions.every(i => isPassiveUser(messages[i]));
+  const onlySnapshots = onlyUsers && positions.every(i => facts[i].passive);
   function previousPrefix(entry, mismatch) {
     return (messages.length < entry.sentCount && mismatch?.role === "length")
       || ((firstTurn || messages.length < entry.sentCount) && entry.previousPrefixHash === hashDigests(digests));
@@ -137,7 +143,7 @@ export function declaredHistory(messages, digests, canReconcile, hasToolReturn =
     // 死桥只能从完整的历史答复后另起一支。不能以空答复、悬空调用或末批回填充当边界。
     const last = positions.findLast(i => messages[i].role !== "user");
     if (last === undefined || messages[last].toolCalls?.length || !replyDigest(messages[last])
-      || !hasValidCompactionTail(messages)) return;
+      || !hasValidCompactionTail(messages, 0, facts)) return;
     const question = questionAtTail(last + 1);
     if (question === undefined) return;
     const point = rewindPointOf(entry, digests, last + 1, true);
@@ -198,14 +204,14 @@ export function declaredHistory(messages, digests, canReconcile, hasToolReturn =
       const message = messages[index];
       if (message.role !== "user" || message.toolCalls?.length || message.toolCallId)
         return { reason: "memory_tail" };
-      const projected = inspectMessage(message, messages[index - 1]);
+      const projected = facts[index];
       if (projected.kind === "tool_image_echo" || projected.reminder === "compaction")
         return { reason: "memory_tail" };
       if (projected.memory) {
         if (memory !== undefined) return { reason: "memory_tail" };
         memory = index;
       } else if (!projected.reminder && projected.kind !== "snapshot") {
-        if (question !== undefined || !isUserPrompt(message)) return { reason: "memory_tail" };
+        if (question !== undefined || !projected.active) return { reason: "memory_tail" };
         question = index;
         continue;
       }
@@ -243,15 +249,14 @@ export function declaredHistory(messages, digests, canReconcile, hasToolReturn =
         return { reason: "tool_history" };
       // 旧记忆消失且原答复紧跟替换后的首条消息，无法核对答复对应的原问题。
       if (entry.sentHistory.withoutMemory && entry.replyHash && replyDigest(messages[positions[1]]) === entry.replyHash
-        && !positions.some(i => isRuntimeMemory(messages[i])))
+        && !memories.length)
         return { reason: "memory_prefix" };
-      if (!hasValidCompactionTail(messages)) return { reason: "compaction_tail" };
+      if (!hasValidCompactionTail(messages, 0, facts)) return { reason: "compaction_tail" };
       return { kind: "compacted" };
     }
     const length = messages.length - start;
     if (length < 1 || length > MAX_TAIL) return { reason: "tail_limit" };
-    const tail = messages.slice(start);
-    if (!tail.some(isUserPrompt)) return { reason: "snapshot_only" };
+    if (!facts.slice(start).some(fact => fact.active)) return { reason: "snapshot_only" };
     if (!ambiguousHistoryChange(entry, messages, digests, start)) {
       // 全 user 尾段整段投递。含用户或工具的旧段已由 ambiguousHistoryChange 核对 tailHash。
       // 只有单独的助手回声没有该证据，须与上次实际答复逐条核对，不能跳过任意助手正文。
@@ -264,10 +269,10 @@ export function declaredHistory(messages, digests, canReconcile, hasToolReturn =
       if (!point) return { kind: "reconciled", start, length };
     }
     if (point) {
-      if (!isUserPrompt(tail[0])) return { reason: "no_question" };
+      if (!facts[start].active) return { reason: "no_question" };
       return { kind: "rewind", point, question: digests[start] };
     }
-    if (boundary && tail.some(isRuntimeMemory)) return { reason: boundary.reason };
+    if (boundary && memories.at(-1) >= start) return { reason: boundary.reason };
     return { reason: verifiedPoints(entry)?.length ? "rewind_mismatch" : "no_rewind_points" };
   }
   // 问题可能排在更新之后。重复请求不能触发普通模式下的“只重发最后一条”。
@@ -276,12 +281,12 @@ export function declaredHistory(messages, digests, canReconcile, hasToolReturn =
     for (let i = messages.length - 1; i >= 0; i--) {
       if (digests[i] === "system") continue;
       if (messages[i].role !== "user") break;
-      if (isRuntimeMemory(messages[i])) return true;
+      if (facts[i].memory) return true;
     }
     return false;
   }
   return {
-    canReconcile, offset, coreMatches, projectedBoundary, memoryBoundary, select, changed, repeatsMemoryTurn,
+    facts, canReconcile, offset, coreMatches, projectedBoundary, memoryBoundary, select, changed, repeatsMemoryTurn,
     independentBranch, isDistinctOpening, previousPrefix, firstTurn, onlySnapshots,
   };
 }

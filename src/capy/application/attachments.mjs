@@ -2,7 +2,11 @@ import { createHash } from "node:crypto";
 import { CapyError } from "../domain/errors.mjs";
 import { isBlockedHostname } from "../domain/net.mjs";
 import { UA } from "../adapters/capy/client-version.mjs";
-import { TOOL_MEDIA_ECHO, imageReadReceipt, isToolImageEchoText, toolImageEchoCallId } from "../adapters/compat/client-messages.mjs";
+import {
+  TOOL_MEDIA_ECHO, imageDataOf, imagePartOf, imageReadReceipt, imageUrlOf, isInlineToolImagePart,
+  isToolImageEcho, markedImageEcho, toolImageEchoCallId,
+} from "../adapters/compat/client-messages.mjs";
+export { isToolImageEcho };
 export const ATTACHMENT_LIMITS = {
   maxFiles: 32,
   maxTotalBytes: 128 * 1024 * 1024,
@@ -168,8 +172,8 @@ async function readRemote(fetchImpl, raw, name, signal, limits) {
   };
 }
 function attachmentSource(part) {
-  const isImagePart = part.type === "image_url" || part.type === "input_image" || part.type === "image";
-  const source = isImagePart ? part.url : "data" in part && typeof part.data === "string" ? part.data : part.url ?? "";
+  const isImagePart = imagePartOf(part);
+  const source = isImagePart ? imageUrlOf(part) : "data" in part && typeof part.data === "string" ? part.data : part.url ?? "";
   const fallbackType = isImagePart ? "image/png" : part.mediaType ?? "application/octet-stream";
   return { source, fallbackType, isImagePart };
 }
@@ -195,32 +199,6 @@ async function resolvePart(fetchImpl, part, index, signal, limits) {
   }
   throw new CapyError("invalid_request", "附件内容不是 data URL / http(s) URL / base64");
 }
-// 固定标记可单条识别。文件名回声则必须先核对紧邻的工具结果。
-function markedImageEcho(message) {
-  if (message?.role !== "user" || !Array.isArray(message.content))
-    return false;
-  const [marker, ...images] = message.content;
-  return ["text", "input_text"].includes(marker?.type)
-    && isToolImageEchoText(marker.text)
-    && images.length > 0 && images.every(inlineToolImage);
-}
-
-export function isToolImageEcho(message) {
-  return (message?.role === "user" && message.source?.kind === "tool-image-echo") || markedImageEcho(message);
-}
-
-const IMAGE_PART_TYPES = new Set(["image_url", "input_image", "image"]);
-
-function imageUrlOf(part) {
-  const raw = part?.image_url;
-  return typeof raw === "string" ? raw
-    : raw && typeof raw.url === "string" ? raw.url
-      : typeof part?.url === "string" ? part.url : "";
-}
-
-function imagePartOf(part) {
-  return Boolean(part && typeof part === "object" && IMAGE_PART_TYPES.has(part.type));
-}
 
 function imagePartsOf(message) {
   return Array.isArray(message?.content) ? message.content.filter(imagePartOf) : [];
@@ -229,17 +207,7 @@ function imagePartsOf(message) {
 function pureToolImageUser(messages, index) {
   const message = messages[index];
   return message?.role === "user" && messages[index - 1]?.role === "tool"
-    && Array.isArray(message.content) && message.content.length > 0 && message.content.every(inlineToolImage);
-}
-
-// 只跳过结算时确实可提取的内联图片。外链和混合消息保留为用户附件。
-function inlineToolImage(part) {
-  return imagePartOf(part) && Boolean(imageDataOf(part));
-}
-
-function imageDataOf(part) {
-  const match = /^data:(image\/[a-z0-9.+-]+);base64,([a-z0-9+/]+={0,2})$/iu.exec(imageUrlOf(part));
-  return match ? { mediaType: match[1], data: match[2] } : null;
+    && Array.isArray(message.content) && message.content.length > 0 && message.content.every(isInlineToolImagePart);
 }
 
 // 连续工具结果可共用一条含多对文件名和图片的 user 消息。整条核对成功才是回声，
@@ -362,7 +330,7 @@ export async function collectAttachments(messages, options = {}) {
         parts.push(part);
         continue;
       }
-      if (part.type === "image_url" || part.type === "input_image" || part.type === "image" || part.type === "file" || part.type === "input_file") {
+      if (imagePartOf(part) || part.type === "file" || part.type === "input_file") {
         // 标准工具结果图片属于前序调用。保留原块供结算读取，不把它改写为用户附件占位。
         if (message.role === "tool" && imagePartOf(part)) {
           parts.push(part);

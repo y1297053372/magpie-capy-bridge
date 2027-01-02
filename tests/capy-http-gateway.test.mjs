@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import test from "node:test"
@@ -15,6 +15,7 @@ import { ConversationRegistry, replyDigest } from "../src/capy/application/conve
 import { ToolBridgeHub } from "../src/capy/application/tool-bridge.mjs"
 import { CapyError } from "../src/capy/domain/errors.mjs"
 import { HISTORY_TRUNCATION_PREFIX } from "../src/capy/application/tool-sniff.mjs"
+import { buildTurnInput } from "../src/capy/application/turn-projection.mjs"
 import { parseClientTools, readMediaDeclaration } from "../src/capy/application/tool-mapping.mjs"
 
 const url = "https://example.test/v1/chat/completions"
@@ -494,6 +495,64 @@ for (const [route, method, body, status, code, message] of [
     assert.match(error.message, message)
   })
 }
+
+test("网关在附件占位后构造一次 TurnInput，目录、延迟上传和 chat.stream 复用同一批事实", async t => {
+  const dir = process.cwd()
+  const messages = [
+    { role: "developer", content: snapshot(dir) },
+    { role: "assistant", content: HISTORY_TRUNCATION_PREFIX + "旧答复" },
+    { role: "user", content: [{ type: "image_url", image_url: "data:image/png;base64,AQ==" }] },
+  ]
+  let seen
+  const fetch = gateway({
+    chat: { stream(_session, request, run) {
+      seen = { messages: request.messages, run }
+      return eventsOf(delta("ok"), done)
+    } },
+    uploadAttachments: async (_session, items) => items.map(a => ({ file: { index: a.messageIndex } })),
+  })
+  const parse = t.mock.method(JSON, "parse")
+  const response = await fetch(url, { ...post({ model: model.id, messages }), ...workDir(tmpdir()) })
+  assert.equal(response.status, 200)
+  assert.equal(parse.mock.calls.filter(c => c.arguments[0] === JSON.stringify(dir)).length, 1)
+  parse.mock.restore()
+  const { run, messages: prepared } = seen
+  assert.equal(prepared[1].content, "旧答复")
+  assert.equal(prepared[2].content[0].type, "text")
+  assert.deepEqual(run.turnInput, buildTurnInput(prepared))
+  assert.equal(run.turnInput[2].active, false)
+  assert.equal(run.turnInput[2].passive, false)
+  assert.equal(run.clientWorkDir, dir)
+  const guarded = prepared.map(({ role }) => ({ role, get content() { assert.fail("重复读取工作目录") } }))
+  assert.equal(clientWorkDirOf(url, workDir(tmpdir()), guarded, run.turnInput), dir)
+  assert.equal(run.verifiedRoot(guarded, run.turnInput), dir)
+  assert.equal(clientWorkDirOf(url, workDir(tmpdir()), prepared, run.turnInput.slice(1)), dir)
+  prepared[2] = guarded[2]
+  assert.deepEqual(await run.uploadFiles(0), [{ index: 2 }])
+})
+
+test("Responses 从同批事实拒绝合成或可疑结果借用引用，先于查找原会话", async () => {
+  const source = readFileSync(new URL("../src/capy/adapters/host/http-gateway.mjs", import.meta.url), "utf8")
+  assert.match(source, /hasSyntheticToolResultInFacts\(turnInput\)/u)
+  assert.doesNotMatch(source, /classifySyntheticToolResult/u)
+  const runs = []
+  const fetch = gateway({
+    conversations: { getResponse: assert.fail },
+    chat: { stream(_session, _request, run) { runs.push(run); return eventsOf(delta("ok"), done) } },
+  })
+  for (const [synthetic, extra] of [["suspect", {}], ["fork", { id: "forked-tool-result-read-1", isError: true }]]) {
+    const input = [{ type: "function_call_output", call_id: "read", output: "TOOL_OUTCOME_UNKNOWN", ...extra }]
+    const send = fields => fetch(responseUrl, post({ model: model.id, input, ...fields }))
+    assert.equal((await send({})).status, 200)
+    assert.equal(runs.at(-1).turnInput[0].toolRelation.synthetic, synthetic)
+    for (const fields of [{ previous_response_id: "prior" }, { conversation: "delta" }]) {
+      const response = await send(fields)
+      assert.equal(response.status, 409)
+      assert.match((await response.json()).error.message, /侧边对话不能借用/u)
+    }
+  }
+  assert.equal(runs.length, 2)
+})
 
 test("Responses 过期引用的工具回填流前拒绝，避免重复交付", async () => {
   const fetch = gateway({ chat: { stream: assert.fail } })

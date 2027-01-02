@@ -96,6 +96,43 @@ test("M5 脚本卫生：on-demand 安装器无本机路径且可幂等往返恢�
   }
 });
 
+test("M5 脚本卫生：压缩桥安装器不再维护主桥算法副本", () => {
+  const installer = fs.readFileSync(bridgeScript, "utf8");
+  const copy = /\b(?:function\s+|(?:const|let|var)\s+)(classifyContextMessage|inspectMessage|isUserPrompt|sentHistoryOf|memoryPrefix|stripMessageUserEnvelopes)\b/u;
+  assert.equal(installer.match(copy)?.[1], undefined);
+});
+
+test("M5 脚本卫生：生成的 CJS 无本机路径，移出安装目录后仅凭自身与内置模块即可运行", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-capy-m5-portable-"));
+  const home = path.join(root, "dsh-home");
+  const env = temporaryEnvironment(root, home);
+  try {
+    runNode(bridgeScript, [], env);
+    const source = fs.readFileSync(path.join(home, "capybridge-compaction-bridge.cjs"), "utf8");
+    const normalized = source.replaceAll("\\", "/").toLowerCase();
+    for (const dir of [workspace, root, os.homedir()])
+      assert.ok(!normalized.includes(dir.replaceAll("\\", "/").toLowerCase()));
+    assert.ok(!/(?:\b[a-z]:[\\/]|file:\/\/\/|\/(?:Users|home)\/[^/]+)/iu.test(source));
+
+    const file = path.join(root, "standalone.cjs");
+    fs.writeFileSync(file, source);
+    runNode(bridgeScript, ["--uninstall"], env);
+    const probe = spawnSync(process.execPath, ["--permission", "--allow-fs-read=" + file, "-e", [
+      'const assert = require("node:assert/strict");',
+      'globalThis.fetch = require("node:http").request = () => assert.fail("unexpected request");',
+      'const plugin = require("./standalone.cjs");',
+      'const messages = [{role: "user", content: "hello"}];',
+      'const digests = plugin.messageDigestsOf(messages);',
+      'assert.equal(plugin.sentHistoryOf(messages, digests).firstPrompt, digests[0]);',
+      'assert.equal(plugin.stripMessageUserEnvelopes("ok"), "ok");',
+      'assert.equal(typeof plugin.apply, "function");',
+    ].join("\n")], { cwd: root, env, encoding: "utf8", windowsHide: true, timeout: 10000 });
+    assert.equal(probe.status, 0, probe.stderr);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
 test("M5 脚本卫生：生成压缩桥与生产摘要及 message_user 清洗算法等价", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-capy-m5-bridge-"));
   const home = path.join(root, "dsh-home");

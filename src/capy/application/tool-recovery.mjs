@@ -1,25 +1,33 @@
 import { digest, historyProjectionOf, validDigest } from "./history-digest.mjs";
 import { ownsBatch } from "./response-lineage.mjs";
 import { textOfContent } from "../domain/chat.mjs";
-import { isModelSwitchNotice, isToolImageEchoText } from "../adapters/compat/client-messages.mjs";
+import { isToolImageEchoText } from "../adapters/compat/client-messages.mjs";
 import { CapyError, unconfirmedToolResult } from "../domain/errors.mjs";
 import { hashDigests, memoryPrefix, replyDigest, shiftedHistoryOffset } from "./conversation.mjs";
 import {
-  classifyMessage, isBackgroundNotice, isPassiveUser, isSyntheticToolResult,
-  isSystemRole, isToolContext, isToolImageEcho, isUserPrompt, standaloneClock,
+  hasSyntheticToolResultInFacts, isSyntheticToolResult, isSystemRole, messageFactOf, standaloneClock, turnFactsOf,
 } from "./turn-projection.mjs";
 export { standaloneClock } from "./turn-projection.mjs";
 
+// 工具批次内仅可跨过系统项和原先允许的上下文。模型切换仍属核心，不能拼接两段调用。
+function toolContext({ kind, snapshotOnly }) {
+  return kind === "system" || kind === "snapshot" || (kind !== "core" && snapshotOnly);
+}
+
 // 只取末批连续的工具结果。Responses 的并行 function_call 各占一条 assistant，
 // DSH 的工具图片和上下文提示可能夹在结果之间。额外用户消息允许随本轮回填一起送达。
-export function latestToolReturn(messages, entry) {
+export function latestToolReturn(messages, entry, facts) {
+  if (Array.isArray(entry)) {
+    facts = entry;
+    entry = undefined;
+  }
+  facts = turnFactsOf(messages, facts);
   let i = messages.length - 1;
   let userTail = false;
   let historyOnly = false;
-  const context = (m, index) => isSystemRole(m.role) || isToolContext(m, messages[index - 1]);
   while (i >= 0) {
     const message = messages[i];
-    if (!context(message, i)) {
+    if (!toolContext(facts[i])) {
       // 结果后已有答复但缺新问题，只能拒绝历史重放。答复后又有新问题则走普通续聊。
       if (message.role === "assistant" && !userTail) historyOnly = true;
       else if (message.role === "user" && !historyOnly) userTail = true;
@@ -31,15 +39,16 @@ export function latestToolReturn(messages, entry) {
   const results = [];
   for (; i >= 0; i--) {
     const message = messages[i];
-    if (isSyntheticToolResult(message)) return null;
-    if (message.role === "tool") results.push(message);
-    else if (!context(message, i)) break;
+    if (message.role === "tool") {
+      if (facts[i].toolRelation?.synthetic !== "none") return null;
+      results.push(message);
+    } else if (!toolContext(facts[i])) break;
   }
   const calls = [];
   const end = i + 1;
   for (; i >= 0; i--) {
     const message = messages[i];
-    if (context(message, i)) continue;
+    if (toolContext(facts[i])) continue;
     if (message.role !== "assistant" || !message.toolCalls?.length) break;
     for (const call of message.toolCalls) calls.push(call.id);
   }
@@ -53,14 +62,14 @@ export function latestToolReturn(messages, entry) {
     const echo = { role: "assistant", content: body.content, toolCalls: groups.flatMap(m => m.toolCalls) };
     if (groups.every(m => !textOfContent(m.content ?? "") && !m.toolCallId) && replyDigest(echo) === entry.replyHash) {
       echoStart = start = i;
-      while (start && context(messages[start - 1], start - 1)) start--;
+      while (start && toolContext(facts[start - 1])) start--;
     }
   }
   return { results: results.reverse(), calls, userTail, historyOnly, start, ...echoStart !== undefined ? { echoStart } : {} };
 }
 
 // 分支只读已完成的工具轮次。先按顺序核对整份历史，再判定旧批次，不能把畸形批次当成已撤回。
-function inspectToolHistory(messages) {
+function inspectToolHistory(messages, facts) {
   if (!Array.isArray(messages)) return;
   const seen = new Set(), pending = new Set(), groups = [];
   let group;
@@ -69,7 +78,7 @@ function inspectToolHistory(messages) {
     if (!m || (m.toolCalls != null && !Array.isArray(m.toolCalls))
       || (m.toolCalls?.length && m.role !== "assistant") || (m.toolCallId != null && m.role !== "tool")) return;
     if (m.role === "tool") {
-      if (m.content == null || isSyntheticToolResult(m) || !pending.delete(m.toolCallId)) return;
+      if (m.content == null || facts[i].toolRelation?.synthetic !== "none" || !pending.delete(m.toolCallId)) return;
       group = undefined;
     } else if (m.role === "assistant" && m.toolCalls?.length) {
       if (!group) {
@@ -84,23 +93,25 @@ function inspectToolHistory(messages) {
         pending.add(id);
         group.push(id);
       }
-    } else if (!isSystemRole(m.role) && !(m.role === "user" && isToolContext(m, messages[i - 1]))) {
+    } else if (!toolContext(facts[i])) {
       if (pending.size || (m.role !== "assistant" && m.role !== "user")) return;
     }
   }
   if (!pending.size) return { seen, groups };
 }
 
-export function hasCompleteToolHistory(messages) {
-  return Boolean(inspectToolHistory(messages));
+export function hasCompleteToolHistory(messages, facts) {
+  return Boolean(inspectToolHistory(messages, turnFactsOf(messages, facts)));
 }
 
 // 整批摘要只证明整组相等。单项可以逐个排除，并行批次缺组时无法排除残留的某一对。
-export function stripHeldToolBatch(messages, point, { allowAbsent = false } = {}) {
+export function stripHeldToolBatch(messages, point, options = {}, facts) {
   const { batchHash, count } = point ?? {};
   if (!validDigest(batchHash) || !Number.isSafeInteger(count) || count < 1 || (count > 128 && !point.batchId))
     return null;
-  const history = inspectToolHistory(messages);
+  const { allowAbsent = false } = options;
+  facts = turnFactsOf(messages, Array.isArray(options) ? options : facts);
+  const history = inspectToolHistory(messages, facts);
   if (!history) return null;
   const matches = history.groups.filter(ids => ids.length === count && hashDigests([...ids].sort()) === batchHash);
   if (matches.length > 1) return null;
@@ -113,16 +124,18 @@ export function stripHeldToolBatch(messages, point, { allowAbsent = false } = {}
   const stripped = messages.filter((m, i) => {
     if (m.role === "tool") return !remove.has(m.toolCallId);
     if (m.toolCalls?.length) return !remove.has(m.toolCalls[0].id);
-    return !isHistoryImageEcho(m, messages[i - 1]);
+    return !isHistoryImageEcho(m, messages[i - 1], facts[i]);
   });
   return { messages: stripped, count: remove.size };
 }
 
-export function isHistoryImageEcho(message, previous) {
+export function isHistoryImageEcho(message, previous, fact) {
   if (message.role !== "user") return false;
+  fact ??= messageFactOf(message, 1, [previous, message]);
+  if (fact.kind === "tool_image_echo") return true;
+  if (fact.active) return false;
   const marker = Array.isArray(message.content) ? message.content[0]?.text : message.content;
-  return classifyMessage(message, previous) === "tool_image_echo"
-    || (isToolImageEchoText(marker) && !isUserPrompt(message));
+  return isToolImageEchoText(marker);
 }
 
 // 已发前缀完全相同的回填只作诊断。不能凭排队中的调用推断客户端已收到下一批。
@@ -311,16 +324,18 @@ export function canResumeCancelledOffer(entry, offer, { hub, offersByEntry, clie
 
 // 从已核对的非系统前缀向后读，兼容 Responses 分开的 assistant 文本与并行调用。
 // 本地确认可以随下一次通知一起出现。除此之外的答复、占位、乱序和混批均拒收。
-export function classifyLateToolReturn(entry, offer, messages, digests, { restart = false } = {}) {
+export function classifyLateToolReturn(entry, offer, messages, digests, { restart = false, facts } = {}) {
   const start = shiftedHistoryOffset(digests, entry.sentHistory);
-  if (start <= 0 || !entry.replyHash || messages.some(isSyntheticToolResult)) return;
-  const prefix = messages.slice(0, start);
+  if (start <= 0 || !entry.replyHash) return;
+  facts = turnFactsOf(messages, facts);
+  if (hasSyntheticToolResultInFacts(facts)) return;
+  const prefix = facts.slice(0, start);
   if (restart) {
-    const { core } = historyProjectionOf(prefix, digests.slice(0, start));
+    const { core } = historyProjectionOf(messages.slice(0, start), digests.slice(0, start), prefix);
     if (hashDigests(core.map(item => item.digest)) !== entry.sentHistory.coreHash) return;
   }
   // 连续工具轮的上一份增量输入可能只有结果。仍需匹配整份输入、当前批次和完整答复。
-  if (!prefix.some(isUserPrompt) && !(!restart && entry.toolRecovery?.scope === "incremental" && ownsBatch(entry)
+  if (!prefix.some(fact => fact.active) && !(!restart && entry.toolRecovery?.scope === "incremental" && ownsBatch(entry)
     && prefix.some(m => m.role === "tool") && prefix.every(m => isSystemRole(m.role) || m.role === "tool"))) return;
   const calls = [], text = [], remaining = new Set(offer.ids), indexes = new Set();
   let results = false, notification = false, body = false;
@@ -349,11 +364,12 @@ export function classifyLateToolReturn(entry, offer, messages, digests, { restar
       continue;
     }
     if (m.toolCalls?.length) return;
-    if (isBackgroundNotice(m)) { notification = true; continue; }
-    if (!remaining.size && isModelSwitchNotice(m)) continue;
-    if (classifyMessage(m, messages[i - 1]) !== "core") continue;
+    const fact = facts[i];
+    if (fact.reminder === "tool-jobs") { notification = true; continue; }
+    if (!remaining.size && fact.modelSwitch) continue;
+    if (fact.kind !== "core") continue;
     if (m.role !== "user" || remaining.size) return;
-    if (isUserPrompt(m, i, messages) && indexes.size < 16) indexes.add(i);
+    if (fact.active && indexes.size < 16) indexes.add(i);
     else return;
   }
   if (remaining.size || calls.length !== offer.ids.size || new Set(calls.map(c => c.id)).size !== calls.length
@@ -364,7 +380,7 @@ export function classifyLateToolReturn(entry, offer, messages, digests, { restar
 
 // 冷启动没有可写的原桥。先用完整输入核对调用回声和每项结果，再由防重表核对原交付代次。
 // 不允许增量结果、占位、助手正文拼接、同号错参或未交付的排队项代替原始调用。
-export function hostRestartInput(entry, batch, messages, digests, clientRoot) {
+export function hostRestartInput(entry, batch, messages, digests, clientRoot, facts) {
   const point = entry.toolRecovery;
   if (!matchesHeldCheckpoint(entry, hashDigests([clientRoot])) || !ownsBatch(entry)
     || point.state !== "offered" || !validDigest(entry.replyHash) || !validDigest(entry.nodeId)
@@ -372,7 +388,7 @@ export function hostRestartInput(entry, batch, messages, digests, clientRoot) {
     || entry.sentHistory?.rootHash !== point.rootHash || entry.sentHistory.toolChoiceHash !== digests.toolChoiceHash) return;
   const ids = new Set(batch.calls);
   if (ids.size !== point.count || hashDigests([...ids].sort()) !== point.batchHash) return;
-  const input = classifyLateToolReturn(entry, { ids }, messages, digests, { restart: true });
+  const input = classifyLateToolReturn(entry, { ids }, messages, digests, { restart: true, facts });
   if (input) return { ids, indexes: input.indexes };
 }
 
@@ -392,7 +408,7 @@ export function canResumeOffer(entry, offer, { offersByEntry, hub, clientRoot, p
 }
 
 // 结果只用于核对整批编号。仅允许原线程接收结果之后的新问题，保留其原始附件下标。
-export function recoveryQuestions(offer, batch, messages, incremental, fullHistory = false) {
+export function recoveryQuestions(offer, batch, messages, incremental, fullHistory = false, facts) {
   if (!offer || !batch.userTail || batch.historyOnly || batch.results.some(isSyntheticToolResult)
     || (!fullHistory && batch.start !== 0)) return;
   const complete = ids => ids.length === offer.ids.size && new Set(ids).size === ids.length
@@ -401,8 +417,9 @@ export function recoveryQuestions(offer, batch, messages, incremental, fullHisto
   if (!complete(batch.results.map(result => result.toolCallId))) return;
   const indexes = new Set();
   const last = messages.lastIndexOf(batch.results.at(-1));
+  facts = turnFactsOf(messages, facts);
   for (let i = last + 1; i < messages.length; i++) {
-    if (isUserPrompt(messages[i], i, messages)) indexes.add(i);
+    if (facts[i].active) indexes.add(i);
   }
   // 完整历史还要区分批次不完整和仅有更新，原桥超时续聊则必须有具体问题。
   if (fullHistory || indexes.size) return indexes;
@@ -444,7 +461,7 @@ export function settledHistory(messages, digests, limit = Infinity) {
   return { count: prefix.length, hash: hashDigests(prefix), offset };
 }
 
-export function interruptedQuestions(prior, messages, digests, reject, replyHash) {
+export function interruptedQuestions(prior, messages, digests, reject, replyHash, facts) {
   const current = settledHistory(messages, digests, prior.count);
   if (current.count !== prior.count || current.hash !== prior.hash) reject("history_mismatch");
   let start = current.offset;
@@ -454,15 +471,17 @@ export function interruptedQuestions(prior, messages, digests, reject, replyHash
     && (echo.content == null || echo.content === "" || (Array.isArray(echo.content) && !echo.content.length)
       || (textOfContent(echo.content) === RESTART_RETURN_NOTICE && replyDigest(echo) === replyHash))) start++;
   const indexes = new Set();
+  facts = turnFactsOf(messages, facts);
   let question = false;
   for (let i = start; i < messages.length; i++) {
     const m = messages[i];
     if (digests[i] === "system" || standaloneClock(m)) continue;
-    if (m.role !== "user" || m.toolCalls?.length || m.toolCallId || isToolImageEcho(m) || indexes.size >= 16)
+    const fact = facts[i];
+    if (m.role !== "user" || m.toolCalls?.length || m.toolCallId || fact.kind === "tool_image_echo" || indexes.size >= 16)
       reject("unexpected_tail");
     // 兼容失败后留下的空 user 占位，非空更新不参与恢复问题或附件选择。
-    if (isUserPrompt(m, i, messages)) question = true;
-    else if (textOfContent(m.content).trim() || !isPassiveUser(m, i, messages)) continue;
+    if (fact.active) question = true;
+    else if (textOfContent(m.content).trim() || !fact.passive) continue;
     indexes.add(i);
   }
   if (!question) reject("no_question");
@@ -470,29 +489,31 @@ export function interruptedQuestions(prior, messages, digests, reject, replyHash
 }
 
 // reject 必须抛出错误。先核对原记录及请求范围，再读取本轮完整历史。
-export function interruptedInput(entry, { isCompatible, clientRoot, messages, inputDigests }, reject) {
+export function interruptedInput(entry, { isCompatible, clientRoot, messages, inputDigests, facts }, reject) {
   const point = entry.toolRecovery;
   if (!point?.interrupted || (point.batchId && (!ownsBatch(entry) || point.state !== "interrupted")) || point.prefixHash !== entry.prefixHash || point.sentCount !== entry.sentCount)
     reject("missing_checkpoint");
   if (point.interrupted.attempted) reject("already_attempted");
   if (!isCompatible()) reject("incompatible_request");
   if (point.rootHash !== hashDigests([clientRoot])) reject("root_mismatch");
-  const indexes = interruptedQuestions(point.interrupted, messages, inputDigests(), reject, entry.replyHash);
+  const indexes = interruptedQuestions(point.interrupted, messages, inputDigests(), reject, entry.replyHash, facts);
   return { point, indexes };
 }
 
 // 核对本次完整历史和故障批次。结果只供匹配编号，隔离区间外的历史和附件保留原下标。
-export function recoveryInput(entry, batch, messages, digests, root, verifiedRoot, reject, { allowHostRestart = false } = {}) {
+export function recoveryInput(entry, batch, messages, digests, root, verifiedRoot, reject, options = {}, facts) {
   if (!entry.sentHistory) reject("missing_history");
   if (!batch.userTail || batch.historyOnly) reject("no_question");
   if (!batch.calls.length) reject("missing_calls");
+  const { allowHostRestart = false } = options;
+  facts = turnFactsOf(messages, Array.isArray(options) ? options : facts);
   const ids = new Set(batch.calls);
-  const indexes = recoveryQuestions({ ids }, batch, messages, false, true);
+  const indexes = recoveryQuestions({ ids }, batch, messages, false, true, facts);
   if (!indexes) reject("incomplete_batch");
   if (!indexes.size) reject("no_question");
   const first = batch.echoStart ?? messages.findIndex((m, i) => i >= batch.start && m.role === "assistant" && m.toolCalls?.length);
   const prior = entry.sentHistory;
-  if (first <= 0 || !messages.slice(0, first).some(isUserPrompt)) reject("missing_goal");
+  if (first <= 0 || !facts.slice(0, first).some(fact => fact.active)) reject("missing_goal");
   const prefixCount = digests.slice(0, first).filter(d => d !== "system").length;
   const inserted = prefixCount === prior.count + 1 ? insertedClockIndex(messages, digests, first, prior) : -1;
   const memoryShifted = allowHostRestart && prefixCount === prior.count - 1
@@ -509,7 +530,7 @@ export function recoveryInput(entry, batch, messages, digests, root, verifiedRoo
     // 旧快照不含交付目录及批次。只接受可核对的完整助手回声和首、末回合，不能用编号猜测。
     if (!entry.replyHash || replyDigest(messages[first]) !== entry.replyHash
       || messages[first].toolCalls.length !== ids.size) reject("legacy_reply");
-    const before = messages.slice(0, first).filter((_, i) => i !== inserted && digests[i] !== "system");
+    const before = facts.slice(0, first).filter((_, i) => i !== inserted && digests[i] !== "system");
     const prefix = digests.slice(0, first).filter((d, i) => i !== inserted && d !== "system");
     if (prefix[0] !== prior.first) reject("legacy_first");
     let start = before.findLastIndex(m => m.role === "user");
@@ -517,15 +538,15 @@ export function recoveryInput(entry, batch, messages, digests, root, verifiedRoo
     if (!prior.tailHash || start <= 0 || hashDigests(prefix.slice(start)) !== prior.tailHash) reject("legacy_tail");
     // 整段摘要吻合时可核对其中所有用户消息。始终排除工具结果和新增快照。
     if (root !== (entry.target?.workspace?.root ?? "")) {
-      const verified = before.filter((m, i) => m.role === "user" && (inserted >= 0 || i === 0 || i >= start));
-      if (!root || verifiedRoot?.(verified) !== root) reject("legacy_root");
+      const verified = before.filter((fact, i) => fact.role === "user" && (inserted >= 0 || i === 0 || i >= start));
+      if (!root || verifiedRoot?.(verified.map(fact => messages[fact.index]), verified) !== root) reject("legacy_root");
     }
   }
   const selected = new Set();
   const history = messages.filter((m, i) => {
     if (i === inserted) return false;
     if (i >= first && !indexes.has(i) && !isSystemRole(m.role)) return false;
-    if (m.role === "user" && !isToolImageEcho(m)) selected.add(i);
+    if (m.role === "user" && facts[i].kind !== "tool_image_echo") selected.add(i);
     return true;
   });
   return { history, selected };

@@ -9,6 +9,7 @@ import {
   filterSuppliedFiles, selectAttachmentScope, stripLeadingAssistantEcho,
 } from "../src/capy/application/turn-prompt.mjs";
 import { finalizeTurnThread } from "../src/capy/application/turn-finalize.mjs";
+import { buildTurnInput } from "../src/capy/application/turn-projection.mjs";
 import { ChatUseCase } from "../src/capy/application/chat.mjs";
 import { ConversationRegistry, hashDigests, messageDigestsOf, replyDigest, sentHistoryOf } from "../src/capy/application/conversation.mjs";
 import { onceRelease } from "../src/capy/application/thread-ops.mjs";
@@ -315,6 +316,53 @@ function turn(overrides = {}) {
     deltaMessages: history.slice(1), ids: { uuid: () => "turn" }, ...overrides,
   });
 }
+
+test("完整与增量提示词共用原下标事实，跳过通知和回声后只提取用户原文", () => {
+  const notice = user("<task_notification>done</task_notification>");
+  const messages = [history[0], echo, notice, history[2]];
+  const facts = buildTurnInput(messages);
+  const guarded = messages.slice();
+  guarded[2] = { ...notice, get content() { assert.fail("重复解析已过滤的通知"); } };
+  for (const reused of [true, false]) {
+    const options = list => ({ request: { messages: list }, deltaMessages: list.slice(1), toolBridgeHub: {}, reused });
+    const expected = turn(options(messages));
+    assert.doesNotMatch(expected.prompt, /task_notification/u);
+    if (reused) assert.equal(expected.prompt, "追问");
+    assert.deepEqual(turn({ ...options(guarded), facts }), expected);
+    assert.deepEqual(turn({ ...options(guarded), run: { turnInput: facts } }), expected);
+    assert.deepEqual(turn({ ...options(messages), facts: facts.slice(1) }), expected);
+  }
+  const followup = [{ content: "追问", get role() { assert.fail("重复判定追问角色"); } }];
+  assert.equal(extractUserFollowupText(followup, facts.slice(-1)), "追问");
+  assert.equal(extractUserFollowupText([history[2]], facts), "追问");
+});
+
+test("增量与原始尾段等长但内容不同或下标不连续时，按实际消息选择可见正文", () => {
+  const notice = user("<task_notification>done</task_notification>");
+  const messages = [history[0], echo, notice, history[2]];
+  const facts = buildTurnInput(messages);
+  for (const deltaMessages of [[history[0], notice], [user("替换"), notice], [history[2], echo, notice, history[0]]]) {
+    const args = { request: { messages }, toolBridgeHub: {}, deltaMessages };
+    const expected = turn({ ...args, request: { messages: deltaMessages } });
+    assert.deepEqual(turn({ ...args, facts }), expected);
+    assert.doesNotMatch(expected.prompt, /task_notification/u);
+    assert.match(expected.prompt, /开头|替换/u);
+  }
+});
+
+test("续聊附件按全量下标排除紧随工具的图片回声，保留用户附件标签", () => {
+  const messages = [history[0], result, user([{ type: "image_url", url: "data:image/png;base64,AA==" }]),
+    user([{ type: "text", text: "[图片: question.png]" }]), history[2]];
+  const facts = buildTurnInput(messages);
+  const scope = (list, facts) => selectAttachmentScope({
+    messages: list, deltaMessages: list.slice(2), reused: true, sidechat: { opening: false }, facts,
+  });
+  const expected = { deltaStart: 2, selectedIndexes: new Set([3, 4]) };
+  assert.deepEqual(scope(messages), expected);
+  assert.deepEqual(scope(messages, facts.slice(1)), expected);
+  const guarded = messages.map(m => ({ ...m, get content() { assert.fail("重复判定附件范围"); } }));
+  assert.deepEqual(scope(guarded, facts), expected);
+});
 
 test("新建使用完整历史和合并指令，预建切换提示词优先且保留原映射、无需新 nonce", () => {
   const fresh = turn({ reused: false, entry: null, promptInstruction: "约束", turnInstruction: "约束", compactionNotice: "变更" });

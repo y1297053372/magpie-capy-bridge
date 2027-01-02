@@ -6,7 +6,7 @@ import { verifiedPoints } from "./history-digest.mjs";
 // 注册表负责映射与引用的单次快照提交和失败回滚，调用方仍负责传输、订阅和原桥结算。
 export function beginThreadTransition({
   kind, prompt, source, responseId, rewind, recoveryState, session, options, release,
-  checkSource, hasPending, canFork, messages, digests, clientRoot, derived, historyComplete,
+  checkSource, hasPending, canFork, messages, digests, clientRoot, derived, historyComplete, facts,
 }) {
   const { conversations } = options;
   const sourceJamId = source.jamId;
@@ -46,7 +46,7 @@ export function beginThreadTransition({
       ...kind === "recovered" ? { recoveryRootHash: hashDigests([clientRoot]), recoveryAttempt: undefined } : {},
       derived, previousPrefixHash: derived || fork ? undefined : source.prefixHash,
       sentCount: messages.length, prefixHash: hashDigests(digests), msgDigests: digests,
-      sentHistory: derived && !result.toolRecovery?.batchId ? undefined : sentHistoryOf(messages, digests, clientRoot),
+      sentHistory: derived && !result.toolRecovery?.batchId ? undefined : sentHistoryOf(messages, digests, clientRoot, undefined, facts),
       rewindPoints: kind === "rewind" ? [
         ...verifiedPoints(source).filter(p => p.count < rewind.point.count),
         { ...rewind.point, question: rewind.question },
