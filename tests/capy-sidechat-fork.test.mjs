@@ -15,6 +15,8 @@ import { classifyMessage } from "../src/capy/application/turn-projection.mjs";
 import { parseChatRequest } from "../src/capy/protocol/openai.mjs";
 import { parseResponsesRequest } from "../src/capy/protocol/responses.mjs";
 
+const toolConflict = { status: 409, retryable: false, message: /工具可能已执行.*检查文件或进程状态/u };
+
 const session = { orgId: "offline", uid: "worker" };
 const conversation = { sessionId: "same-opening" };
 const root = "F:/project/demo";
@@ -254,6 +256,7 @@ offline("子支首轮在途时，主线程正常回填整批并先结束，子�
   try {
     assert.equal(parent.busy, false);
     assert.equal((await f.turn(real)).run.historyKind, "tool");
+    assert.deepEqual(f.trace.sends, []);
     assert.equal(f.trace.replies.length, 2);
     assert.equal(parent.heldTool, false);
   } finally { resume.resolve(); }
@@ -333,10 +336,10 @@ for (const responses of [false, true]) {
       ? { type: "function_call_output", call_id: call.call_id, output: templates[i] }
       : { role: "tool", tool_call_id: call.id, content: templates[i] });
     const branch = [...input, ...echo, ...results, withImage("question", "new.png")];
-    assert.equal((await post(branch, { previous_response_id: output.id })).status, 400);
+    assert.equal((await post(branch, { previous_response_id: output.id })).status, 409);
     if (responses) {
-      assert.equal((await post(results, { previous_response_id: output.id })).status, 400);
-      assert.equal((await post(branch, { conversation: "delta" })).status, 400);
+      assert.equal((await post(results, { previous_response_id: output.id })).status, 409);
+      assert.equal((await post(branch, { conversation: "delta" })).status, 409);
     }
     const reply = await post(branch);
     assert.equal(reply.status, 200);
@@ -375,7 +378,11 @@ offline("真实工具错误正常回填，用户引用模板不会触发 fork", 
   real.at(-1).content = 'const label = "TOOL_NOT_STARTED";\nconst text = "' + templates[0] + '";';
   real.push(user(templates[0]));
   assert.equal(inspectSidechat(real), undefined);
-  assert.equal((await f.turn(real)).run.historyKind, "tool");
+  assert.equal((await f.turn(real)).run.historyKind, "matched");
+  assert.equal(f.trace.sends.length, 1);
+  assert.equal(f.trace.sends[0][0], parent.jamId);
+  assert.equal(f.trace.sends[0][1].text.split("\n\n")[0], templates[0]);
+  assert.equal(f.trace.sends[0][1].text.split(templates[0]).length, 2);
   assert.equal(f.trace.replies.length, 2);
   assert.equal(parent.heldTool, false);
   assert.equal(f.trace.creates.length, 1);
@@ -397,7 +404,7 @@ for (const [label, change] of [
     for (const keep of [true, false]) {
       const messages = structuredClone(side(question, keep));
       change(messages, messages.findIndex(m => m.isError));
-      await assert.rejects(f.turn(messages), { status: 400 });
+      await assert.rejects(f.turn(messages), toolConflict);
     }
     assert.equal(f.trace.creates.length, 1);
     unchanged();
@@ -411,7 +418,7 @@ offline("跨目录、模型、账号、组织或既有其他会话时不借用�
   for (const args of [
     [{ clientWorkDir: root + "/other" }], [{ modelId: "other" }], [{}, {}, { ...session, uid: "other" }],
     [{}, {}, { ...session, orgId: "other" }], [other], [{ responseId: "parent" }], [{}, { toolChoice: "required" }],
-  ]) await assert.rejects(f.turn(side(), ...args), { status: 400 });
+  ]) await assert.rejects(f.turn(side(), ...args), toolConflict);
   assert.equal(f.trace.creates.length, 2);
   unchanged();
 });
@@ -427,11 +434,11 @@ offline("跨 jam 的全局调用索引、缺失交付编号、损坏的核对点
   ]) {
     const saved = target[field];
     target[field] = value;
-    try { await assert.rejects(f.turn(side()), { status: 400 }); }
+    try { await assert.rejects(f.turn(side()), toolConflict); }
     finally { target[field] = saved; }
   }
   offered.delete(calls[1].id);
-  await assert.rejects(f.turn(side()), { status: 400 });
+  await assert.rejects(f.turn(side()), toolConflict);
   offered.add(calls[1].id);
   unchanged();
 });
@@ -441,12 +448,12 @@ offline("拒绝截断、增量、无首问和父引用，合成结果不能通�
   assert.equal(latestToolReturn([echo, ...results, question]), null);
   assert.throws(() => verifyToolReturn(f.hub, parent, {
     calls: echo.toolCalls.map(c => c.id), results, start: 0,
-  }, false), { status: 400 });
+  }, false), toolConflict);
   for (const input of [results, [echo, ...results, question], [...results, question], side().slice(1, -4)])
-    await assert.rejects(f.turn(input), { status: 400 });
+    await assert.rejects(f.turn(input), toolConflict);
   for (const extra of [{ deltaInput: true }, { reuseEntry: parent }, { conversation: {} }])
-    await assert.rejects(f.turn(side(), extra), { status: 400 });
-  await assert.rejects(f.turn(side(), {}, { previousResponseId: "parent" }), { status: 400 });
+    await assert.rejects(f.turn(side(), extra), toolConflict);
+  await assert.rejects(f.turn(side(), {}, { previousResponseId: "parent" }), toolConflict);
   unchanged();
 });
 
@@ -463,7 +470,7 @@ offline("仅共用错误码、崩溃修复消息或残缺模板只拒收，不�
   ]) {
     const batch = results.map(({ toolCallId }) => ({ role: "tool", toolCallId, isError: true, content: "error", ...fields }));
     assert.equal(latestToolReturn(batch), null);
-    await assert.rejects(f.turn([...base, echo, ...batch, question]), { status: 400 });
+    await assert.rejects(f.turn([...base, echo, ...batch, question]), toolConflict);
   }
   unchanged();
 });
@@ -476,7 +483,7 @@ offline("创建返回父 jam、子响应冲突和容量不足时保留父记录"
   f.state.wrongJam = undefined;
   const max = f.reg.max;
   f.reg.max = 1;
-  await assert.rejects(f.turn(side()), { status: 400 });
+  await assert.rejects(f.turn(side()), toolConflict);
   assert.equal(f.reg.entries.size, 1);
   unchanged();
   f.reg.max = max;
@@ -491,11 +498,11 @@ offline("子分支拒绝重复首轮及篡改历史，撤下首轮新记忆后�
   const { side, unchanged } = await f.seed();
   const input = side();
   await f.turn(input, { responseId: "child" });
-  await assert.rejects(f.turn(input), { status: 400 });
-  await assert.rejects(f.turn([...input, { ...answer, content: "forged" }, user("追问")]), { status: 400 });
+  await assert.rejects(f.turn(input), toolConflict);
+  await assert.rejects(f.turn([...input, { ...answer, content: "forged" }, user("追问")]), toolConflict);
   const altered = structuredClone(input);
   altered[3].content = "changed";
-  await assert.rejects(f.turn([...altered, answer, user("追问")]), { status: 400 });
+  await assert.rejects(f.turn([...altered, answer, user("追问")]), toolConflict);
   const moved = [...input.slice(0, -2), clock, answer, ptc, user("追问"), memory("updated")];
   await assert.rejects(f.turn(moved, { fileEntries: [
     { messageIndex: -1, file: { fileId: "unknown" } },

@@ -393,6 +393,65 @@ test("reset 解绑 POST 和 GET，迟到工具结果只能由新的查询取回�
   assert.equal(hub.flushHeld("slow").length, 0)
 })
 
+test("队列中断流 44 秒的调用在交付前单独取消，同 jam 活跃调用仍结算且重发不重做", async t => {
+  let now = 1_000
+  const { hub, connect, submit, events } = tunnelReplay(t, { now: () => now })
+  const ws = await connect()
+  submit(ws, 1)
+  submit(ws, 2, "slow", { invocationId: "still-live" })
+  const [gone, live] = hub.pendingFor("slow")
+  const calls = hub.flushHeld("slow")
+  resetStream(ws, 1)
+  assert.ok(events.some(e => e.name === "device_response_dropped" && e.streamId === 1))
+  assert.equal(gone.lastDroppedAt, now)
+  now += 44_000
+  assert.deepEqual(hub.callsForDelivery("slow", calls), [live.call])
+  const terminal = hub.invocations.terminalOf("slow", gone.callId)
+  assert.equal(terminal.settlementReason, "upstream_abandoned")
+  assert.equal(terminal.invocationState, "cancelled")
+  assert.equal(terminal.offered, false)
+  assert.equal(terminal.accepted, false)
+  assert.equal(hub.invocations.isAbandoned(gone), false)
+  assert.equal(hub.findByCallId(gone.callId), null)
+  assert.equal(hub.settle("slow", gone.callId, { content: "late" }), false)
+  assert.equal(hub.settle("slow", live.callId, { content: "ok" }), true)
+  assert.equal(takeResult(ws, 2).stdout, "ok")
+  submit(ws, 3)
+  assert.match(takeResult(ws, 3).message, /未交付给客户端/u)
+  assert.deepEqual(hub.callsForDelivery("slow", calls), [])
+  assert.equal(hub.invocations.pending.size, 0)
+})
+
+test("reset 宽限期内、重新挂载 GET 和已交付后的调用都保留，最后一个监听者解绑才重新计时", async t => {
+  let now = 100
+  const { hub, connect, submit } = tunnelReplay(t, { now: () => now })
+  const ws = await connect()
+  submit(ws, 1)
+  const [entry] = hub.pendingFor("slow")
+  const calls = hub.flushHeld("slow")
+  resetStream(ws, 1)
+  now += 9_999
+  assert.deepEqual(hub.callsForDelivery("slow", calls), calls)
+  assert.equal(hub.invocations.isAbandoned(entry, { resetGraceMs: 9_999 }), true)
+  query(ws, 2)
+  assert.equal(entry.lastDroppedAt, 0)
+  assert.equal(entry.lastActivityAt, now)
+  submit(ws, 3)
+  resetStream(ws, 2)
+  assert.equal(entry.lastDroppedAt, 0)
+  now += 45_000
+  assert.deepEqual(hub.callsForDelivery("slow", calls), calls)
+  entry.offered = true
+  resetStream(ws, 3)
+  assert.equal(entry.lastDroppedAt, now)
+  now += 90_000
+  assert.equal(hub.invocations.isAbandoned(entry), false)
+  assert.deepEqual(hub.callsForDelivery("slow", calls), calls)
+  hub.settle("slow", entry.callId, { content: "once" })
+  query(ws, 4)
+  assert.equal(takeResult(ws, 4).stdout, "once")
+})
+
 test("对端大请求跨两个单流窗口，半窗前不回 credit，达到阈值后两级各归还一次", async t => {
   const { device, connect } = tunnelReplay(t)
   const ws = await connect()
@@ -1189,8 +1248,10 @@ for (const long of [false, true]) {
       }
     }
     const live = await connect()
-    assert.equal(hub.pendingFor("slow").length, 1)
+    // 仅重连没有挂载旧请求。交付或持锁清理前，新的 GET 仍能接回原调用。
+    assert.equal(hub.hasPending("slow"), !long)
     query(live, 2)
+    assert.equal(hub.pendingFor("slow").length, 1)
     settle("once")
     const answer = takeResult(live, 2)
     assert.equal(answer.stdout, "once")
@@ -2175,6 +2236,199 @@ test("tool-outputs 真机 ULID 设备调用产生大输出时按同 jam 精确�
   assert.equal((await result("file_read", { path: spoolPath })).result.content.text, transcript)
   assert.deepEqual(readdirSync(project), [])
   assert.doesNotMatch(JSON.stringify(trace), /jam_demo|call_one|01MB2R5ZYQ69Y7894GJDBNAD2H|synthetic_payload|tool-outputs/)
+})
+
+const spoolDir = "~/.capy/tool-outputs/"
+const spoolUlid = "01" + "A".repeat(24)
+const spoolUlidB = "01" + "B".repeat(24)
+const singleSkeleton = { exit_code: 0, duration_ms: 0, timed_out: false, output: "<text 1>" }
+const pairSkeleton = [null, "<text 1>", "<text 2>"]
+
+function structuredSpool(skeleton, ...bodies) {
+  let text = JSON.stringify(skeleton, null, 2)
+  for (const [i, body] of bodies.entries()) {
+    const position = Array.isArray(skeleton) ? "[" + (i + 1) + "]" : "output"
+    text += "\n<text " + (i + 1) + "> at " + position + ": " + body.split("\n").length + " lines, " + body.length + " chars\n" + body
+  }
+  return text
+}
+
+// 未经核验的写入必须保留审批。在客户端执行前失败结算，测试不实际写文件。
+function ordinarySpool({ hub, device }, path, content, jam = spoolJam, scope = device.invocationScope) {
+  const held = hub.hold(jam, {
+    scope, invocationId: "ordinary-" + hub.nextRequest(), handler: "write", params: { path, content },
+  })
+  assert.ok(held.callId, path)
+  assert.equal(hub.flushHeld(jam)[0]?.id, held.callId)
+  assert.equal(hub.fail(jam, held.callId, "未执行"), true)
+}
+
+test("tool-outputs 裸 ULID 三种路径只认同设备同 jam 原编号，不借带前缀缓存或异号正文", async t => {
+  const homeDir = join(tmpdir(), "synthetic-home")
+  const fixture = await spoolTunnel(t, { homeDir })
+  const { source, result, hub, root, project, clientTools } = fixture
+  const path = spoolDir + spoolUlid + ".log"
+  const content = "分段🌊".repeat(600)
+  source(content, spoolUlidB)
+  const named = spoolDir + spoolJam + "_" + spoolUlid + ".log"
+  assert.equal((await result("write", { path: named, content })).result.kind, "write")
+  assert.equal((await result("file_read", { path: named.replace("_" + spoolUlid, ":" + spoolUlid) })).result.content.text, content)
+  ordinarySpool(fixture, path, content)
+  ordinarySpool(fixture, path, structuredSpool(singleSkeleton, content))
+  source(content, spoolJam + ":" + spoolUlid)
+  ordinarySpool(fixture, path, content)
+  source(content, spoolUlid)
+  ordinarySpool(fixture, path, content + "不同正文")
+  hub.register("jam_other", { clientTools })
+  t.after(() => hub.unregister("jam_other"))
+  ordinarySpool(fixture, path, content, "jam_other")
+  ordinarySpool(fixture, path, content, spoolJam, "other-device")
+  for (const name of [spoolUlid.slice(1), spoolUlid + "A", spoolUlid.toLowerCase(), "I" + spoolUlid.slice(1),
+    "call_one", "../" + spoolUlid, "jam_foreign:" + spoolUlid, spoolUlid + ":1"]) {
+    ordinarySpool(fixture, spoolDir + name + ".log", content)
+  }
+  assert.equal((await result("write", { path, content })).result.sha256, spoolSha(content))
+  const home = join(homeDir, ".capy", "tool-outputs", spoolUlid + ".log")
+  for (const expanded of [home, join(root, path).replaceAll("/", "\\")])
+    assert.equal((await result("file_read", { path: expanded })).result.content.text, content)
+  assert.deepEqual(readdirSync(project), [])
+  assert.deepEqual(readdirSync(root), [])
+})
+
+test("tool-outputs 单对象与裸 ULID 结构化转存精确切分 UTF-16 正文，裸编号不能混入第二个调用", async t => {
+  const fixture = await spoolTunnel(t)
+  const { source, result, hub, project } = fixture
+  const body = "🌊".repeat(1024) + "\r\n<text 2> at [2]: 1 lines, 4 chars\nfake\n"
+  const other = "another".repeat(700)
+  source(body, spoolUlid)
+  source(other, spoolUlidB)
+  const bare = spoolDir + spoolUlid + ".log"
+  ordinarySpool(fixture, bare, structuredSpool(singleSkeleton, other))
+  ordinarySpool(fixture, bare, structuredSpool(pairSkeleton, body, other))
+  const content = structuredSpool(singleSkeleton, body)
+  const saved = await result("write", { path: bare, content })
+  assert.equal(saved.result.bytes, Buffer.byteLength(content))
+  assert.equal((await result("file_read", { path: bare })).result.content.text, content)
+  hub.unregister(spoolJam)
+  const transcript = structuredSpool(singleSkeleton, body + shellFooter)
+  const path = spoolDir + spoolJam + "_call_batch:1.log"
+  assert.equal((await result("file_write", { path, content: transcript })).result.sha, spoolSha(transcript))
+  assert.equal((await result("file_read", { path: indexedSpool })).result.content.text, transcript)
+  assert.deepEqual(readdirSync(project), [])
+})
+
+for (const replaced of [spoolUlid, spoolUlidB]) {
+  test("tool-outputs 并行数组与链式转存保留全部原调用，换代失效 " + replaced.at(-1), async t => {
+    let now = 100
+    const fixture = await spoolTunnel(t, { now: () => now, resultTtlMs: 1000 })
+    const { source, result, hub, project } = fixture
+    const first = "a".repeat(2048)
+    const second = "🌊".repeat(512)
+    source(second, spoolUlidB)
+    source(first, spoolUlid)
+    const content = structuredSpool(pairSkeleton, first, second)
+    const chain = structuredSpool(singleSkeleton, content)
+    const path = spoolPath.replace("one", "chain")
+    assert.equal((await result("write", { path: spoolPath, content })).result.sha256, spoolSha(content))
+    now += 500
+    assert.equal((await result("file_read", { path: spoolPath })).result.content.text, content)
+    assert.equal((await result("write", { path, content: chain })).result.kind, "write")
+    assert.equal((await result("file_read", { path })).result.content.text, chain)
+    for (const file of hub.invocations.outputs.files.values()) {
+      assert.equal(file.origin, file.origins[0])
+      assert.deepEqual(file.origins.map(item => JSON.parse(item.key)[2]), [spoolUlid, spoolUlidB])
+    }
+    now += 501
+    source("next", replaced)
+    ordinarySpool(fixture, spoolPath.replace("one", "stale"), chain)
+    for (const name of [path, spoolPath])
+      assert.equal((await result("file_read", { path: name })).result.kind, "missing")
+    assert.equal(hub.invocations.outputs.files.size, 0)
+    assert.deepEqual(readdirSync(project), [])
+  })
+}
+
+test("tool-outputs 二次转存只认同作用域同 jam 未过期的内存文件，不靠重新读取授权", async t => {
+  let now = 100
+  const fixture = await spoolTunnel(t, { now: () => now, outputIdleMs: 100 })
+  const { source, result, hub, clientTools } = fixture
+  source("body".repeat(1300), spoolUlid)
+  const content = structuredSpool(singleSkeleton, "body".repeat(1300))
+  const chain = structuredSpool(singleSkeleton, content)
+  await result("write", { path: spoolPath, content })
+  hub.register("jam_other", { clientTools })
+  t.after(() => hub.unregister("jam_other"))
+  ordinarySpool(fixture, spoolPath.replace("demo", "other"), chain, "jam_other")
+  ordinarySpool(fixture, spoolPath, chain, spoolJam, "other-device")
+  const path = spoolPath.replace("one", "next")
+  assert.equal((await result("write", { path, content: chain })).result.kind, "write")
+  now += 100
+  ordinarySpool(fixture, spoolPath.replace("one", "expired"), chain)
+  assert.equal(hub.invocations.outputs.files.size, 0)
+})
+
+test("tool-outputs MCP JSON 嵌套字段逐段核对，拆出多个字符串只记录一个原调用", async t => {
+  const fixture = await spoolTunnel(t)
+  const { hub, send, socket, result, clientTools } = fixture
+  hub.register(spoolJam, { clientTools: [...clientTools, { name: "lookup" }] })
+  const first = "first🌊\r\n".repeat(520)
+  const second = "b".repeat(256)
+  const short = "c".repeat(255)
+  const json = JSON.stringify({ nested: [null, { page: first }, [second, short]], [first + "key"]: true })
+  const id = send("mcp_call", { name: "lookup", arguments: {} }, "call_one")
+  const [call] = hub.flushHeld(spoolJam)
+  assert.equal(hub.settle(spoolJam, call.id, { content: json }), true)
+  assert.equal(takeResult(socket(), id).content[0].text, json)
+  const skeleton = { nested: [null, { page: "<text 1>" }, ["<text 2>"]] }
+  for (const invalid of [short, first + "key", second + " ", "invented".repeat(500)]) {
+    ordinarySpool(fixture, spoolPath, structuredSpool(skeleton, first, invalid))
+  }
+  const content = structuredSpool(skeleton, first, second)
+  assert.equal((await result("write", { path: spoolPath, content })).result.sha256, spoolSha(content))
+  assert.equal((await result("file_read", { path: spoolPath })).result.content.text, content)
+  const [file] = hub.invocations.outputs.files.values()
+  assert.equal(file.origins.length, 1)
+})
+
+test("tool-outputs 结构化正文拒绝坏骨架、错序、伪造段、越界长度、尾部脏数据与不足 4 KiB", async t => {
+  const fixture = await spoolTunnel(t)
+  const { source, hub } = fixture
+  const a = "a".repeat(4095)
+  const b = "第二段".repeat(100)
+  source(a, spoolUlid)
+  source(b, spoolUlidB)
+  const valid = structuredSpool(pairSkeleton, a, b)
+  const sections = valid.slice(valid.indexOf("\n<text 1>"))
+  const malformed = [
+    structuredSpool(singleSkeleton, a),
+    structuredSpool(pairSkeleton, a, b + "!"),
+    ...["null", "{}", "{", '"<text 1>"', '["<text 1>", "<text 3>"]', '["<text 1>", "<text 1>"]',
+      '["<text 1>","<text 2>","<text 2>"]', '["<text 1>","<text 2>","' + "字".repeat(22_000) + '"]'].map(prefix => prefix + sections),
+    valid + "\n", valid + "dirty", valid.slice(0, -1),
+    valid.replace("\n<text 2> at", "\n\n<text 2> at"), valid.replace("<text 2> at", "<text 3> at"),
+    valid.replace("at [1]", "at " + "x".repeat(513)), valid.replace("4095 chars", "4096 chars"),
+    valid.replace("4095 chars", "4094 chars"), valid.replace("4095 chars", "9".repeat(300) + " chars"),
+    valid.replace("lines,", "lines;"),
+  ]
+  for (const content of malformed) ordinarySpool(fixture, spoolPath, content)
+  assert.equal(hub.invocations.outputs.files.size, 0)
+})
+
+test("tool-outputs 结构化单段多源阻断，精确编号可消歧，仍拦截异号重复长输出", async t => {
+  const { source, result, hub } = await spoolTunnel(t)
+  const body = "same".repeat(1100)
+  source(body, spoolUlid)
+  source(body, spoolUlidB)
+  const content = structuredSpool(singleSkeleton, body)
+  const blocked = await result("write", { path: spoolPath, content })
+  assert.equal(blocked.error.isError, true)
+  assert.match(blocked.error.message, /多个原调用/u)
+  source(body, "call_one")
+  assert.equal((await result("write", { path: spoolPath, content })).result.kind, "write")
+  source(repeatedStdout, "other")
+  const repeat = structuredSpool(singleSkeleton, repeatedStdout + shellFooter)
+  assert.match((await result("write", { path: indexedSpool, content: repeat })).error.message, /重复转发/u)
+  assert.equal(hub.invocations.outputs.files.size, 1)
 })
 
 test("机器工具能力：默认 files，full 显式开启，off 全部禁用", () => {

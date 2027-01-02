@@ -56,11 +56,15 @@ import {
   accountSuspendedError,
   isAccountSuspended,
   isAuthError,
+  localRecoveryConflict,
   mapUpstream,
   retryAfterSeconds,
+  toolHistoryMismatch,
   toOpenAiError,
+  unconfirmedToolResult,
 } from "../src/capy/domain/errors.mjs"
-import { encodeErrorResponse, parseChatRequest } from "../src/capy/protocol/openai.mjs"
+import { encodeChatStream, encodeErrorResponse, parseChatRequest } from "../src/capy/protocol/openai.mjs"
+import { encodeResponsesStream } from "../src/capy/protocol/responses.mjs"
 import { threadUnavailable } from "../src/capy/application/thread-state.mjs"
 import { parseResponseOptions } from "../src/capy/application/request-options.mjs"
 
@@ -751,6 +755,33 @@ test("错误码词表 12 个 code 全部有断言，且 401/429 响应头正确"
   assert.equal(isAuthError(new CapyError("sign_in_required", "x")), true)
   assert.equal(isAuthError(new CapyError("session_expired", "x")), true)
   assert.equal(isAuthError(new CapyError("upstream_error", "x")), false)
+})
+
+test("本地恢复冲突在 JSON、Chat SSE 和 Responses SSE 中保持 409 与不可重试标志", async () => {
+  const errors = [unconfirmedToolResult(), toolHistoryMismatch(), localRecoveryConflict("历史需要只读对齐")];
+  for (const error of errors) {
+    assert.equal(error.status, 409);
+    assert.equal(error.retryable, false);
+    const json = encodeErrorResponse(error);
+    assert.equal(json.status, 409);
+    assert.equal(json.headers.get("x-should-retry"), "false");
+    assert.deepEqual((await json.json()).error, {
+      code: "invalid_request", type: "upstream_error", message: error.message, status: 409, retryable: false,
+    });
+
+    async function* chatEvents() { yield { type: "error", error }; }
+    const chat = await (await encodeChatStream(chatEvents(), { id: "chat-local", model: "m", created: 1 })).text();
+    assert.match(chat, /"status":409/);
+    assert.match(chat, /"retryable":false/);
+
+    async function* responseEvents() { yield { type: "error", error }; }
+    const responses = await (await encodeResponsesStream(responseEvents(), { id: "response-local", model: "m", created: 1 })).text();
+    assert.match(responses, /"status":409/);
+    assert.match(responses, /"retryable":false/);
+  }
+  const upstream400 = toOpenAiError(new CapyError("invalid_request", "上游参数错误", { status: 400 }));
+  assert.equal(upstream400.error.status, 400);
+  assert.equal("retryable" in upstream400.error, false);
 })
 
 test("mapUpstream 识别 capy/AccountSuspended：403、非登录失效、不可重试", () => {

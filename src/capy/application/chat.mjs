@@ -7,13 +7,15 @@ import {
   streamCompactionSummary, threadState, waitForIdle,
 } from "./thread-ops.mjs";
 import { messageDigestsOf } from "./conversation.mjs";
-import { LATE_RETURN_NOTICE, latestToolReturn, recoverStaleHeldTool, verifyToolReturn } from "./tool-recovery.mjs";
+import {
+  LATE_RETURN_NOTICE, RESTART_RETURN_NOTICE, latestToolReturn, recoverStaleHeldTool, settledHistory, verifyToolReturn,
+} from "./tool-recovery.mjs";
 import { prepareTurnReuse } from "./turn-reuse.mjs";
 import { isSyntheticToolResult } from "./sidechat-fork.mjs";
 import { beginThreadTransition } from "./thread-transition.mjs";
 import { prepareContextRotation, rotationConfigOf } from "./context-rotation.mjs";
 import { buildTurnPrompt, filterSuppliedFiles, selectAttachmentScope } from "./turn-prompt.mjs";
-import { watchDeviceStall } from "./tool-session.mjs";
+import { toolFollowUp, watchDeviceStall } from "./tool-session.mjs";
 import { bridgeContextBlockReason, resolveToolTrackStrategy } from "./legacy-tool-envelope.mjs";
 import { streamThreadTurn, withTurnLease } from "./turn-stream.mjs";
 import { resolveAdsResumeConfig } from "./ads-resume.mjs";
@@ -111,21 +113,25 @@ async function* prepareAttachments(ctx, preflightFiles) {
     }
     while (attachmentTypes.size > 256) attachmentTypes.delete(attachmentTypes.keys().next().value);
   };
-  const { selectedIndexes, deltaStart } = selectAttachmentScope({
-    sidechat: reuse.sidechat,
-    messages: request.messages, deltaMessages, reused: reuse.reused, interruptedRecovery, timedOutRecovery, historyRecovery, memoryTurn,
-  });
+  const followUp = reuse.returnBatch?.followUp;
+  const { selectedIndexes, deltaStart } = followUp
+    ? { selectedIndexes: followUp.indexes, deltaStart: followUp.indexes.values().next().value }
+    : selectAttachmentScope({
+      sidechat: reuse.sidechat, branchIndexes: reuse.branchIndexes,
+      messages: request.messages, deltaMessages, reused: reuse.reused, interruptedRecovery, timedOutRecovery, historyRecovery, memoryTurn,
+    });
   const uploadRange = async (start, end) => {
     const files = await run.uploadFiles(start, end, selectedIndexes);
     run.signal?.throwIfAborted();
     // 大附件传输可能超过会话缓存的有效期。正常命中时不增加网络请求。
     if (files.length) await chat.sessionJwt(session, run.signal);
     if (reuse.acquired) assertCurrent(reuse.acquired.entry);
-    if ((reuse.reused || rewind) && hasPending(reuse.entry.jamId)) throw threadUnavailable("pending");
+    if (continuation) ctx.recheckReturn();
+    else if ((reuse.reused || rewind) && hasPending(reuse.entry.jamId)) throw threadUnavailable("pending");
     return files;
   };
   // 首次上传失败时尚未投递，交给 stream 的 finally 解锁，不改写历史或桥接状态。
-  ctx.files = continuation ? [] : run.uploadFiles ? await uploadRange(deltaStart)
+  ctx.files = continuation && !followUp ? [] : run.uploadFiles ? await uploadRange(deltaStart)
     : filterSuppliedFiles(run, deltaStart, selectedIndexes);
   if (preflightFiles) {
     yield ATTACHMENTS_READY;
@@ -236,7 +242,8 @@ export class ChatUseCase {
       attachmentTypes, ownerHash,
       // 只有匹配工具结果的续轮可能省略声明，此时沿用本 jam 仍在等待的上下文。
       clientTools: request.tools === undefined ? undefined : clientTools,
-      clientRoot,
+      ...(request.clientCapabilities !== undefined ? { clientCapabilities: request.clientCapabilities } : {}),
+      clientRoot: clientRoot || undefined,
       toolChoice: request.toolChoice,
       recoveryTextOnly: request.recoveryTextOnly === true,
       parallel: request.parallelToolCalls,
@@ -328,15 +335,26 @@ export class ChatUseCase {
     });
     if (reuse.localConfirmation) {
       if (preflightFiles) yield ATTACHMENTS_READY;
-      reuse.checks.checkRecoverySource(reuse.acquired.entry);
-      reuse.cancelledRecovery.offer.acknowledged = true;
-      run.historyKind = "late_tool_return";
+      const { entry } = reuse.acquired;
+      if (reuse.hostRestart) {
+        const settled = settledHistory(request.messages, reuse.inputDigests());
+        reuse.checks.consumeRestart(entry);
+        if (!this.options.conversations.commitRestartReturn(entry, reuse.closedBatch, settled, RESTART_RETURN_NOTICE, run.responseId))
+          throw unconfirmedToolResult("未能保存本地回填确认。");
+        run.historyKind = "host_restart_return";
+      } else {
+        reuse.checks.checkRecoverySource(entry);
+        reuse.cancelledRecovery.offer.acknowledged = true;
+        run.historyKind = "late_tool_return";
+      }
       release();
-      yield { type: "delta", text: LATE_RETURN_NOTICE };
+      yield { type: "delta", text: reuse.hostRestart ? RESTART_RETURN_NOTICE : LATE_RETURN_NOTICE };
       yield { type: "done" };
       return;
     }
     const continuation = Boolean(reuse.returnBatch?.results.length);
+    if (continuation && reuse.returnBatch.userTail)
+      reuse.returnBatch.followUp = toolFollowUp(reuse.returnBatch.results, request.messages);
     const ctx = {
       chat: this, options: this.options, session, request, run, withJwt, account, modelId, adsModel, compaction,
       release, track, reuse, continuation, attachmentTypes: new Map(),
@@ -362,13 +380,13 @@ export class ChatUseCase {
     reuse.reused = reused;
     reuse.entry = entry;
 
-    yield* prepareAttachments(ctx, preflightFiles);
     // 在上传、流前暂停和重新订阅后分别复核，不能把失效的回填转成普通消息。
     ctx.recheckReturn = () => {
       reuse.checks.assertCurrent(entry);
       verifyToolReturn(track.toolBridgeHub, entry, reuse.returnBatch, reuse.incremental, reuse.delivery);
       if (run.currentClientRoot && run.currentClientRoot() !== track.bridgeClientRoot) throw unconfirmedToolResult();
     };
+    yield* prepareAttachments(ctx, preflightFiles);
     if (continuation) ctx.recheckReturn();
     if (reuse.historyKind === "memory_shift" || reuse.interruptedRecovery || reuse.timedOutRecovery)
       await preflightRecovery(ctx);

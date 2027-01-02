@@ -2,12 +2,14 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { textOfContent } from "../domain/chat.mjs";
 import { InvocationRegistry, settlementReason } from "./invocations.mjs";
 import { JamSession } from "./jam-session.mjs";
 import {
-  PROXY_TOOL_NAME, buildClientCall, buildProxyCall, clientReadRefusal, forcedToolName,
-  isBridgeableHandler, isExtraClientTool, isImagePath, isImageToolName, isProxyToolName,
-  matchClientTool, matchImageTool, namedClientTool, parseProxyArguments, remoteAttachmentReason, summarizeShellCommand,
+  PROXY_TOOL_NAME, buildClientCall, buildProxyCall, checkClientRead, coAuthorGuardPolicy, forcedToolName,
+  isBridgeableHandler, isExtraClientTool, isImagePath, isPowerShellTool, isProxyToolName,
+  matchClientTool, mediaReadPathKey, namedClientTool, parseProxyArguments, readMediaCandidate, remoteAttachmentReason,
+  summarizeShellCommand, toolGuardPolicy,
 } from "./tool-mapping.mjs";
 import {
   DEFAULT_MCP_RESULT_MAX_CHARS, UNRETURNED_TOOL_CAUTION, failureResult, inferToolError,
@@ -18,7 +20,7 @@ import {
 export {
   BRIDGEABLE, PROXY_TOOL_DEFINITION, PROXY_TOOL_NAME, buildClientCall, forcedToolName,
   READ_SHELL_FALLBACK_KIND,
-  isBridgeableHandler, isExtraClientTool, matchClientTool, mcpToolsOf, nativeToolCode,
+  isBridgeableHandler, isExtraClientTool, matchClientTool, mcpToolsOf, nativeToolCode, readMediaDeclaration,
   parseClientTools, redirectWorktreePathInCommand, rewriteCapyTools, rewritePatchPaths,
   stripCapyCoAuthorGuard, summarizeShellCommand, wrapPosixForPowerShell,
 } from "./tool-mapping.mjs";
@@ -30,6 +32,96 @@ export {
 const SERIAL_TOOL_HINT = "parallel_tool_calls=false，本轮只发一个调用。当前已有工具在处理，请等待结果返回后再发起下一项。";
 const FILE_HANDLERS = new Set(["read", "file_read", "write", "file_write", "edit", "apply_patch"]);
 const TOOL_NAME_LIMIT = 16;
+
+// 只投影已编码实参经过的声明。属性名本身可能是 description、title 等，不能递归按键名删除。
+// 其余断言（如 pattern、组合约束和引用）保留原值，无法证明等价的变更拒绝交付。
+function argumentContract(schema, value) {
+  if (schema === undefined || schema === true) return true;
+  if (!schema || typeof schema !== "object" || Array.isArray(schema)) return null;
+  const {
+    title, description, examples, example, $comment, default: defaultValue,
+    type, properties = {}, required = [], additionalProperties, items, prefixItems, ...assertions
+  } = schema;
+  const types = type === undefined ? [] : Array.isArray(type) ? [...type].sort() : [type];
+  const actual = value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
+  if (type !== undefined && !types.includes(actual) && !(Number.isInteger(value) && types.includes("integer"))) return null;
+  if (Object.hasOwn(schema, "const") && !isDeepStrictEqual(schema.const, value)) return null;
+  if (schema.enum !== undefined && (!Array.isArray(schema.enum) || !schema.enum.some(v => isDeepStrictEqual(v, value)))) return null;
+  const contract = { types, assertions };
+  if (actual === "object") {
+    if (!properties || typeof properties !== "object" || Array.isArray(properties)
+      || !Array.isArray(required) || required.some(key => typeof key !== "string" || !Object.hasOwn(value, key))) return null;
+    contract.required = [...required].sort();
+    contract.fields = [];
+    for (const key of Object.keys(value)) {
+      const declared = Object.hasOwn(properties, key);
+      const field = argumentContract(declared ? properties[key] : additionalProperties, value[key]);
+      if (!field) return null;
+      contract.fields.push([key, declared, field]);
+    }
+  } else if (actual === "array" && (items !== undefined || prefixItems !== undefined)) {
+    const tuple = Array.isArray(items) ? items : prefixItems;
+    const rest = Array.isArray(items) ? schema.additionalItems : items;
+    contract.elements = value.map((item, i) => argumentContract(tuple?.[i] ?? rest, item));
+    if (contract.elements.includes(null)) return null;
+  }
+  return contract;
+}
+
+function deliverySemanticKey(context, pending, { tool, kind, mediaMode }) {
+  if (!tool || tool.name !== pending.call.name || context.recoveryTextOnly) return null;
+  const forced = forcedToolName(context.toolChoice);
+  if (context.toolChoice === "none" || (forced && forced !== tool.name)) return null;
+  const args = JSON.parse(pending.call.arguments);
+  if (pending.handler === "mcp_call") {
+    const checked = checkClientRead(tool, args, { ...context, allowReadMediaProbe: pending.mediaProbe === true });
+    if (checked.refusal || checked.image !== pending.image
+      || Boolean(checked.mediaProbe) !== Boolean(pending.mediaProbe)) return null;
+  } else if (pending.handler === "read" || pending.handler === "file_read") {
+    if (remoteAttachmentReason(pending.params, context)) return null;
+    // 候选已由 dispatch / canDeliver 唯一选定。重新匹配会丢掉未使用可选字段的投影。
+    if (pending.image !== (kind === "image") || Boolean(pending.mediaProbe) !== (mediaMode === "probe")) return null;
+  }
+  const parameters = argumentContract(tool.parameters ?? tool.inputSchema ?? {}, args);
+  if (!parameters) return null;
+  return {
+    name: tool.name, kind, image: pending.image, arguments: pending.call.arguments, parameters,
+    powerShell: (kind === "run" || pending.readFallback) && isPowerShellTool(tool),
+    choice: forced ? { forced } : context.toolChoice ?? "auto", parallel: context.parallel !== false,
+    clientRoot: context.clientRoot,
+    coAuthorGuard: pending.guardedCommand && toolGuardPolicy(tool, context),
+  };
+}
+
+function canDeliver(context, pending) {
+  const original = pending.deliveryKey;
+  if (!original || pending.callId !== pending.call.id || pending.call.arguments !== original.arguments
+    || pending.clientRoot !== context.clientRoot) return false;
+  const tools = context.clientTools;
+  const matches = tools.filter(tool => tool.name === original.name);
+  if (matches.length !== 1) return false;
+  // 代理按原请求名解析（可能经过规范化），普通调用重走原 handler 的候选选择。
+  // 匹配结果只作核对，真正交付的始终是入队时构造的调用。
+  let mapped = pending.proxyTarget
+    ? { tool: namedClientTool(tools, pending.proxyTarget), kind: "proxy" }
+    : matchClientTool(pending.handler, pending.params, tools, {
+      clientCapabilities: context.clientCapabilities,
+      readMediaCapability: context.readMediaCapability,
+      allowProbe: pending.mediaProbe === true,
+    });
+  const [target] = matches;
+  if (!mapped && !pending.image && !pending.mediaProbe && pending.handler !== "mcp_call" && target.parameters?.properties
+    && !matchClientTool(pending.handler, pending.params, [target])) {
+    // 纯签名推断会排除含未知可选键的工具。仅在原目标单独也落选时，用实参字段复查整表；
+    // 不能借此消除多候选歧义，参数校验仍使用当前完整声明。
+    const args = JSON.parse(original.arguments);
+    const properties = Object.fromEntries(Object.entries(target.parameters.properties).filter(([key]) => Object.hasOwn(args, key)));
+    const projected = { ...target, parameters: { ...target.parameters, properties } };
+    const selected = matchClientTool(pending.handler, pending.params, tools.map(tool => tool === target ? projected : tool));
+    if (selected?.tool === projected) mapped = { tool: target, kind: selected.kind };
+  }
+  return mapped && isDeepStrictEqual(original, deliverySemanticKey(context, pending, mapped));
+}
 
 // 仅用于执行层拒绝消息。只展示当前声明的简短名称，避免回显描述、参数或多行文本。
 function displayableName(name) {
@@ -66,6 +158,28 @@ function unmappedReason(handler, tools) {
   }
   if (!mentioned.size) reason += "请改用客户端声明的工具，或直接回答。";
   return reason + clientToolHint(tools, mentioned);
+}
+
+// 只认图片槽位和显式图片块，普通 data 字段、外链或无效 base64 不能证明媒体能力。
+// 已归类的 images 沿用 shapeImageResult 的缺省 PNG 约定。
+function probeImageOf(result) {
+  const images = Array.isArray(result?.images) ? [...result.images] : [];
+  if (Array.isArray(result?.content)) {
+    for (const part of result.content) {
+      if (!["image", "image_url", "input_image"].includes(part?.type)) continue;
+      const url = part.url ?? part.image_url?.url ?? part.image_url;
+      const match = /^data:(image\/[\w.+-]+);base64,(.+)$/iu.exec(String(url ?? ""));
+      if (match) images.push({ mediaType: match[1], data: match[2] });
+      else if (part.type === "image") images.push(part);
+    }
+  }
+  for (const image of images) {
+    const data = image?.data;
+    const mediaType = image?.mediaType ?? image?.media_type ?? image?.mimeType ?? "image/png";
+    if (typeof data !== "string" || typeof mediaType !== "string" || !/^image\/(?:png|jpeg|gif|webp)$/iu.test(mediaType)
+      || !/^[a-z0-9+/]+={0,2}$/iu.test(data) || data.length % 4 !== 0) continue;
+    return { mediaType: mediaType.toLowerCase(), data };
+  }
 }
 
 export class ToolBridgeHub {
@@ -142,9 +256,10 @@ export class ToolBridgeHub {
       bridgeEpoch: existing?.bridgeEpoch ?? randomUUID().replaceAll("-", ""),
       ownerHash: existing?.ownerHash ?? context.ownerHash,
       attachmentTypes: context.attachmentTypes ?? existing?.attachmentTypes,
-      clientRoot: typeof context.clientRoot === "string" && context.clientRoot.trim()
-        ? context.clientRoot.trim()
-        : existing?.clientRoot ?? "",
+      clientRoot: typeof context.clientRoot === "string" ? context.clientRoot.trim() : existing?.clientRoot ?? "",
+      // 匹配回填可以省略工具表，不能因此继承上一请求的能力覆盖项。
+      clientCapabilities: context.clientCapabilities,
+      guardPolicy: coAuthorGuardPolicy(context.clientCapabilities, this.stripCoAuthorGuard),
       reportedToolNames: context.reportedToolNames instanceof Set
         ? context.reportedToolNames
         : (existing?.reportedToolNames ?? this.jamReportedNames.get(jamId) ?? null),
@@ -164,6 +279,7 @@ export class ToolBridgeHub {
       toolTimer: existing?.toolTimer ?? null,
       pending: existing?.pending ?? new Map(),
       pendingEvents: existing?.pendingEvents ?? [],
+      readMediaCapability: existing?.readMediaCapability ?? { state: "unknown" },
       closed: false
     });
     // 调用方也可能保留回调引用，换桥后迟到的通知不能再中断同名 jam。
@@ -188,12 +304,51 @@ export class ToolBridgeHub {
       this.rememberJamTools(jamId, context.clientTools);
       this.schedulePersistClientTools();
     }
+    this.refreshReadMediaCapability(merged);
     if (session && !session.closed)
       this.flushPendingEvents(merged, session);
     return merged;
   }
   contextOf(jamId) {
     return this.contexts.get(jamId);
+  }
+  refreshReadMediaCapability(context) {
+    const prior = context.readMediaCapability;
+    if (prior.state === "withdrawn") return;
+    const { tool, pathKey, declaration, source } = readMediaCandidate(context.clientTools, context.clientCapabilities) ?? {};
+    if (prior.state === "media" || prior.state === "probing") {
+      if (!tool || tool.name !== prior.toolName || pathKey !== prior.pathKey
+        || context.clientRoot !== prior.clientRoot || declaration === "text"
+        || (prior.source === "explicit" && (source !== "explicit" || declaration !== "media"))
+        || (prior.source === "description" && declaration !== "media")) {
+        context.readMediaCapability = { ...prior, state: "withdrawn" };
+        return;
+      }
+      if (prior.state === "probing") {
+        if (declaration === "media") context.readMediaCapability = { ...prior, source };
+        return;
+      }
+    }
+    // 首次调用前也要记住显式声明，防止撤回后被当成从未声明而获得一次探测。
+    if (declaration === "media") context.readMediaCapability = {
+      state: "media", source, toolName: tool.name, pathKey, clientRoot: context.clientRoot,
+    };
+  }
+  bindReadMediaCapability(pending) {
+    const context = this.contextOf(pending.jamId);
+    if (!this.isActiveContext(context) || context.pending.get(pending.callId) !== pending) return false;
+    this.refreshReadMediaCapability(context);
+    const prior = context.readMediaCapability;
+    if (prior.state !== "probing" || prior.probeCallId !== pending.callId || !pending.deliveryKey) return false;
+    // 已交付的探测沿用交付时的选择和并行限制。新请求的限制只约束新调用，
+    // 工具、实际参数、路径和媒体授权仍按当前声明核对。
+    const { choice, parallel } = pending.deliveryKey;
+    const originalLimits = pending.offered && context.offeredCallIds?.has(pending.callId)
+      ? { ...context, toolChoice: choice?.forced ? { name: choice.forced } : choice, parallel }
+      : context;
+    if (!canDeliver(originalLimits, pending)) return false;
+    context.readMediaCapability = { ...prior, state: "media" };
+    return true;
   }
   // 续轮刷新保留对象，注销后同名 jam 的新桥则必须与旧回调隔离。
   isActiveContext(context) {
@@ -277,7 +432,7 @@ export class ToolBridgeHub {
     const choice = context.toolChoice;
     if (choice === "none")
       return this.respondImmediate(jamId, invocation, failureResult("本轮 tool_choice=none，不允许调用工具。请直接用文本回答。"));
-    if (context.parallel === false && context.pending.size > 0)
+    if (context.parallel === false && this.hasPending(jamId))
       return this.respondImmediate(jamId, invocation, failureResult(SERIAL_TOOL_HINT));
     const { args, error } = parseProxyArguments(params.arguments);
     if (error)
@@ -312,13 +467,15 @@ export class ToolBridgeHub {
       streamId: invocation?.streamId,
       handler: "mcp_call",
       params: { name: target.name },
-      clientParameters: structuredClone(target.parameters),
-      image: isImageToolName(target.name),
+      proxyTarget: targetName,
+      guardedCommand: built.guardedCommand === true,
+      image: built.image,
+      mediaProbe: built.mediaProbe === true,
       originalPath: built.originalPath,
       call,
       createdAt: this.now()
     });
-    return this.enqueue(context, pending);
+    return this.enqueue(context, pending, { tool: target, kind: "proxy" });
   }
   rememberJamTools(jamId, tools) {
     if (!jamId || !Array.isArray(tools) || tools.length === 0)
@@ -381,11 +538,23 @@ export class ToolBridgeHub {
   }
   hasPending(jamId) {
     const context = this.contexts.get(jamId);
-    return Boolean(context && context.pending.size > 0);
+    if (context) for (const item of context.pending.values())
+      if (this.invocations.isActivePending(item)) return true;
+    return false;
   }
   pendingFor(jamId) {
     const context = this.contexts.get(jamId);
-    return context ? [...context.pending.values()] : [];
+    return context ? [...context.pending.values()].filter(item => this.invocations.isActivePending(item)) : [];
+  }
+  // 分支选路只读判活。持锁复用、实际分派和超时扫描时才通过统一结算点清理原桥索引。
+  sweepAbandoned(jamId) {
+    const context = this.contexts.get(jamId);
+    if (!context?.pending.size) return;
+    for (const pending of [...context.pending.values()]) {
+      if (!this.invocations.isActivePending(pending))
+        this.finish(pending, failureResult("上游响应流已断开且未继续轮询，本次调用未交付给客户端。"),
+          { reason: "upstream_abandoned" });
+    }
   }
   findByCallId(callId) {
     return this.pendingByCall.get(callId) ?? null;
@@ -442,19 +611,18 @@ export class ToolBridgeHub {
     const context = this.contexts.get(jamId);
     if (!context || !Array.isArray(calls))
       return [];
-    const forced = forcedToolName(context.toolChoice);
+    this.sweepAbandoned(jamId);
     const ready = [];
     for (const call of calls) {
       // 排队期间可能已取消、超时、回填或更换声明。只复核尚未交付的调用，绝不重映射。
       const pending = context.pending.get(call?.id);
       if (!pending)
         continue;
-      const name = pending.call.name;
-      const tool = context.clientTools.find((item) => item.name === name);
-      if (!tool || context.toolChoice === "none" || (forced && forced !== name)
-          || pending.clientRoot !== context.clientRoot
-          || !isDeepStrictEqual(tool.parameters, pending.clientParameters)) {
-        this.finish(pending, failureResult("客户端工具声明、工作目录或调用限制已变化，本次调用未交付。请检查当前可用工具。"),
+      if (!canDeliver(context, pending)) {
+        const message = context.readMediaCapability?.state === "withdrawn" && (pending.image || pending.mediaProbe)
+          ? "客户端 Read 图片能力声明已撤回，本次图片调用未交付。请检查当前可用工具。"
+          : "客户端工具声明、工作目录或调用限制已变化，本次调用未交付。请检查当前可用工具。";
+        this.finish(pending, failureResult(message),
           { reason: "declaration_changed" });
         continue;
       }
@@ -502,38 +670,38 @@ export class ToolBridgeHub {
       return { held: false, refusal: failureResult("恢复首轮只允许文字答复，工具未执行。") };
     if (!isBridgeableHandler(handler))
       return { held: false };
+    if (context.parallel === false) this.sweepAbandoned(jamId);
     if (handler === "mcp_call" && isProxyToolName(params.name))
       return this.holdProxyCall(jamId, context, params, invocation);
-    let mapped;
-    if (handler === "read" || handler === "file_read") {
+    const reading = handler === "read" || handler === "file_read";
+    if (reading) {
       const reason = remoteAttachmentReason(params, context);
       if (reason) return { held: false, refusal: failureResult(reason) };
-      mapped = matchImageTool(params, context.clientTools);
-      if (!mapped && isImagePath(params.path ?? params.file_path ?? ""))
-        this.logUnmappedNativeTool(context, handler);
-      if (!mapped && isImagePath(params.path ?? params.file_path ?? ""))
-        return { held: false, refusal: failureResult("客户端未声明图片工具，请直接提供图片附件。") };
     }
-    mapped ??= matchClientTool(handler, params, context.clientTools);
-    if (!mapped)
+    const mapped = matchClientTool(handler, params, context.clientTools, {
+      clientCapabilities: context.clientCapabilities,
+      readMediaCapability: context.readMediaCapability,
+      allowProbe: context.readMediaCapability?.state !== "probing",
+    });
+    if (!mapped) {
       this.logUnmappedNativeTool(context, handler);
-    if (!mapped)
-      return {
-        held: false,
-        refusal: failureResult(unmappedReason(handler, context.clientTools))
-      };
-    const args = mapped.kind === "mcp" ? params.arguments ?? {} : params;
-    if (mapped.kind === "mcp") {
-      const refusal = clientReadRefusal(mapped.tool.name, args, context);
-      if (refusal) return { held: false, refusal: failureResult(refusal) };
+      const reason = reading && isImagePath(params.path ?? params.file_path ?? params.filePath)
+        ? "客户端未声明图片工具，请直接提供图片附件。" : unmappedReason(handler, context.clientTools);
+      return { held: false, refusal: failureResult(reason) };
     }
+    const args = mapped.kind === "mcp" ? params.arguments ?? {} : params;
+    const checked = mapped.kind === "mcp"
+      ? checkClientRead(mapped.tool, args, context)
+      : { image: mapped.kind === "image", mediaProbe: mapped.mediaMode === "probe" };
+    const { refusal, image, mediaProbe } = checked;
+    if (refusal) return { held: false, refusal: failureResult(refusal) };
     const choice = context.toolChoice;
     if (choice === "none")
       return { held: false, refusal: failureResult("本轮 tool_choice=none，不允许调用工具。请直接用文本回答。") };
     const forced = forcedToolName(choice);
     if (forced && mapped.tool.name !== forced)
       return { held: false, refusal: failureResult(`本轮 tool_choice 指定了 ${forced}，不能调用 ${mapped.tool.name}。`) };
-    if (context.parallel === false && context.pending.size > 0)
+    if (context.parallel === false && this.hasPending(jamId))
       return { held: false, refusal: failureResult(SERIAL_TOOL_HINT) };
     // 桥接默认根目录优先用客户端会话目录（DSH 工作目录），没有再退回 Capy worktree 根；
     // 显式绝对路径和显式 cwd 仍由 buildArguments 保留优先。
@@ -543,8 +711,8 @@ export class ToolBridgeHub {
     const built = buildClientCall(handler, params, mapped.tool, {
       root: bridgeRoot,
       worktreeRoot,
-      kind: mapped.kind,
-      stripCoAuthorGuard: this.stripCoAuthorGuard
+      kind: mediaProbe && reading ? "image" : mapped.kind,
+      stripCoAuthorGuard: toolGuardPolicy(mapped.tool, context),
     });
     if (built.error)
       return { held: false, refusal: failureResult(built.error) };
@@ -563,16 +731,23 @@ export class ToolBridgeHub {
       handler,
       params,
       readFallback: mapped.kind === "read_shell_fallback",
-      clientParameters: structuredClone(mapped.tool.parameters),
-      image: mapped.kind === "image" || (mapped.kind === "mcp" && isImageToolName(mapped.tool.name)),
-      originalPath: String(args.path ?? args.file_path ?? ""),
+      guardedCommand: built.guardedCommand === true,
+      image,
+      mediaProbe: mediaProbe === true,
+      originalPath: String(args.path ?? args.file_path ?? args.filePath ?? ""),
       call,
       createdAt: this.now()
     });
-    return this.enqueue(context, pending);
+    return this.enqueue(context, pending, mapped);
   }
-  enqueue(context, pending) {
+  enqueue(context, pending, mapped) {
     const { callId, call } = pending;
+    pending.deliveryKey = context.clientTools.filter(tool => tool.name === call.name).length === 1
+      ? structuredClone(deliverySemanticKey(context, pending, mapped)) : null;
+    if (pending.mediaProbe) context.readMediaCapability = {
+      state: "probing", toolName: call.name, pathKey: mediaReadPathKey(mapped.tool),
+      clientRoot: context.clientRoot, source: "probe", probeCallId: callId,
+    };
     // 本地调用可没有上游 invocationId，也必须能区分同号待办的两次交付。
     pending.generation ??= Symbol();
     pending.deliveryId = ++this.callSerial;
@@ -609,6 +784,10 @@ export class ToolBridgeHub {
     if (reschedule)
       this.scheduleToolTimer(context);
 
+    if (pending.mediaProbe && context.readMediaCapability?.state === "probing"
+      && context.readMediaCapability.probeCallId === pending.callId)
+      context.readMediaCapability = { ...context.readMediaCapability, state: "text" };
+
     const offered = context.offeredCallIds?.has(pending.callId) === true;
     pending.offered = pending.offered === true || offered;
     // 只有原桥确实尝试交付过的调用，才能用于诊断客户端迟到回填。
@@ -621,7 +800,7 @@ export class ToolBridgeHub {
       } catch {} // 外部标记失败也要完成原调用，保留本桥的取消证据。
     }
     this.delivery("settled", { call: pending.deliveryId, elapsedMs: Math.max(0, this.now() - pending.createdAt),
-      reason, offered: pending.offered, pendingCount: context.pending.size });
+      reason, offered: pending.offered, pendingCount: this.pendingFor(pending.jamId).length });
     if (this.invocations.complete(pending, ok(result), { reason }) && !pending.completion.accepted)
       this.delivery("buffered", { call: pending.deliveryId });
   }
@@ -661,10 +840,20 @@ export class ToolBridgeHub {
     const exitCode = Number(result?.exitCode);
     const explicitError = result?.isError === true
       || Number.isInteger(exitCode) && exitCode !== 0;
-    const content = result?.content
+    const content = (pending.mediaProbe && Array.isArray(result?.content) ? textOfContent(result.content) : result?.content)
       ?? (explicitError ? result?.stderr ?? result?.stdout : result?.stdout)
       ?? "";
     const isError = inferToolError(content, explicitError);
+    if (pending.mediaProbe && !isError) {
+      const image = probeImageOf(result);
+      if (image) {
+        const media = this.bindReadMediaCapability(pending)
+          ? shapeImageResult(pending.originalPath, { images: [image] })
+          : failureResult("客户端 Read 图片能力声明已变化，无法确认本次媒体结果。");
+        this.finish(pending, media, { reason: "client_result" });
+        return true;
+      }
+    }
     const shaped = shapeClientResult(pending.handler, pending.params, content, isError, this.mcpResultMaxChars, {
       shellFallback: pending.readFallback === true,
     });
@@ -702,6 +891,9 @@ export class ToolBridgeHub {
     }
     context.closed = true;
     context.closeReason = reason;
+    context.clientCapabilities = undefined;
+    context.guardPolicy = this.stripCoAuthorGuard;
+    context.readMediaCapability = { state: "unknown" };
     this.contexts.delete(jamId);
     if (Array.isArray(context.clientTools) && context.clientTools.length > 0) {
       this.recentClientTools = context.clientTools;
@@ -712,6 +904,25 @@ export class ToolBridgeHub {
       this.schedulePersistClientTools();
     }
     return true;
+  }
+  // 宿主退出只拆掉本代已交付的句柄。不得经 unregister/failAll 把未知执行状态写成已完成。
+  retireForRestart(entry) {
+    const { jamId, toolRecovery: point } = entry;
+    const context = this.contextOf(jamId);
+    if (!this.isActiveContext(context) || this.sessionOf(jamId) || context.recoveryOffer?.entry !== entry
+      || context.delivery?.checkpoint !== point || context.bridgeEpoch !== point.bridgeEpoch
+      || context.pending.size !== point.count || context.offeredCallIds?.size !== point.count) return false;
+    const items = [...context.pending.values()];
+    for (const pending of this.invocations.pending.values()) {
+      if (pending.jamId === jamId && context.pending.get(pending.callId) !== pending) return false;
+    }
+    if (items.some(item => !item.offered || item.waiters?.length || item.delivery !== context.delivery || !context.delivery.members.has(item)
+      || !context.offeredCallIds.has(item.callId) || this.pendingByCall.get(item.callId) !== item)
+      || !this.invocations.retireDelivery(items)) return false;
+    for (const item of items) this.pendingByCall.delete(item.callId);
+    context.pending.clear();
+    context.pendingEvents.length = context.roundCalls.length = 0;
+    return this.disposeContext(context, "host_restart_pending");
   }
   unregister(jamId, message = "工具桥已关闭") {
     const context = this.contexts.get(jamId);
@@ -827,6 +1038,8 @@ export class ToolBridgeHub {
   sweepToolTimeouts(jamId, context = this.contexts.get(jamId)) {
     if (!this.isActiveContext(context) || context.jamId !== jamId || !context.pending.size)
       return;
+    this.sweepAbandoned(jamId);
+    if (!this.isActiveContext(context) || !context.pending.size) return;
     const now = this.now();
     const expired = [...context.pending.values()].filter((pending) => now - pending.createdAt >= this.waitMs);
     if (expired.length === 0) {

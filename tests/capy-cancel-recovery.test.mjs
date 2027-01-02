@@ -157,7 +157,11 @@ test("现场回放 8/9/10 在 146113/147056/147629ms 逐个取消，175s 回填�
   await f.post(10);
   const pending = f.hub.pendingFor(parent.jamId);
   assert.deepEqual(pending.map(p => p.clientState), ["offered", "offered", "queued"]);
-  f.state.time = start + 120000;
+  // 第 10 项仍在队列里，持续轮询到显式取消前的最后一个窗口。
+  for (const elapsed of [30000, 60000, 90000, 120000]) {
+    f.state.time = start + elapsed;
+    assert.deepEqual(f.payload(await f.get(10, "?wait=0")), { status: "running" });
+  }
   assert.equal(f.hub.pendingFor(parent.jamId).length, 3);
   for (const [i, elapsed] of [[8, 146113], [9, 147056], [10, 147629]]) {
     f.state.time = start + elapsed;
@@ -302,12 +306,14 @@ for (const timing of ["subscribing", "subscribed", "matched"]) {
   });
 }
 
-test("120s 转后台、175s 回填且无取消时仍走正常订阅，漏回只结算当批", async t => {
+test("120s 转后台、175s 回填且持续轮询时仍走正常订阅，漏回只结算当批", async t => {
   const f = fixture(t);
   const { parent, echo, results, calls } = await f.seed();
   f.state.time += 120000;
   await f.post(10);
-  f.state.time += 55000;
+  f.state.time += 30000;
+  assert.deepEqual(f.payload(await f.get(10, "?wait=0")), { status: "running" });
+  f.state.time += 25000;
   const { run, output } = await f.turn([...base, echo, results[0]]);
   assert.equal(run.historyKind, "tool");
   assert.equal(f.terminal(calls[0].id).settlementReason, "client_result");
@@ -315,6 +321,22 @@ test("120s 转后台、175s 回填且无取消时仍走正常订阅，漏回只�
   const [next] = output.find(e => e.type === "tool").calls;
   assert.equal(f.hub.findByCallId(next.id).deliveryId, 10);
   assert.equal(parent.heldTool, true);
+});
+
+test("120s 转后台、175s 回填时无后续轮询的排队项已放弃，原交付仍正常结算", async t => {
+  const f = fixture(t);
+  const { parent, calls, real } = await f.seed();
+  f.state.time += 120000;
+  await f.post(10);
+  const queued = f.hub.pendingFor(parent.jamId).at(-1);
+  f.state.time += 55000;
+  const { text, output } = await f.turn(real);
+  assert.equal(text, "ok");
+  assert.equal(output.some(event => event.type === "tool"), false);
+  assert.equal(f.terminal(queued.callId).settlementReason, "upstream_abandoned");
+  for (const call of calls) assert.equal(f.terminal(call.id).settlementReason, "client_result");
+  assert.equal(f.hub.invocations.hasPendingForJam(parent.jamId), false);
+  assert.deepEqual(f.interrupts, []);
 });
 
 test("900s 本地超时保持独立整批超时恢复和原线程发送语义", async t => {

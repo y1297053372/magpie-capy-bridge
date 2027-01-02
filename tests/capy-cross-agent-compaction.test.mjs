@@ -128,7 +128,7 @@ test("前缀命中、系统移位、重复、记忆换位和可核验分叉优�
   for (const mode of ["auto", "always"]) {
     assert.equal(plan([...sent, echo, question], { sent, mode }).kind, "matched");
     assert.equal(plan([system, ...sent, echo, question], { sent, mode }).kind, "system_shift");
-    assert.equal(plan(sent, { sent, mode }).kind, "repeated");
+    assert.equal(plan(sent, { sent, mode }).reason, "repeated_input");
     assert.equal(plan([...sent, echo, question, memory("new")], { sent: [...sent, memory("old")], mode }).kind, "memory_shift");
     assert.equal(plan(short, { sent, mode, patch: { rewindPoints: [point] } }).action, "fork");
     const replaced = [user(dsh), echo, question];
@@ -298,7 +298,7 @@ for (const mode of ["auto", "off"]) {
     const { entry, turn, trace, retained } = await fixture(t, mode);
     const head = mode === "off" ? summary : user("edited question");
     for (const middle of [[ack], [ack, user("old"), assistant("reply")]]) {
-      await assert.rejects(turn([head, ...middle, question]), { status: 400 });
+      await assert.rejects(turn([head, ...middle, question]), { status: 409, retryable: false, message: /工具可能已执行.*检查文件或进程状态/u });
       retained();
     }
     const { run } = await turn([head, question]);
@@ -339,7 +339,8 @@ for (const guard of ["heldTool", "hasPending", "hasReservation", "toolRecovery",
     if (guard === "recoveryAttempt") f.entry.recoveryAttempt = "attempt";
     if (guard === "recoveryRootHash") f.entry.recoveryRootHash = hashDigests([""]);
     const responseId = guard === "responseId" ? "old" : "new";
-    await assert.rejects(f.turn([summary, question], { responseId }), error => [400, 503].includes(error.status));
+    await assert.rejects(f.turn([summary, question], { responseId }), ["hasPending", "hasReservation"].includes(guard)
+      ? { status: 503 } : guard === "responseId" ? { status: 400 } : { status: 409, retryable: false, message: /工具可能已执行.*检查文件或进程状态/u });
     assert.deepEqual(f.trace.read, []);
     assert.equal(f.trace.created.length, 1);
     f.retained();
@@ -349,7 +350,7 @@ for (const guard of ["heldTool", "hasPending", "hasReservation", "toolRecovery",
 test("孤立工具、未关闭的调用和待确认回填均不能借压缩投递", async t => {
   const f = await fixture(t);
   for (const batch of [[result("a")], [result("a"), ack], [calls("a")], [calls("a"), result("a")]]) {
-    await assert.rejects(f.turn([summary, ...batch, question]), { status: 400 });
+    await assert.rejects(f.turn([summary, ...batch, question]), { status: 409, retryable: false, message: /工具可能已执行.*检查文件或进程状态/u });
     f.retained();
   }
   assert.equal(f.trace.created.length, 1);
@@ -363,9 +364,9 @@ test("禁用原生桥或没有工具桥时也不能把待确认回填带进短�
   const messages = [summary, calls("a"), result("a"), question];
   f.chat.options.toolsEnabled = false;
   f.chat.options.nativeBridgePrimary = false;
-  await assert.rejects(f.turn(messages), { status: 400 });
+  await assert.rejects(f.turn(messages), { status: 409, retryable: false, message: /工具可能已执行.*检查文件或进程状态/u });
   f.chat.options.toolBridge = undefined;
-  await assert.rejects(f.turn(messages), { status: 400 });
+  await assert.rejects(f.turn(messages), { status: 409, retryable: false, message: /工具可能已执行.*检查文件或进程状态/u });
   assert.equal(f.trace.created.length, 1);
   assert.deepEqual(f.trace.read, []);
   f.retained();
@@ -373,7 +374,10 @@ test("禁用原生桥或没有工具桥时也不能把待确认回填带进短�
 
 test("previous_response_id 增量只能续发引用的原线程", async t => {
   const f = await fixture(t, "always");
-  const { run } = await f.turn(short, { reuseEntry: f.entry, deltaInput: true }, { previousResponseId: "old" });
+  const resume = messages => f.turn(messages, { reuseEntry: f.entry, deltaInput: true }, { previousResponseId: "old" });
+  await assert.rejects(resume(short), { status: 409, retryable: false, message: /答复.*改写/ });
+  f.retained();
+  const { run } = await resume([summary, assistant(answer), question]);
   assert.equal(run.historyKind, "incremental");
   assert.equal(f.registry.getResponse("new"), f.entry);
   assert.equal(f.trace.created.length, 1);
@@ -432,7 +436,7 @@ for (const fault of ["create", "unexpected_id", "disconnect", "cancel", "close",
         await assert.rejects(events.next(), { name: "AbortError" });
       } else await events.return();
     } else if (fault === "oversized") {
-      const large = [user("<summary>" + "x".repeat(PROMPT_CHAR_LIMIT)), question];
+      const large = [summary, user("x".repeat(PROMPT_CHAR_LIMIT)), question];
       await assert.rejects(f.turn(large), { status: 400, message: /过长.*保留原会话/ });
       assert.deepEqual(f.trace.read, []);
     } else await assert.rejects(f.turn(short));

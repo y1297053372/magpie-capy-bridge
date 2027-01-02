@@ -7,7 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
-  messageDigestsOf, replyDigest, sentHistoryOf,
+  historyProjectionOf, messageDigestsOf, replyDigest, sentHistoryOf, withToolChoice,
 } from "../src/capy/application/history-digest.mjs";
 import { sanitizeMessageUserMessages, stripMessageUserEnvelopes } from "../src/capy/application/tool-sniff.mjs";
 
@@ -126,6 +126,7 @@ test("M5 脚本卫生：生成压缩桥与生产摘要及 message_user 清洗算
         { type: "text", text: "[image omitted to fit request image limits; normalized]" },
         { type: "text", text: "Image img; request preview 20x30px." },
         { type: "text", text: "Attached image(s) from tool result:" },
+        { type: "text", text: "Attached media from tool result:" },
         { type: "text", text: "after" },
       ] },
       { role: "assistant", content: [{ type: "text", text: "answer" }],
@@ -143,6 +144,34 @@ test("M5 脚本卫生：生成压缩桥与生产摘要及 message_user 清洗算
       sentHistoryOf(canonical, productionDigests, "F:/project/demo"));
     for (const message of canonical.filter(item => item.role === "assistant"))
       assert.equal(loaded.replyDigest(message), replyDigest(message));
+    const user = (content, source) => ({ role: "user", content, source });
+    const clock = "<system-reminder>\r\n2027-01-01，周五，，Web，中文\r\n</system-reminder>";
+    const variants = [
+      user(clock), user("<system-reminder>Time sampled while preparing turn 3, step 1</system-reminder>"),
+      user(clock + "\n请解释时间"), user("<task_notification>完成</task_notification>"),
+      user("<environment_context><cwd>F:/project/demo</cwd></environment_context>"),
+      user("<compacted-summary>旧摘要</compacted-summary>"),
+      user("状态", { kind: "runtime_snapshot", version: "2.1", replaces: true }),
+      user("失效", { kind: "memory-snapshot-retired" }),
+      user("记忆", { kind: "memory", version: 2 }),
+      user("内容", { kind: "runtime", version: -1 }),
+      user("超".repeat(22000), { kind: "runtime" }),
+      user("<system-reminder>未闭合", { kind: "clock" }),
+      { ...user("状态", { kind: "runtime" }), toolCallId: "a" },
+      { role: "assistant", content: clock },
+      { role: "tool", content: clock, toolCallId: "a", isError: true, error: { code: "TOOL_OUTCOME_UNKNOWN" } },
+      user([{ type: "text", text: "[image omitted to fit request image limits; old]\n保留" }]),
+      user([{ type: "text", text: "Attached media from tool result:" }, { type: "image_url", url: "data:image/png;base64,AA==" }]),
+      user([{ type: "text", text: "[From the result of read (tool call a):]" }, { type: "image", url: "data:image/png;base64,AA==" }]),
+    ];
+    for (const variant of variants) {
+      const batch = [user("首问"), variant, { role: "assistant", content: "回答" }, user("追问")];
+      const expected = withToolChoice(messageDigestsOf(batch), "none");
+      const actual = loaded.withToolChoice(loaded.messageDigestsOf(batch), "none");
+      assert.deepEqual(actual, expected);
+      assert.deepEqual(loaded.historyProjectionOf(batch, actual), historyProjectionOf(batch, expected));
+      assert.deepEqual(loaded.sentHistoryOf(batch, actual, "F:/project/demo"), sentHistoryOf(batch, expected, "F:/project/demo"));
+    }
   } finally {
     if (loaded) delete require.cache[helper];
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 });

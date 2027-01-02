@@ -528,6 +528,14 @@ export function stripMessageUserEnvelopes(text) {
   return output;
 }
 
+export const HISTORY_TRUNCATION_PREFIX = "（提示：对话历史较长，已省略较早的部分上下文；如需引用早期细节，请补充说明。）\n\n";
+
+// 只去掉 assistant 开头的一次展示前缀。纯工具回复回传时，客户端可能已去掉末尾空行。
+function stripHistoryNotice(text) {
+  if (text.startsWith(HISTORY_TRUNCATION_PREFIX)) return text.slice(HISTORY_TRUNCATION_PREFIX.length);
+  return text === HISTORY_TRUNCATION_PREFIX.trimEnd() ? "" : text;
+}
+
 export function sanitizeMessageUserMessages(messages) {
   if (!Array.isArray(messages))
     return messages;
@@ -537,7 +545,7 @@ export function sanitizeMessageUserMessages(messages) {
       return message;
     const content = message.content;
     if (typeof content === "string") {
-      const cleaned = stripMessageUserEnvelopes(content);
+      const cleaned = stripMessageUserEnvelopes(stripHistoryNotice(content));
       if (cleaned === content)
         return message;
       changed = true;
@@ -545,14 +553,14 @@ export function sanitizeMessageUserMessages(messages) {
     }
     if (Array.isArray(content)) {
       let partChanged = false;
-      const parts = content.map((part) => {
+      const parts = content.map((part, index) => {
         if (!part || typeof part !== "object" || Array.isArray(part))
           return part;
         if (part.type !== "text" && part.type !== "input_text" && part.type !== "output_text")
           return part;
         if (typeof part.text !== "string")
           return part;
-        const cleaned = stripMessageUserEnvelopes(part.text);
+        const cleaned = stripMessageUserEnvelopes(index === 0 ? stripHistoryNotice(part.text) : part.text);
         if (cleaned === part.text)
           return part;
         partChanged = true;
@@ -561,7 +569,10 @@ export function sanitizeMessageUserMessages(messages) {
       if (!partChanged)
         return message;
       changed = true;
-      return { ...message, content: parts };
+      // 客户端可把提示单独分段。保留空段会让 textOfContent 多拼一个换行。
+      const separate = parts.length > 1 && parts[0]?.text === "" && content[0]?.text
+        && stripHistoryNotice(content[0].text) === "";
+      return { ...message, content: separate ? parts.slice(1) : parts };
     }
     return message;
   });

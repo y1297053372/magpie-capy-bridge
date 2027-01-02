@@ -27,11 +27,11 @@ import { createProxyFetch, describeProxy, resolveProxyUrl } from "./src/capy/ada
 import { SystemClock } from "./src/capy/adapters/platform/system-clock.mjs"
 import { SystemIds } from "./src/capy/adapters/platform/ulid.mjs"
 import { authRecordOf, authRefreshOf, sessionOfAuth } from "./src/capy/adapters/host/magpie-auth.mjs"
-import { clientWorkDirOf, conversationOf, createGatewayFetch, decodeHeaderPath, requestHeader } from "./src/capy/adapters/host/http-gateway.mjs"
+import { clientWorkDirOf, conversationOf, createGatewayFetch, decodeHeaderPath, requestHeader, watchHostInput } from "./src/capy/adapters/host/http-gateway.mjs"
 import { redact } from "./src/capy/observability/redact.mjs"
 import { AttachmentUploads } from "./src/capy/application/attachments.mjs"
 import { DeviceUseCase } from "./src/capy/application/device.mjs"
-import { CatalogUseCase } from "./src/capy/application/catalog.mjs"
+import { CatalogUseCase, catalogFailure } from "./src/capy/application/catalog.mjs"
 import { ChatUseCase } from "./src/capy/application/chat.mjs"
 import { resolveAdsResumeConfig } from "./src/capy/application/ads-resume.mjs"
 import { CompactionBridge, startCompactionBridgeServer } from "./src/capy/application/compaction-bridge.mjs"
@@ -43,7 +43,7 @@ import { NativeToolGuard } from "./src/capy/application/native-tool-guard.mjs"
 import { ToolBridgeHub } from "./src/capy/application/tool-bridge.mjs"
 import { LoginUseCase } from "./src/capy/application/login.mjs"
 import { createProxiedWebSocketClass } from "./src/capy/adapters/platform/proxy-websocket.mjs"
-import { AppFreeModelCache, appModelEntries, mergeFreeModelSources } from "./src/capy/application/app-free-models.mjs"
+import { AppFreeModelCache, appModelRefresh } from "./src/capy/application/app-free-models.mjs"
 import { ensureEmptyInstructionFile } from "./src/capy/application/framework-reads.mjs"
 import { PromptToolBridge } from "./src/capy/application/tools.mjs"
 import { UsageUseCase, withDeviceWindow } from "./src/capy/application/usage.mjs"
@@ -345,8 +345,10 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   const modelSnapshot = new ModelSnapshotStore({ dir: stateDir(), onWarn: (message) => logger.warn(message) })
   const snapshotModels = () => modelSnapshot.load()
     .map((raw) => describeModel(raw, { toolsEnabled }))
-  const initialModels = modelMap(freeFirst(snapshotModels()), providerId, toolsEnabled)
+  let initialModels = modelMap(snapshotModels(), providerId, toolsEnabled)
   const appFreeCache = new AppFreeModelCache({ ttlMs: 5 * 60_000 })
+  // 同账号连续降级时保留前次可见的新增项。它不参与 TTL 命中，也不为额度提供依据。
+  const visibleCatalogs = new Map()
 
   const uploads = new AttachmentUploads(clock)
   function uploadAttachments(session, attachments, signal) {
@@ -373,27 +375,15 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
     timer.unref?.()
   }
 
-  // 从实时接口拉取 app 模型列表（含 efforts/limits/pricing/ads），并合并路由里的免费发现结果。
-  // 不再有任何静态模型兜底；两源都失败时返回空数组，由上层退回最近一次成功快照。
   async function appModelsFor(session, signal = prewarmAbort.signal) {
-    return appFreeCache.load(`${accountKey(session)}:${session.orgId ?? ""}`, async (sig) => {
+    return appFreeCache.loadResult(accountKey(session), async (sig) => {
       const jwt = await chat.sessionJwt(session, sig)
       const [modelsR, routeR] = await Promise.allSettled([
         app.listAppModels(jwt, session.orgId, sig, session.clientId),
         app.listModelsRouting(jwt, session.orgId, sig, session.clientId),
       ])
-      if (modelsR.status === "rejected" && routeR.status === "rejected") return []
-      const appList = modelsR.status === "fulfilled" ? modelsR.value : []
-      const entries = appModelEntries(appList)
-      const known = new Set(entries.map((m) => m.id))
-      for (const free of mergeFreeModelSources(appList, routeR.status === "fulfilled" ? routeR.value : null, [])) {
-        if (!known.has(free.id)) {
-          entries.push(free)
-          known.add(free.id)
-        }
-      }
-      return entries
-    }, signal).catch(() => [])
+      return appModelRefresh(modelsR, routeR)
+    }, signal)
   }
 
   // 列表、推理档校验、实际请求路由必须共用同一份合并目录（公共 /models + app /models + 路由免费发现），
@@ -404,25 +394,45 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   }
 
   async function loadCatalogFor(session, signal = prewarmAbort.signal, { allowSnapshot = true } = {}) {
-    const appEntries = await appModelsFor(session, signal)
+    const key = accountKey(session)
+    const appResult = await appModelsFor(session, signal)
+    let published, publicError
     try {
-      const snapshot = await catalog.load(session.accessToken, signal)
-      const models = buildCatalog(snapshot.models, appEntries)
-      modelSnapshot.save(models)
-      return { models }
+      published = await catalog.load(session.accessToken, signal)
     } catch (error) {
       if (isAuthError(error)) throw error
-      if (appEntries.length > 0) {
-        const models = buildCatalog([], appEntries)
-        modelSnapshot.save(models)
-        return { models }
-      }
-      if (!allowSnapshot) throw error
-      const cached = snapshotModels()
-      if (cached.length > 0)
-        return { models: cached }
-      throw error
+      publicError = error
     }
+    const previous = visibleCatalogs.get(key)
+    if (published?.complete && appResult.complete) {
+      // 两份正缓存都未变时复用已提交的目录，避免重复写入覆盖更新的快照。
+      if (previous?.published === published && previous.appResult === appResult)
+        return { models: previous.models }
+      const live = buildCatalog(published.models, appResult.models)
+      const saved = modelSnapshot.save(live)
+      initialModels = modelMap(live, providerId, toolsEnabled)
+      visibleCatalogs.set(key, saved ? { models: live, published, appResult } : { models: live })
+      return { models: live }
+    }
+
+    // 降级时只按 id 补缺。旧的免费标记、推理档和上限不能覆盖同名实时声明。
+    const appModels = appResult.freshModels ?? appResult.models
+    const live = buildCatalog(published?.models ?? [], appModels)
+    const fallback = allowSnapshot ? mergeCatalog([...snapshotModels(), ...(previous?.models ?? [])]) : []
+    const stale = buildCatalog([], appResult.staleModels ?? [])
+    const models = freeFirst(mergeCatalog([...stale, ...fallback, ...live]))
+    logger.warn("model_catalog_degraded", {
+      scope: allowSnapshot ? "models" : "usage",
+      publicStatus: publicError ? catalogFailure(publicError.cause ?? publicError)
+        : published?.complete ? "ok" : published?.models.length ? "invalid" : "empty",
+      appStatus: appResult.appStatus, routingStatus: appResult.routingStatus,
+      publicCount: published?.models.length ?? 0, appCount: appModels.length,
+      previousCount: fallback.length, modelCount: models.length,
+    })
+    if (!models.length)
+      throw publicError ?? new CapyError("upstream_unavailable", "Capy 模型目录不可用")
+    if (allowSnapshot) visibleCatalogs.set(key, { models })
+    return { models }
   }
 
   async function modelsFor(session) {
@@ -479,6 +489,10 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
     })
   }
 
+  let stopWatching
+  if (process.versions.bun && _ctx?.magpie) {
+    try { stopWatching = watchHostInput(process.stdin, conversations) } catch {}
+  }
   return {
     config: (cfg) => {
       const providers = (cfg.provider ??= {})
@@ -685,8 +699,13 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
           apiKey: auth.access,
           headers: { "user-agent": UA },
           fetch: async (url, init) => {
-            await syncCompactionBridge()
-            return gatewayFetch(url, init)
+            const finish = conversations.beginRequest()
+            try {
+              await syncCompactionBridge()
+              return await gatewayFetch(url, init)
+            } finally {
+              finish()
+            }
           },
         }
       },
@@ -714,7 +733,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
         if (!auth || auth.type !== "oauth") return initialModels
         try {
           const session = sessionOfAuth(auth)
-          prewarm(session)
+          // 热重载时旧宿主仍可能在交付工具，枚举模型不能挤掉它的设备隧道。
           return await modelsFor(session)
         } catch (error) {
           if (isAuthError(error)) {
@@ -735,6 +754,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
     },
 
     dispose() {
+      stopWatching?.()
       compactionBridgeDisposed = true
       try {
         return syncCompactionBridge().catch(() => logger.warn("compaction_bridge_close_failed"))

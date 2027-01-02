@@ -23,6 +23,7 @@ const {
   findPrefixMismatch,
   hashDigests,
   hashMessages,
+  historyProjectionOf,
   isRuntimeMemory,
   isSystemRole,
   memoryPrefix,
@@ -86,6 +87,38 @@ test("message digests ignore system roles and all DSH image placeholders", () =>
     messageDigestsOf([message("user", withPlaceholders)])[0],
   );
   assert.equal(hashMessages([message("user", "hello")]), hashDigests(messageDigestsOf([message("user", "hello")])));
+});
+
+test("history projection separates structural context and media while keeping unknown user frames core", () => {
+  const messages = [
+    message("system", "changes every turn"),
+    message("user", "real question"),
+    message("assistant", "answer", { toolCalls: [{ id: "call-1", name: "read", arguments: '{"path":"demo"}' }] }),
+    message("tool", "failed", { toolCallId: "call-1", isError: true }),
+    message("user", "runtime v1", { source: { kind: "runtime-context", version: 1, replaces: true } }),
+    message("user", "<system-reminder>\nunknown client note\n</system-reminder>"),
+    message("user", [{ type: "text", text: "image question" }, { type: "image_url", url: "data:image/png;base64,one", name: "screen" }]),
+  ];
+  const projection = historyProjectionOf(messages);
+  assert.equal(projection.version, 1);
+  assert.deepEqual(projection.context.map(item => item.index), [0, 4]);
+  assert.deepEqual(projection.core.map(item => item.index), [1, 2, 3, 5, 6]);
+  assert.equal(projection.media.length, 1);
+  assert.equal(projection.media[0].index, 6);
+  assert.equal(projection.media[0].name, "screen");
+
+  const changedRuntime = messages.map((item, index) => index === 4
+    ? { ...item, content: "runtime v2", source: { kind: "runtime-context", version: 2, replaces: true } } : item);
+  const changed = historyProjectionOf(changedRuntime);
+  assert.deepEqual(changed.core.map(item => item.digest), projection.core.map(item => item.digest));
+  assert.notEqual(changed.context[1].digest, projection.context[1].digest);
+
+  const changedImage = messages.map((item, index) => index === 6
+    ? { ...item, content: [{ type: "text", text: "image question" }, { type: "image_url", url: "data:image/png;base64,two", name: "screen" }] } : item);
+  const changedMedia = historyProjectionOf(changedImage);
+  assert.deepEqual(changedMedia.core.map(item => item.digest), projection.core.map(item => item.digest));
+  assert.deepEqual(changedMedia.media.map(item => ({ index: item.index, name: item.name, sourceKind: item.sourceKind })),
+    projection.media.map(item => ({ index: item.index, name: item.name, sourceKind: item.sourceKind })));
 });
 
 test("tool metadata participates in a stable ordered digest", () => {
@@ -181,10 +214,21 @@ test("sentHistoryOf records memory, root and turn-tail metadata", () => {
     count: nonSystem.length,
     hash: sha256Head(nonSystem.join("\n")),
     first: nonSystem[0],
+    firstPrompt: nonSystem[0],
+    coreCount: 4,
+    coreHash: sha256Head([nonSystem[0], nonSystem[1], nonSystem[2], nonSystem[4]].join("\n")),
+    coreFirst: nonSystem[0],
+    contextCount: 3,
+    contextHash: hashDigests(historyProjectionOf(messages).context.map(item => item.digest)),
+    mediaCount: 0,
+    mediaHash: sha256Head(""),
+    memoryCoreOffset: 3,
+    memoryCount: 1,
     withoutMemory: sha256Head(nonSystem.filter((_, index) => index !== 3).join("\n")),
     rootHash: sha256Head(["client-root"].join("\n")),
     tailHash: sha256Head(nonSystem.slice(2).join("\n")),
   });
+  assert.deepEqual(normalizedSentHistory(result, messages.length), result);
 
   const twoMemories = [
     message("user", "question"),
@@ -195,7 +239,8 @@ test("sentHistoryOf records memory, root and turn-tail metadata", () => {
   const twoDigest = messageDigestsOf(twoMemories);
   const degraded = sentHistoryOf(twoMemories, twoDigest, "root", -1);
   assert.equal("withoutMemory" in degraded, false);
-  assert.equal("rootHash" in degraded, false);
+  assert.equal(degraded.rootHash, sha256Head("root"));
+  assert.equal("memoryCoreOffset" in degraded, false);
 
   const verifiedMessages = [message("assistant", "answer"), message("user", memoryText)];
   const verified = sentHistoryOf(verifiedMessages, messageDigestsOf(verifiedMessages), "root", 1);

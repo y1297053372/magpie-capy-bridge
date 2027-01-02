@@ -1,5 +1,6 @@
 // 免费广告/零消耗模型动态发现：合并 App /app/models 与 /app/orgs/{org}/models/routing。
 // 只借鉴跨项目验证的判定口径（不复制第三方代码），严格避免 pricing:null 被当成 0 价扣费。
+import { catalogFailure } from "./catalog.mjs";
 
 function isUnavailable(value) {
   if (value === null || value === undefined || value === false || value === "")
@@ -31,21 +32,44 @@ const INACTIVE_ROUTING_STATUSES = new Set([
   "auth_required", "revoked", "error", "disabled", "inactive", "unavailable", "expired", "suspended"
 ]);
 
-export function extractRoutingFreeIds(body) {
+function routingDiscovery(body) {
   const ids = new Map();
   const credentials = Array.isArray(body?.credentials) ? body.credentials : [];
+  let usable = 0;
+  let malformed = !Array.isArray(body?.credentials);
+  let unavailable = false;
   for (const cred of credentials) {
     const status = typeof cred?.status === "string" ? cred.status.trim().toLowerCase() : "";
-    if (cred?.enabled === false || INACTIVE_ROUTING_STATUSES.has(status))
+    if (cred?.enabled === false)
       continue;
-    const ticks = Array.isArray(cred?.ticks) ? cred.ticks : [];
+    if (status === "error" || status === "unavailable")
+      unavailable = true;
+    if (INACTIVE_ROUTING_STATUSES.has(status))
+      continue;
+    if (!Array.isArray(cred?.ticks)) {
+      malformed = true;
+      continue;
+    }
+    const ticks = cred.ticks;
     for (const tick of ticks) {
       if (tick?.ticked === false)
         continue;
-      const models = Array.isArray(tick?.models) ? tick.models : [];
-      for (const m of models) {
-        const id = String(m?.entryId ?? m?.id ?? "").trim();
-        if (!id.endsWith("-ads") || m?.ticked === false || m?.ads === false)
+      if (!Array.isArray(tick?.models)) {
+        malformed = true;
+        continue;
+      }
+      for (const m of tick.models) {
+        const rawId = m?.entryId ?? m?.id;
+        const id = typeof rawId === "string" ? rawId.trim() : "";
+        if (!id) {
+          malformed = true;
+          continue;
+        }
+        if (m.ticked === false)
+          continue;
+        // 有效路由可以没有广告模型。用筛选广告前的记录判断空响应。
+        usable++;
+        if (!id.endsWith("-ads") || m.ads === false)
           continue;
         const name = String(m?.name ?? id);
         if (!ids.has(id))
@@ -53,7 +77,12 @@ export function extractRoutingFreeIds(body) {
       }
     }
   }
-  return [...ids.values()];
+  const status = malformed ? "invalid" : unavailable ? "unavailable" : usable ? "ok" : "empty";
+  return { free: [...ids.values()], status };
+}
+
+export function extractRoutingFreeIds(body) {
+  return routingDiscovery(body).free;
 }
 
 function appModelList(appModels) {
@@ -67,7 +96,7 @@ export function appModelEntries(appModels) {
   for (const m of appModelList(appModels)) {
     if (!m || typeof m !== "object")
       continue;
-    const id = String(m.id ?? "").trim();
+    const id = typeof m.id === "string" ? m.id.trim() : "";
     if (!id)
       continue;
     if (m.byok === true || m.unavailable)
@@ -88,41 +117,33 @@ export function appModelEntries(appModels) {
   return out;
 }
 
-export function mergeFreeModelSources(appModels, routingBody, staticExtras = []) {
-  const map = new Map();
-  // appModels 明确判定为收费/不可用/byok 的模型，routing 与静态兜底都不能再把它“洗白”成免费。
-  const rejected = new Set();
-  const appList = appModelList(appModels);
-  for (const m of appList) {
-    if (!isZeroCostFirstParty(m)) {
-      const rejectedId = String(m?.id ?? "").trim();
-      if (rejectedId)
-        rejected.add(rejectedId);
-      continue;
-    }
-    const id = String(m.id ?? "").trim();
-    if (!id)
-      continue;
-    const modes = effortList(m);
-    map.set(id, {
-      id,
-      name: String(m.name ?? id),
-      ...(modes.length ? { reasoningModes: modes } : {}),
-      ...(typeof m.limits?.context === "number" && m.limits.context > 0 ? { contextLimit: m.limits.context } : {}),
-      ...(typeof m.limits?.output === "number" && m.limits.output > 0 ? { outputLimit: m.limits.output } : {}),
-      free: true,
-      ads: m.ads === true || id.endsWith("-ads")
-    });
-  }
-  for (const item of extractRoutingFreeIds(routingBody)) {
-    if (!map.has(item.id) && !rejected.has(item.id))
-      map.set(item.id, item);
-  }
-  for (const extra of Array.isArray(staticExtras) ? staticExtras : []) {
-    if (!map.has(extra.id) && !rejected.has(extra.id))
-      map.set(extra.id, extra);
+// App 已声明的 id 以 App 为准，包括被过滤的不可用、BYOK 和非第一方模型。
+function supplementAppModels(list, entries, extras) {
+  const declared = new Set(list.map(item => typeof item?.id === "string" && item.id.trim()));
+  const map = new Map(entries.map(item => [item.id, item]));
+  for (const item of extras) {
+    if (!declared.has(item.id) && !map.has(item.id)) map.set(item.id, item);
   }
   return [...map.values()];
+}
+
+export function mergeFreeModelSources(appModels, routingBody, staticExtras = []) {
+  const list = appModelList(appModels);
+  const free = appModelEntries(list).filter(item => item.free);
+  const extras = extractRoutingFreeIds(routingBody).concat(Array.isArray(staticExtras) ? staticExtras : []);
+  return supplementAppModels(list, free, extras);
+}
+
+export function appModelRefresh(modelsResult, routingResult) {
+  const list = modelsResult.status === "fulfilled" ? appModelList(modelsResult.value) : [];
+  const entries = appModelEntries(list);
+  const appStatus = modelsResult.status === "rejected" ? catalogFailure(modelsResult.reason)
+    : list.some(item => typeof item?.id !== "string" || !item.id.trim()) ? "invalid"
+    : entries.length ? "ok" : "empty";
+  const routing = routingResult.status === "fulfilled" ? routingDiscovery(routingResult.value)
+    : { free: [], status: catalogFailure(routingResult.reason) };
+  const models = supplementAppModels(list, entries, routing.free);
+  return { models, appStatus, routingStatus: routing.status, complete: appStatus === "ok" && routing.status === "ok" };
 }
 
 export class AppFreeModelCache {
@@ -135,27 +156,35 @@ export class AppFreeModelCache {
     this.now = now;
   }
   async load(key, fetcher, signal) {
+    const result = await this.loadResult(key, async sig => ({ models: await fetcher(sig), complete: true }), signal);
+    if (result.error && !result.models.length) throw result.error;
+    return result.models;
+  }
+  async loadResult(key, fetcher, signal) {
     const hit = this.entries.get(key);
     if (hit && this.now() - hit.at < this.ttlMs)
-      return hit.models;
+      return hit.result;
     if (this.inflight.has(key))
       return this.inflight.get(key);
     const p = (async () => {
+      let result;
       try {
-        const fetched = await fetcher(signal);
-        const models = Array.isArray(fetched) ? fetched : [];
-        // 两源都失败时 fetcher 可能返回空数组，不要用空结果覆盖已有可用缓存。
-        if (models.length > 0 || !hit)
-          this.entries.set(key, { at: this.now(), models });
-        return models.length > 0 ? models : (hit?.models ?? models);
+        result = await fetcher(signal);
       } catch (error) {
-        if (hit)
-          return hit.models;
-        throw error;
-      } finally {
-        this.inflight.delete(key);
+        result = { error, appStatus: catalogFailure(error), routingStatus: "skipped" };
       }
-    })();
+      const models = Array.isArray(result?.models) ? result.models : [];
+      if (result?.complete === true && models.length) {
+        this.entries.set(key, { at: this.now(), result });
+        return result;
+      }
+      // 陈旧条目只补缺，不续期。下次调用仍会重试两个来源。
+      const freshIds = new Set(models.map(model => model.id));
+      const staleModels = (hit?.result.models ?? []).filter(model => !freshIds.has(model.id));
+      return { ...result, models: [...staleModels, ...models], freshModels: models, staleModels, complete: false };
+    })().finally(() => {
+      if (this.inflight.get(key) === p) this.inflight.delete(key);
+    });
     this.inflight.set(key, p);
     return p;
   }

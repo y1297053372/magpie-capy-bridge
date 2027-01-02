@@ -1,19 +1,20 @@
 import { buildPrompt } from "../domain/chat.mjs";
-import { CapyError, toolHistoryMismatch, unconfirmedToolResult } from "../domain/errors.mjs";
+import { CapyError, localRecoveryConflict, toolHistoryMismatch, unconfirmedToolResult } from "../domain/errors.mjs";
 import { threadUnavailable } from "./thread-state.mjs";
 import { targetKeyOf, toolChoiceRequiresCall } from "./thread-ops.mjs";
 import {
   conversationKeyOf, derivedHistory, findPrefixMismatch, hasConversationId,
   hashDigests, messageDigestsOf, replyDigest, shiftedHistoryOffset,
 } from "./conversation.mjs";
-import { executorHash, ownsBatch } from "./response-lineage.mjs";
+import { executorHash, matchesHead, ownsBatch, responseRecord, sameExecutor } from "./response-lineage.mjs";
 import { declaredHistory } from "./turn-history.mjs";
-import { verifiedPoints } from "./history-digest.mjs";
-import { classifyMessage, isPassiveUser, isToolImageEcho, promptMessages } from "./turn-projection.mjs";
+import { verifiedPoints, withToolChoice } from "./history-digest.mjs";
+import { classifyMessage, isPassiveUser, isUserPrompt, promptMessages } from "./turn-projection.mjs";
 import { resolveCompactionSwitchMode } from "./compaction-detect.mjs";
 import {
   canResumeCancelledOffer, canResumeOffer, classifyLateToolReturn, hasCancelledOffer, interruptedInput,
-  latestToolReturn, recoverStaleHeldTool,
+  hostRestartInput, latestToolReturn, recoverStaleHeldTool, hasCompleteToolHistory, stripHeldToolBatch,
+  isHistoryImageEcho, matchesHeldCheckpoint,
   recoveryInput, recoveryQuestions, repeatedToolReturn,
   verifyRecoveryRoot, verifyToolReturn,
 } from "./tool-recovery.mjs";
@@ -21,6 +22,7 @@ import { hasPassiveOnlyTail, isContextOnly, decideTurn, hasInterruptedTurn, need
 import { HISTORY_RECOVERY_INSTRUCTION } from "./turn-prompt.mjs";
 import { inspectSidechat, matchesBranchTarget } from "./sidechat-fork.mjs";
 import { checkReturnWithQuestion, selectIsolatedBranch } from "./branch-isolation.mjs";
+import { isModelSwitchNotice } from "../adapters/compat/client-messages.mjs";
 
 const PROBE_TIMEOUT_MS = 6000;
 
@@ -39,29 +41,115 @@ function requireReuse({ options, realtimeAvailable, reuse }) {
 
 function historyBlockError(candidate, reason) {
   if (reason === "compaction_tail")
-    return new CapyError("invalid_request", "压缩后的历史缺少本轮问题或工具调用与结果无法配对，已保留原会话。请核对后重试");
+    return localRecoveryConflict("压缩后的历史缺少本轮问题或工具调用与结果无法配对，已保留原会话。请核对后重试");
   if (reason === "snapshot_only" || reason === "memory_no_question")
     return new CapyError("invalid_request", "仅收到上下文快照，请携带本轮用户问题重试");
   if (reason === "tail_limit" || reason === "memory_limit" || reason === "memory_tail")
-    return new CapyError("invalid_request", "无法确定历史变化后的最新用户回合，请核对问题或使用独立会话");
+    return localRecoveryConflict("无法确定历史变化后的最新用户回合，请核对问题或使用独立会话");
   if (reason === "memory_root")
-    return new CapyError("invalid_request", "无法确认原会话的工作目录，请回到原目录后再继续。");
+    return localRecoveryConflict("无法确认原会话的工作目录，请回到原目录后再继续。");
   if (reason === "memory_missing" || reason === "memory_prefix" || reason === "memory_reply" || reason === "memory_unavailable") {
     const detail = { memory_missing: "缺少原记忆快照的核对记录", memory_prefix: "无法核对记忆更新前的历史",
       memory_reply: "无法核对上次答复", memory_unavailable: "原会话仍有未确认的操作" }[reason];
-    return new CapyError("invalid_request", detail + "，已保留原会话。请核对最近答复和工具执行状态，或在新对话中引用原会话。");
+    return localRecoveryConflict(detail + "，已保留原会话。请核对最近答复和工具执行状态，或在新对话中引用原会话。");
   }
   if (reason === "already_attempted")
-    return new CapyError("invalid_request", "已尝试发送恢复问题，尚未确认答复。请先核对原会话和已执行的操作，避免重复提交。", { hint: "" });
+    return localRecoveryConflict("已尝试发送恢复问题，尚未确认答复。请先核对原会话和已执行的操作，避免重复提交。");
   if (reason === "claim_failed")
-    return new CapyError("invalid_request", "未能保存恢复记录，本次未发送。请核对原会话的最新状态和本地存储。", { hint: "" });
+    return localRecoveryConflict("未能保存恢复记录，本次未发送。请核对原会话的最新状态和本地存储。");
   if (reason === "root_mismatch")
-    return new CapyError("invalid_request", "工作目录与上次交付工具时不一致，请回到原目录并核实工具执行状态。", { hint: "" });
+    return localRecoveryConflict("工作目录与上次交付工具时不一致，请回到原目录并核实工具执行状态。");
   if (reason === "no_question" && candidate.toolRecovery?.interrupted)
     return unconfirmedToolResult("上次工具已在本地结算，但未收到新的用户问题。");
   if (candidate.toolRecovery && !candidate.heldTool)
     return unconfirmedToolResult("无法核对中断前的完整历史和新增问题，请保留原历史并使用文字追问。");
-  return new CapyError("invalid_request", "无法核对回退前的答复或确认改写后的问题，已保留原会话。请恢复原历史并把修改补充到本轮，或另开会话并先核实之前的工具执行状态");
+  return localRecoveryConflict("无法核对回退前的答复或确认改写后的问题，已保留原会话。请恢复原历史并把修改补充到本轮，或另开会话并先核实之前的工具执行状态");
+}
+
+// 原有回退、重复输入、快照、压缩和工具拒绝各有自己的语义。仅处理答复或历史无法对齐的情形。
+const BRANCH_MISMATCHES = new Set([
+  "memory_reply", "memory_prefix", "history_mismatch", "rewind_mismatch", "no_rewind_points",
+]);
+
+function hasAnsweredHistory(messages, start, requireNotice) {
+  let question = false, notice = false;
+  for (let i = messages.length - 1; i >= start; i--) {
+    const m = messages[i];
+    if (m.role === "assistant" || m.role === "tool") {
+      if (!question || (requireNotice && !notice) || m.role !== "assistant" || m.name
+        || m.toolCalls?.length || m.toolCallId || !replyDigest(m)) return false;
+      return messages.slice(0, i).some(isUserPrompt);
+    }
+    if (isModelSwitchNotice(m)) {
+      if (i >= messages.length - 16) notice = true;
+    } else if (isUserPrompt(m, i, messages) && !isHistoryImageEcho(m, messages[i - 1])) question = true;
+  }
+  return false;
+}
+
+function toolHistoryItem(m, i, messages) {
+  return m.role === "tool" || m.toolCalls?.length || isHistoryImageEcho(m, messages[i - 1]);
+}
+
+function withoutToolHistory(messages) {
+  return messages.filter((m, i) => !toolHistoryItem(m, i, messages));
+}
+
+// 在规划、创建及绑定时重读原桥、目录和核对点。切换通知不提供执行者或交付证明。
+function freshSourceAvailable(ctx, candidate) {
+  const { run, bridgeClientRoot } = ctx;
+  const activity = activitySnapshot(ctx, candidate);
+  const root = hashDigests([bridgeClientRoot]);
+  if (candidate.dropped || candidate.recoveryRootHash || candidate.isolationScope
+    || activity.recoveryAttempt || hasLocalActivity(activity)
+    || (candidate.ownerHash && !sameExecutor(candidate, run.conversation))
+    || (candidate.sentHistory?.rootHash && candidate.sentHistory.rootHash !== root)
+    || (run.currentClientRoot && run.currentClientRoot() !== bridgeClientRoot)) return false;
+  const point = candidate.toolRecovery;
+  if (!candidate.heldTool)
+    return !point && !candidate.needsProbe && Boolean(candidate.sentHistory?.count && candidate.replyHash);
+  return activity.restarted && matchesHeldCheckpoint(candidate, root)
+    && (!point.batchId || (point.scope === "declared" && point.state === "offered" && ownsBatch(candidate)));
+}
+
+function freshBranchPlan(ctx, candidate, sameScope, plan) {
+  const { options, request, run, nativeReturn, incoming, reuse } = ctx;
+  if (nativeReturn || incoming || !sameScope || reuse.sidechat || !reuse.declaredScope || !reuse.history
+    || run.deltaInput || run.reuseEntry || request.previousResponseId) return;
+  const held = candidate.heldTool;
+  const matched = plan.action === "reuse" && held;
+  if (!matched && (plan.action !== "reject" || !(BRANCH_MISMATCHES.has(plan.reason)
+    || (held && plan.reason === "tool_history")))) return;
+  const blocked = () => {
+    // 已退出的宿主不能因隔离失败而退回普通续发或 missing 重建。
+    if (matched) throw unconfirmedToolResult("旧宿主交付的工具批次无法安全隔离，已保留原会话。请先核实工具执行状态。");
+  };
+  if (held && !options.conversations.isHostRestartedHeld?.(candidate)) {
+    // 保留同进程失联后纯用户增量的原状态探测。跨宿主或追加工具轨迹时不能覆盖原批次。
+    const registry = options.conversations;
+    if (!matched) return;
+    if (candidate.hostClosed || candidate.recoveryAttempt) return blocked();
+    if (!registry.persistedHeld?.has(candidate)) return;
+    const foreign = candidate.ownerPid && candidate.ownerPid !== registry.pid;
+    if (foreign || request.messages.slice(plan.start).some(m => m.role === "assistant" || m.role === "tool" || m.toolCalls?.length))
+      return blocked();
+    return;
+  }
+  const { messages } = request;
+  if (run.hasPreviousResponseId || (matched && !["matched", "system_shift"].includes(plan.kind))
+    || !hasAnsweredHistory(messages, matched ? plan.start : 0, !held)
+    || !freshSourceAvailable(ctx, candidate)) return blocked();
+  const cleaned = held ? stripHeldToolBatch(messages, candidate.toolRecovery, {
+    allowAbsent: messages.length > candidate.sentCount,
+  }) : hasCompleteToolHistory(messages) ? { messages, count: 0 } : null;
+  if (!cleaned) return blocked();
+  reuse.freshHistory = candidate.filteredToolHistory ? withoutToolHistory(cleaned.messages) : cleaned.messages;
+  options.logger?.event?.("history_resume_branch", {
+    mode: held ? "host_restart_held" : "model_switch",
+    reason: plan.reason ?? plan.kind ?? "",
+    messages: messages.length, sentCount: candidate.sentCount, stripped: cleaned.count,
+  });
+  return { action: "fork", kind: "fresh_branch", start: 0, probe: "none", missing: "reject", invalid: plan.invalid };
 }
 
 function inFlight(activity) {
@@ -72,18 +160,27 @@ function hasLocalActivity(activity) {
   return inFlight(activity) || activity.hasOffer || activity.hasContext || activity.hasSession;
 }
 
-// 只供当前同步核对使用。即使条目对象未变，任何一次等待也可能改变原桥和隧道状态。
-export function activitySnapshot(ctx, candidate) {
-  const { reuse, toolBridgeHub, offersByEntry, timeoutInterrupts, options } = ctx;
-  const { jamId, toolRecovery: point } = candidate;
-  const activity = {
-    heldTool: Boolean(candidate.heldTool),
-    hasPending: Boolean(reuse.hasPending(jamId)),
-    hasReservation: Boolean(reuse.hasReservation(jamId)),
+function localBridgeActivity(ctx, candidate) {
+  const { reuse, toolBridgeHub = ctx.options?.toolBridge, offersByEntry, timeoutInterrupts } = ctx;
+  const { jamId } = candidate;
+  return {
+    hasPending: Boolean(reuse ? reuse.hasPending(jamId)
+      : toolBridgeHub?.hasPending?.(jamId) || toolBridgeHub?.pendingFor?.(jamId)?.length),
+    hasReservation: Boolean(reuse ? reuse.hasReservation(jamId) : toolBridgeHub?.invocations?.hasPendingForJam?.(jamId)),
     timeoutInterrupting: Boolean(timeoutInterrupts?.has(jamId)),
     hasOffer: Boolean(offersByEntry?.has(candidate)),
     hasContext: Boolean(toolBridgeHub?.contextOf?.(jamId)),
     hasSession: Boolean(toolBridgeHub?.sessionOf?.(jamId)),
+  };
+}
+
+// 只供当前同步核对使用。即使条目对象未变，任何一次等待也可能改变原桥和隧道状态。
+export function activitySnapshot(ctx, candidate) {
+  const { options } = ctx;
+  const point = candidate.toolRecovery;
+  const activity = {
+    heldTool: Boolean(candidate.heldTool),
+    ...localBridgeActivity(ctx, candidate),
     recoveryAttempt: Boolean(candidate.recoveryAttempt),
     interrupted: Boolean(point?.interrupted),
     timedOut: Boolean(point?.timedOut),
@@ -114,13 +211,21 @@ function createReuseChecks(ctx) {
     if (key && options.conversations?.matchesDisk?.(account, key, reuse.declaredScope, allowRefresh ? active : null) === false)
       throw new CapyError("invalid_request", "此实例的会话记录与本机快照不一致，已停止投递。请核对最新答复或另开会话");
   };
-  const available = other => {
+  const availableFor = (plan, candidate) => other => {
     const activity = activitySnapshot(ctx, other);
+    // 子分支仍记录原始前缀。后续切换不得把父分支曾剥离的工具轨迹重新带回。
+    if (reuse.freshHistory && other !== candidate && activity.heldTool
+      && stripHeldToolBatch(reuse.freshHistory, other.toolRecovery, { allowAbsent: true })?.count !== 0) return false;
+    if (plan?.kind === "fresh_branch" && !activity.heldTool && !inFlight(activity)
+      && !activity.hasContext && !activity.hasSession
+      && reuse.history?.isDistinctOpening?.(other,
+        findPrefixMismatch(request.messages, other.msgDigests, other.sentCount, inputDigests()))) return true;
     return !activity.recoveryAttempt && !activity.interrupted && !activity.timedOut
       && (activity.heldTool ? activity.restarted : !inFlight(activity));
   };
   const canFork = (candidate, plan = reuse.rewind) => Boolean(plan && declaredKey() === reuse.key
-    && options.conversations.canFork(candidate, plan.point, plan.question, run.responseId, available));
+    && (!reuse.freshHistory || freshSourceAvailable(ctx, candidate))
+    && options.conversations.canFork(candidate, plan.point, plan.question, run.responseId, availableFor(plan, candidate)));
   const assertCurrent = (candidate) => {
     if (run.signal?.aborted)
       throw new DOMException("Aborted", "AbortError");
@@ -165,8 +270,33 @@ function createReuseChecks(ctx) {
     });
     throw toolHistoryMismatch();
   };
+  const checkRestart = candidate => {
+    const restart = reuse.hostRestart;
+    const point = candidate.toolRecovery;
+    if (!reuse.acquired?.isCurrent?.() || reuse.acquired.entry !== candidate || !candidate.heldTool
+      || candidate.recoveryAttempt !== restart.claim || !ownsBatch(candidate) || point !== reuse.closedBatch
+      || point.state !== "offered" || point.invalid || point.timedOut || point.interrupted
+      || (!restart.claim && !options.conversations.isHostRestartedHeld(candidate))
+      || !matchesBranchTarget(ctx, candidate) || !sameExecutor(candidate, run.conversation)
+      || point.rootHash !== hashDigests([bridgeClientRoot])
+      || (run.currentClientRoot && run.currentClientRoot() !== bridgeClientRoot)
+      || hasLocalActivity(activitySnapshot(ctx, candidate))
+      || [...restart.ids].some(id => toolBridgeHub.findByCallId?.(id))
+      || options.conversations.matchesDisk(account, reuse.key, reuse.declaredScope, null) === false)
+      throw unconfirmedToolResult();
+    return true;
+  };
   const checkRecoverySource = (candidate) => {
     assertCurrent(candidate);
+    if (reuse.hostRestart) {
+      checkRestart(candidate);
+      const { ids, stamp, receipt, deviceId } = reuse.hostRestart;
+      const currentDevice = options.device.peek?.(session)?.id || reuse.deviceId || deviceId;
+      if ((deviceId && currentDevice !== deviceId) || (reuse.deviceId && currentDevice !== reuse.deviceId)
+        || toolBridgeHub.invocations.inspectDelivery(candidate, ids, receipt, currentDevice)?.stamp !== stamp)
+        throw unconfirmedToolResult();
+      return;
+    }
     checkDisk();
     const activity = activitySnapshot(ctx, candidate);
     if (inFlight(activity) || activity.hasSession) throw threadUnavailable("pending");
@@ -181,6 +311,16 @@ function createReuseChecks(ctx) {
           hub: toolBridgeHub, offersByEntry, clientRoot: bridgeClientRoot, claim: late.claim,
         })) throw unconfirmedToolResult();
     } else if (activity.hasContext) throw threadUnavailable("pending");
+  };
+  const consumeRestart = candidate => {
+    checkRecoverySource(candidate);
+    const restart = reuse.hostRestart;
+    if (restart.state !== "host_restart_pending" || restart.receipt
+      || hashDigests(messageDigestsOf(request.messages)) !== restart.inputHash) throw unconfirmedToolResult();
+    restart.receipt = toolBridgeHub.invocations.consumeDelivery(candidate, restart.ids, restart.stamp,
+      () => checkRestart(candidate));
+    if (!restart.receipt) throw unconfirmedToolResult();
+    restart.state = "completed";
   };
   const checkInterruptedSource = candidate => {
     checkRecoverySource(candidate);
@@ -209,9 +349,10 @@ function createReuseChecks(ctx) {
       throw new CapyError("invalid_request", "等待期间会话分支已变化，请核对最近答复后再继续");
     const activity = activitySnapshot(ctx, candidate);
     if (activity.heldTool || candidate.toolRecovery || candidate.needsProbe || activity.recoveryAttempt
-      || activity.hasPending || activity.hasReservation)
+      || inFlight(activity) || activity.hasSession)
       throw threadUnavailable("pending");
     const prior = candidate.sentHistory;
+    if (prior.toolChoiceHash !== inputDigests().toolChoiceHash) historyBlocked(candidate, "tool_history");
     const sameRoot = prior.rootHash !== undefined ? prior.rootHash === hashDigests([bridgeClientRoot])
       : !bridgeClientRoot || run.verifiedRoot?.(request.messages.slice(0, reuse.memoryTurn.echo)) === bridgeClientRoot;
     if (!sameRoot || (run.currentClientRoot && run.currentClientRoot() !== bridgeClientRoot))
@@ -231,7 +372,7 @@ function createReuseChecks(ctx) {
   };
   return {
     declaredKey, checkDisk, canFork, active, restarted, assertCurrent, acquireReplacement, historyBlocked, rejectRecovery,
-    checkRecoverySource, checkInterruptedSource, checkSwitchSource, checkMemorySource,
+    checkRecoverySource, consumeRestart, checkInterruptedSource, checkSwitchSource, checkMemorySource,
     canResume, recheckRecovery, deviceOffline,
   };
 }
@@ -318,6 +459,8 @@ function matchReturn(ctx, candidate) {
   const { acquired, hadReuseEntry, checks: { canResume, historyBlocked } } = reuse;
   if (candidate.recoveryRootHash && nativeReturn && !candidate.heldTool) throw unconfirmedToolResult();
   if (!candidate.heldTool && !nativeReturn) {
+    if (candidate.filteredToolHistory && reuse.deltaMessages.some(m => m.role === "tool" || m.toolCalls?.length))
+      throw unconfirmedToolResult();
     // 失败占位可能让 latestToolReturn 看不到旧结果。不能将增量中的工具批次拼成普通追问。
     if (toolBridgeHub && realtimeClient && options.nativeBridgePrimary !== false
       && (candidate.needsProbe || candidate.recoveryRootHash) && reuse.deltaMessages.some(m => m.role === "tool"))
@@ -365,7 +508,7 @@ function checkReplyEcho(ctx, candidate, messages) {
     if (classifyMessage(m) !== "core") continue;
     if (m.role !== "assistant" || m.toolCalls?.length) break;
     if (seen || replyDigest(m) !== candidate.replyHash)
-      throw new CapyError("invalid_request", "上轮助手答复已被改写，无法继续原线程。请去掉引用并重发完整历史。");
+      throw localRecoveryConflict("上轮助手答复已被改写，无法继续原线程。请去掉引用并重发完整历史。");
     seen = true;
   }
 }
@@ -447,6 +590,7 @@ async function reusePrevious(ctx, candidate) {
       return;
     }
     if (state === "missing") {
+      if (candidate.filteredToolHistory) throw missingRecoveryThread();
       if (key) options.conversations?.dropIfCurrent(key, candidate);
       else candidate.dropped = true;
       release();
@@ -461,7 +605,36 @@ async function reusePrevious(ctx, candidate) {
   reuse.reused = true;
 }
 
-function selectConversation(ctx) {
+// 只读定位到同一批完整回声才允许等前代退出。活桥、超时和取消仍走各自的核对顺序。
+// 网关可能在选支之前就需要查找新落盘的 previous_response_id。
+export async function refreshReturnSnapshot(ctx, {
+  account, session, request, run, incoming, modelId, scope, derived, targetKey, inputDigests,
+}) {
+  const { options } = ctx;
+  const hub = options.toolBridge;
+  const registry = options.conversations;
+  const responseId = request.previousResponseId;
+  if (!registry?.refreshForReturn || !hub?.invocations?.ledger || options.nativeBridgePrimary === false
+    || !options.realtime || options.reuseEnabled === false || (!scope && !responseId)
+    || !incoming?.calls.length || incoming.historyOnly || incoming.calls.length !== incoming.results.length
+    || incoming.results.some(m => hub.findByCallId?.(m.toolCallId))) return;
+  const active = entry => hasLocalActivity(localBridgeActivity(ctx, entry));
+  const result = await registry.refreshForReturn(account, {
+    scope, derived, responseId, batchHash: hashDigests([...incoming.calls].sort()), signal: run.signal, active,
+    verify(entry, ref) {
+      if (!entry.useHeadless || entry.orgId !== session.orgId || entry.modelId !== modelId
+        || !sameExecutor(entry, run.conversation) || (!responseId && entry.targetKey !== targetKey)) return false;
+      if (responseId && !matchesHead(responseRecord(entry, ref.lastUsed, ref.node ?? {}), entry, responseId, run.conversation))
+        return false;
+      const digests = inputDigests?.() ?? withToolChoice(messageDigestsOf(request.messages), request.toolChoice);
+      const input = hostRestartInput(entry, incoming, request.messages, digests, run.clientWorkDir?.trim() ?? "");
+      return Boolean(input && hub.invocations.inspectDelivery(entry, input.ids));
+    },
+  });
+  if (result) options.logger?.event?.("host_restart_snapshot", { result, count: incoming.calls.length });
+}
+
+async function selectConversation(ctx) {
   const { options, session, run, request, account, modelId, incoming, nativeReturn,
     toolBridge, toolBridgeHub, bridgeClientRoot, reuse } = ctx;
   const { targetKey, toolBridgeActive, hasPending, inputDigests, checks: { declaredKey } } = reuse;
@@ -486,6 +659,9 @@ function selectConversation(ctx) {
     allowShort: (toolBridgeActive && toolBridge) || Boolean(resultJam),
     clientWorkDir: bridgeClientRoot || (resultJam && toolBridgeHub.contextOf?.(resultJam)?.clientRoot),
   });
+  if (nativeReturn && !resultJam && !reuse.sidechat)
+    await refreshReturnSnapshot(ctx, { account, session, request, run, incoming, modelId,
+      scope: key, derived: weak, targetKey, inputDigests });
   const branch = selectIsolatedBranch(ctx, key, weak);
   if (branch) {
     reuse.sidechat = branch;
@@ -514,7 +690,8 @@ function selectConversation(ctx) {
   return branch?.opening ? undefined : resultJam;
 }
 
-function compactionPrompt({ options, request, promptInstruction }) {
+function compactionPrompt({ options, request, promptInstruction }, candidate) {
+  if (candidate.filteredToolHistory && request.messages.some(toolHistoryItem)) throw unconfirmedToolResult();
   return buildPrompt(promptMessages(request.messages, Boolean(options.toolBridge), { includeUpdates: true }), {
     toolInstruction: promptInstruction, allowTruncation: false, nonce: options.ids.uuid(),
   });
@@ -535,10 +712,10 @@ function claimCompaction(ctx, candidate, sameScope) {
     };
     const claim = options.compactionBridge.claimSwitch(input);
     if (!claim && options.compactionBridge.wasAttempted?.(input))
-      throw new CapyError("invalid_request", "已尝试发送此压缩回合，请核对上次答复和工具状态，避免重复提交。", { hint: "" });
+      throw localRecoveryConflict("已尝试发送此压缩回合，请核对上次答复和工具状态，避免重复提交。");
     if (claim) {
       compaction.claim = claim;
-      reuse.shortPrompt = compactionPrompt(ctx);
+      reuse.shortPrompt = compactionPrompt(ctx, candidate);
       if (reuse.shortPrompt === null) {
         compaction.claim = undefined;
         claim.release();
@@ -555,6 +732,7 @@ function planConversation(ctx, candidate, sameScope) {
   const compactionSwitchMode = resolveCompactionSwitchMode(options.compactionSwitchMode);
   const plan = decideTurn(candidate, {
     messages: request.messages, digests: inputDigests(), history, derived, sameScope, compactionSwitchMode,
+    isolated: Boolean(reuse.sidechat && !reuse.sidechat.opening && reuse.sidechat.key === candidate.key),
     restarted: Boolean(history && !nativeReturn && reuse.checks.restarted(candidate)),
     deltaInput: run.deltaInput && !reuse.sidechat, toolReturn: nativeReturn ? incoming : null, now: options.clock.now(),
   });
@@ -582,6 +760,8 @@ function planConversation(ctx, candidate, sameScope) {
     });
     if (hasPending(candidate.jamId)) throw threadUnavailable("pending");
   }
+  const branch = freshBranchPlan(ctx, candidate, sameScope, plan);
+  if (branch) return branch;
   if (plan.action === "reject") {
     switch (plan.reason) {
       case "derived_changed": throw new CapyError("upstream_unavailable", "等待期间会话历史或挂起工具已变化，请核对后重试");
@@ -602,6 +782,9 @@ function planConversation(ctx, candidate, sameScope) {
     if (hasCompactionToolReturn(ctx)) throw unconfirmedToolResult();
     return { ...plan, mode: compactionSwitchMode };
   }
+  if (plan.action === "reuse" && !nativeReturn && !run.deltaInput && history && !candidate.heldTool
+    && candidate.sentHistory?.rootHash && candidate.sentHistory.rootHash !== hashDigests([ctx.bridgeClientRoot]))
+    historyBlocked(candidate, "memory_root");
   return plan;
 }
 
@@ -620,6 +803,7 @@ function releaseForRebuild({ release, reuse, request }) {
 
 function dropForRebuild(ctx, candidate, plan, deltaConversation) {
   const { options, reuse } = ctx;
+  if (candidate.filteredToolHistory) throw missingRecoveryThread();
   if (plan.missing === "reject") throw threadUnavailable("missing");
   if (plan.missing === "recovery_missing") throw missingRecoveryThread();
   if (plan.missing === "tool_history") throw toolHistoryMismatch();
@@ -653,7 +837,12 @@ async function recoverTools(ctx, candidate, plan, { allowHostRestart = false } =
   const input = recoveryInput(candidate, latestToolReturn(request.messages, candidate), request.messages, inputDigests(),
     bridgeClientRoot, run.verifiedRoot, reject, { allowHostRestart: hostRestart });
   checkRecoverySource(candidate);
-  const prompt = buildPrompt(promptMessages(input.history), {
+  const history = candidate.filteredToolHistory ? withoutToolHistory(input.history) : input.history;
+  if (candidate.filteredToolHistory) {
+    for (const index of input.selected)
+      if (isHistoryImageEcho(request.messages[index], request.messages[index - 1])) input.selected.delete(index);
+  }
+  const prompt = buildPrompt(promptMessages(history), {
     toolInstruction: [responseDirective, cwdNote, HISTORY_RECOVERY_INSTRUCTION].filter(Boolean).join("\n"),
     nonce: options.ids.uuid(), allowTruncation: false,
   });
@@ -680,6 +869,44 @@ async function recoverClosedBatch(ctx, candidate, sameScope, prepareDevice) {
   if (!candidate.heldTool) return false;
   const point = candidate.toolRecovery;
   const activity = activitySnapshot(ctx, candidate);
+  const invocations = ctx.toolBridgeHub?.invocations;
+  if (nativeReturn && point?.batchId && invocations?.ledger && options.conversations.isHostRestartedHeld?.(candidate)) {
+    if (!activity.restarted || !sameScope || reuse.sidechat || !reuse.useHeadless || !candidate.useHeadless
+      || !ctx.realtimeAvailable || run.files?.length || toolChoiceRequiresCall(request.toolChoice)
+      || !sameExecutor(candidate, run.conversation) || (run.responseId && options.conversations.responses.has(run.responseId)))
+      throw unconfirmedToolResult();
+    const input = hostRestartInput(candidate, incoming, request.messages, reuse.inputDigests(), bridgeClientRoot);
+    if (!input) throw unconfirmedToolResult();
+    const cached = options.device.peek?.(ctx.session);
+    let deviceId = cached?.id || candidate.target?.deviceId || "";
+    const manifest = invocations.inspectDelivery(candidate, input.ids, undefined, deviceId);
+    // 无设备作用域也无目录的旧式直连只能隔离新问题，不能确认裸回填。
+    if (!manifest || (!input.indexes.size && !manifest.scoped && !bridgeClientRoot)) throw unconfirmedToolResult();
+    // 冷宿主没有已连接的设备时只读已有设备编号。恢复不能触发配对或重新连接旧设备。
+    if (manifest.scoped && !deviceId && options.device.storedId) {
+      deviceId = await options.device.storedId(ctx.session);
+      if (!deviceId) throw unconfirmedToolResult();
+    }
+    reuse.closedBatch = point;
+    reuse.hostRestart = { state: "host_restart_pending", ids: input.ids, stamp: manifest.stamp,
+      inputHash: hashDigests(reuse.inputDigests()), deviceId };
+    reuse.checks.checkRecoverySource(candidate);
+    run.recoveryTextOnly = true;
+    if (input.indexes.size) {
+      // 无隧道作用域的兼容调用方仍由原来的准备函数选择文字线程目标。
+      if (manifest.scoped && !deviceId) throw unconfirmedToolResult();
+      const prepareTarget = deviceId ? () => {
+        reuse.device = cached?.id ? cached : { id: deviceId };
+        reuse.deviceId = deviceId;
+        reuse.projectId = candidate.target?.projectId;
+        reuse.workspace = candidate.target?.workspace;
+      } : prepareDevice;
+      await recoverQuestion(ctx, candidate, input.indexes, prepareTarget, "宿主已重载，上次工具结果未转发。");
+    } else {
+      reuse.localConfirmation = true;
+    }
+    return true;
+  }
   // 客户端引用和会话增量不能因重载实例没有本机待办而抢占交付。
   // 内部按条目恢复声明会话仍可持锁探测 busy，并在无待办和预留时自愈。
   const clientDelta = request.previousResponseId || (run.deltaInput && run.conversation?.conversationId);
@@ -778,14 +1005,41 @@ function prepareReuseInput(ctx, candidate, plan, sameScope) {
     if (activity.hasReservation || activity.timeoutInterrupting)
       throw threadUnavailable("pending");
     if (!reuse.checks.canFork(candidate, plan))
-      historyBlocked(candidate, "branch_unavailable", plan.invalid.mismatch);
-    // 死桥上的历史调用仅用于核对配对，不把调用参数或旧结果交给新线程。
-    const history = candidate.heldTool ? request.messages.filter(m => m.role !== "tool" && !m.toolCalls?.length && !isToolImageEcho(m))
-      : request.messages;
-    const prompt = buildPrompt(promptMessages(history, Boolean(options.toolBridge)), { toolInstruction: promptInstruction, nonce: options.ids.uuid(), allowTruncation: false });
+      historyBlocked(candidate, "branch_unavailable", plan.invalid?.mismatch);
+    // 核验后的续聊已有独立的投递视图，其余受保护分支仍剥离全部工具轨迹。
+    const protect = candidate.heldTool || candidate.filteredToolHistory;
+    const history = reuse.freshHistory ?? (protect ? withoutToolHistory(request.messages) : request.messages);
+    const visible = promptMessages(history, Boolean(options.toolBridge));
+    // 普通首问分支也叫 fresh_branch。只有 freshBranchPlan 核验过的续聊可收缩历史。
+    const resume = plan.kind === "fresh_branch" && Boolean(reuse.freshHistory);
+    let keptUsers;
+    const prompt = buildPrompt(visible, {
+      toolInstruction: promptInstruction, nonce: options.ids.uuid(),
+      allowTruncation: resume, priorityUserIndex: resume ? visible.findLastIndex(isUserPrompt) : undefined,
+      onTruncate: indexes => { keptUsers = indexes; },
+    });
+    if (protect || keptUsers) {
+      if (run.files?.length || run.fileEntries?.some(e => e?.file && (!Number.isSafeInteger(e.messageIndex)
+        || e.messageIndex < 0 || e.messageIndex >= request.messages.length))) {
+        if (protect) throw unconfirmedToolResult();
+        throw new CapyError("invalid_request", "无法核对附件所属的消息，请携带原始附件和本轮问题重试");
+      }
+      // 剥离和投影都保序。按出现次序映回原下标，同一消息对象可在历史中出现多次。
+      const view = keptUsers ? visible : history;
+      let index = 0;
+      reuse.branchIndexes = new Set();
+      request.messages.forEach((m, i) => {
+        if (m !== view[index] || (protect && isHistoryImageEcho(m, request.messages[i - 1]))) return;
+        if (m.role === "user" && (!keptUsers || keptUsers.has(index))) reuse.branchIndexes.add(i);
+        index++;
+      });
+    }
     if (prompt === null)
-      throw new CapyError("invalid_request", "回退后的完整历史过长，已保留原会话。请另开会话并补充必要背景");
-    reuse.rewind = { ...plan, prompt };
+      throw new CapyError("invalid_request", "此分支需要完整历史，提示词过长，已保留原会话。请另开会话并补充必要背景");
+    reuse.rewind = {
+      ...plan, prompt, ...keptUsers ? { truncated: true } : {},
+      ...history.length !== request.messages.length ? { filteredToolHistory: true } : {},
+    };
   } else if (plan.kind === "memory_shift") {
     if (run.files?.length || run.fileEntries?.some(e => e?.file && (!Number.isSafeInteger(e.messageIndex)
         || e.messageIndex < 0 || e.messageIndex >= request.messages.length)))
@@ -809,7 +1063,7 @@ async function applyConversationPlan(ctx, candidate, plan, sameScope, prepareDev
     const automatic = plan.action === "compact_switch";
     if (automatic) {
       checkSwitchSource(candidate);
-      reuse.shortPrompt = compactionPrompt(ctx);
+      reuse.shortPrompt = compactionPrompt(ctx, candidate);
       if (reuse.shortPrompt === null)
         throw new CapyError("invalid_request", "压缩后的完整历史过长，无法无损切换线程，已保留原会话。请进一步压缩后重试");
     }
@@ -890,7 +1144,7 @@ async function reuseConversation(ctx) {
   if (!nativeReturn) await prepareDevice();
   reuse.projectId = target?.projectId;
   reuse.workspace = target?.workspace;
-  const resultJam = reuse.reuseAllowed ? selectConversation(ctx) : undefined;
+  const resultJam = reuse.reuseAllowed ? await selectConversation(ctx) : undefined;
   const { key, declaredScope } = reuse;
   if (key) {
     const acquired = await acquire(key);
@@ -935,7 +1189,13 @@ export async function prepareTurnReuse({
   realtimeClient = options.realtime, realtimeAvailable, requestNo, toolBridgeHub = options.toolBridge,
   toolBridge, bridgeClientRoot, promptInstruction, responseDirective, cwdNote,
 }) {
-  const hasPending = (jamId) => Boolean(toolBridgeHub?.hasPending?.(jamId) || toolBridgeHub?.pendingFor?.(jamId)?.length);
+  const hasPending = jamId => {
+    // 选路也会查询其他分支。只结算已取得租约的当前 jam，父桥和竞争者保持只读。
+    if (jamId && reuse.acquired?.entry?.jamId === jamId && !reuse.acquired.busy && reuse.acquired.isCurrent?.() === true
+      && !options.conversations?.persistedHeld?.has(reuse.acquired.entry))
+      toolBridgeHub?.sweepAbandoned?.(jamId);
+    return Boolean(toolBridgeHub?.hasPending?.(jamId) || toolBridgeHub?.pendingFor?.(jamId)?.length);
+  };
   // 设备请求可能已在隧道登记，但尚未进入工具桥队列。
   const hasReservation = jamId => toolBridgeHub?.invocations?.hasPendingForJam?.(jamId);
   const sidechat = inspectSidechat(request.messages);
@@ -946,11 +1206,11 @@ export async function prepareTurnReuse({
   const nativeReturn = incoming && options.nativeBridgePrimary !== false;
   if (nativeReturn && !incoming.userTail && !realtimeAvailable)
     throw new CapyError("upstream_unavailable", "Capy 实时通道暂时不可用，请稍后重试");
-  let digests = compaction?.digests;
+  let digests;
   const reuse = {
     hasPending, hasReservation, sidechat,
     ownerHash: !request.previousResponseId && !run.conversation && run.reuseEntry?.ownerHash || executorHash(run.conversation),
-    inputDigests: () => (digests ??= messageDigestsOf(request.messages)),
+    inputDigests: () => (digests ??= withToolChoice(compaction?.digests ?? messageDigestsOf(request.messages), request.toolChoice)),
     toolBridgeActive: Boolean(toolBridgeHub && realtimeAvailable && Array.isArray(request.tools)),
     reuseAllowed: Boolean(options.conversations && options.reuseEnabled !== false && realtimeAvailable),
     hadReuseEntry: Boolean(run.reuseEntry),
@@ -979,6 +1239,7 @@ export async function prepareTurnReuse({
   if (timedOutRecovery) reuse.checks.recheckRecovery(entry);
   const switchClaim = compaction?.claim;
   const historyComplete = !reuse.sidechat && !switchClaim && !reuse.autoCompactionSwitch && !historyRecovery && !incremental
+    && !reuse.rewind?.truncated && !reuse.rewind?.filteredToolHistory && !entry?.filteredToolHistory
     && !(reuse.rewind && entry.heldTool && request.messages.some(m => m.role === "tool"))
     && !run.uploadFiles && !run.fileEntries?.length && !run.files?.length
     && (!reused || (entry.rotationHistoryComplete === true && matchedPrefix

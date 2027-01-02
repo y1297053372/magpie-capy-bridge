@@ -1,11 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { join, resolve } from "node:path";
+import { claudeRead, openCodeRead } from "./fixtures/multimodal-read.mjs";
 import { ToolBridgeHub } from "../src/capy/application/tool-bridge.mjs";
 import {
   PROXY_TOOL_NAME, buildClientCall, buildProxyCall, clientReadRefusal, forcedToolName,
   isBridgeableHandler, isExtraClientTool, matchClientTool, matchImageTool, mcpToolsOf,
-  nativeToolCode, parseClientTools, redirectWorktreePathInCommand, remoteAttachmentReason,
+  nativeToolCode, parseClientTools, readMediaDeclaration, redirectWorktreePathInCommand, remoteAttachmentReason,
   rewriteCapyTools, rewritePatchPaths, stripCapyCoAuthorGuard, summarizeShellCommand,
 } from "../src/capy/application/tool-mapping.mjs";
 import {
@@ -100,6 +101,134 @@ test("图片工具要求兼容的路径参数，文本工具不能读图片", ()
   assert.deepEqual(callArgs(buildClientCall("read", params, image, { root, kind: "image" })), {
     file_path: join(root, "fig.WEBP"),
   });
+});
+
+const [dshRead, dshReadImage] = parseClientTools([
+  {
+    ...tool("read", { file_path: { type: "string" }, offset: { type: "number" }, limit: { type: "number" } }, ["file_path"]),
+    description: "Read a UTF-8 text file and return line-numbered content.",
+  },
+  {
+    ...tool("read_image", { file_path: { type: "string" } }, ["file_path"]),
+    description: "Read a PNG/JPEG/WebP/GIF file and return the image itself. Large images are downscaled automatically; do not install image libraries or create thumbnails to inspect an image.",
+  },
+]);
+
+test("DSH headless 的 read 按文件类型选择专用图片工具或保留文本分页", () => {
+  const params = { file_path: "C:/x/blue.png" };
+  const options = { allowProbe: true };
+  const image = { tool: dshReadImage, kind: "image" };
+  assert.equal(readMediaDeclaration(dshReadImage), "media");
+  assert.equal(readMediaDeclaration(dshRead), "text");
+  for (const tools of [[dshRead, dshReadImage], [dshReadImage, dshRead]]) {
+    assert.deepEqual(matchImageTool(params, tools, options), image);
+    assert.deepEqual(matchClientTool("read", params, tools, options), image);
+    const text = { file_path: "notes.md", offset: 2, limit: 5 };
+    const match = matchClientTool("read", text, tools, options);
+    assert.deepEqual(match, { tool: dshRead, kind: "read" });
+    assert.deepEqual(callArgs(buildClientCall("read", text, match.tool, { root, kind: match.kind })),
+      { ...text, file_path: join(root, "notes.md") });
+  }
+  assert.equal(matchImageTool(params, [dshRead], options), null);
+  assert.equal(matchImageTool(params, [dshReadImage, { ...dshReadImage, name: "view_image" }], options), null);
+  assert.equal(matchImageTool({ file_path: "capy://files/blue.png" }, [dshRead, dshReadImage], options), null);
+});
+
+test("DSH 原生 read 直接交付 read_image，排队期间撤回后不改派文本 read", t => {
+  const hub = new ToolBridgeHub();
+  const jam = "dsh-image";
+  t.after(() => hub.unregister(jam));
+  hub.register(jam, { clientTools: [dshRead, dshReadImage], clientRoot: root });
+  const replies = [];
+  const hold = () => hub.hold(jam, {
+    handler: "read", params: { path: "blue.png", offset: 1, limit: 2 }, respond: value => replies.push(value.result),
+  });
+  const { callId } = hold();
+  const [call] = hub.callsForDelivery(jam, hub.flushHeld(jam));
+  assert.equal(call.name, "read_image");
+  assert.deepEqual(JSON.parse(call.arguments), { file_path: join(root, "blue.png") });
+  assert.equal(hub.findByCallId(callId).mediaProbe, false);
+  assert.equal(hub.settle(jam, callId, { images: [{ mediaType: "image/png", data: "QQ==" }] }), true);
+  assert.equal(replies[0].kind, "media");
+  assert.ok(hold().callId);
+  hub.register(jam, { clientTools: [dshRead], clientRoot: root });
+  assert.deepEqual(hub.callsForDelivery(jam, hub.flushHeld(jam)), []);
+  assert.match(replies[1].message, /声明/u);
+  assert.equal(hold().held, false);
+});
+
+for (const [client, target, field] of [["Claude Code", claudeRead, "file_path"], ["OpenCode", openCodeRead, "path"]]) {
+  test(client + " 多模态 read 按图片能力只映射路径，文本仍映射分页", () => {
+    const [reader] = parseClientTools([{ type: "function", function: target }]);
+    const params = { path: "sample.PNG", offset: 2, limit: 3 };
+    const image = { tool: reader, kind: "image" };
+    assert.deepEqual(matchImageTool(params, [reader]), image);
+    for (const handler of ["read", "file_read", "image_read"]) {
+      const match = matchClientTool(handler, params, [reader]);
+      assert.deepEqual(match, image);
+      assert.deepEqual(callArgs(buildClientCall(handler, params, match.tool, { kind: match.kind, root })),
+        { [field]: join(root, "sample.PNG") });
+    }
+    const text = { ...params, path: "sample.txt" };
+    assert.equal(matchImageTool(text, [reader]), null);
+    assert.equal(matchClientTool("read", text, [reader]).kind, "read");
+    assert.deepEqual(callArgs(buildClientCall("read", text, reader, { root })),
+      { [field]: join(root, "sample.txt"), offset: 2, limit: 3 });
+  });
+}
+
+test("通用读图需要肯定的能力声明，拒绝否定、转介、元数据与纯文本说明", () => {
+  const params = { path: "a.jpg" };
+  for (const description of [
+    "", "Read a file.", "Only reads text. Images must be attached.",
+    "Does not support reading images.", "Cannot read image files.", "Don't use this tool to read images.",
+    "Read images as text only.", "Reads image metadata.", "Reads image filenames and paths.",
+    "Reads image descriptions.", "读取图片文件名。", "Another tool can read images.",
+    "Use a separate viewer to read images.", "Read text files. For images use read_image.",
+    "Reads images. Image files are not supported.", "Supports text files, but not images.",
+    "不支持读取图片。", "仅支持文本，请用另一个工具读取图片。",
+  ]) {
+    const reader = { ...claudeRead, description };
+    assert.equal(matchImageTool(params, [reader]), null, description);
+    assert.equal(matchClientTool("read", params, [reader]), null, description);
+    assert.match(buildProxyCall(reader, { file_path: "a.jpg" }, {}, root).error, /图片工具/u, description);
+  }
+});
+
+test("通用读图仅匹配本机读取别名、可接收字符串路径且无其他必填项的声明", () => {
+  const params = { path: "a.gif" };
+  const reader = { ...tool("read_file", { path: { type: "string" } }), description: "可读取并展示图片。" };
+  assert.equal(matchImageTool(params, [reader])?.tool, reader);
+  for (const name of ["read_text_file", "upload", "mcp__demo__read", "repo.read", "delete_file", "execute", PROXY_TOOL_NAME])
+    assert.equal(matchImageTool(params, [{ ...reader, name }]), null, name);
+  for (const parameters of [
+    {}, { type: "object", properties: {} }, { ...reader.parameters, type: "array" },
+    { properties: { query: { type: "string" } } }, { properties: { path: { type: "array" } } },
+    { properties: { path: false } }, { ...reader.parameters, required: ["path", "mode"] },
+  ]) assert.equal(matchImageTool(params, [{ ...reader, parameters }]), null);
+});
+
+test("代理读图核对实际路径键并拒绝冲突路径，驼峰路径也拦截远端附件", () => {
+  const reader = { ...tool("readFile", { filePath: { type: "string" } }), description: "This tool can read image files." };
+  const build = args => buildProxyCall(reader, args, { clientRoot: root }, worktreeRoot);
+  const local = build({ filePath: "photo.png" });
+  assert.equal(local.image, true);
+  assert.deepEqual(callArgs(local), { filePath: join(root, "photo.png") });
+  assert.match(build({ filePath: "capy://files/photo.png" }).error, /远端附件/u);
+  assert.match(build({ path: "photo.png" }).error, /图片工具/u);
+  assert.match(build({ path: "text.txt", filePath: "photo.png" }).error, /图片工具/u);
+  assert.match(buildProxyCall({ ...reader, description: "" }, { filePath: "photo.png" }, {}, root).error, /图片工具/u);
+});
+
+test("读图优先专用工具和唯一图片签名，多个多模态 read 不按顺序猜测", () => {
+  const params = { file_path: "a.webp" };
+  const explicit = tool("read_image", { path: { type: "string" } });
+  const inferred = tool("preview", { image_path: { type: "string" } });
+  for (const readers of [[claudeRead, openCodeRead], [openCodeRead, claudeRead]]) {
+    assert.equal(matchImageTool(params, readers), null);
+    assert.equal(matchImageTool(params, [...readers, inferred])?.tool, inferred);
+    assert.equal(matchImageTool(params, [...readers, inferred, explicit])?.tool, explicit);
+  }
 });
 
 test("远端附件在本机读工具和代理路径改写前被拒绝", () => {

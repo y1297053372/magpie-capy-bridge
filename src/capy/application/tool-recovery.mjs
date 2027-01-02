@@ -1,6 +1,7 @@
-import { digest, validDigest } from "./history-digest.mjs";
+import { digest, historyProjectionOf, validDigest } from "./history-digest.mjs";
 import { ownsBatch } from "./response-lineage.mjs";
 import { textOfContent } from "../domain/chat.mjs";
+import { isModelSwitchNotice, isToolImageEchoText } from "../adapters/compat/client-messages.mjs";
 import { CapyError, unconfirmedToolResult } from "../domain/errors.mjs";
 import { hashDigests, memoryPrefix, replyDigest, shiftedHistoryOffset } from "./conversation.mjs";
 import {
@@ -56,6 +57,71 @@ export function latestToolReturn(messages, entry) {
     }
   }
   return { results: results.reverse(), calls, userTail, historyOnly, start, ...echoStart !== undefined ? { echoStart } : {} };
+}
+
+// 分支只读已完成的工具轮次。先按顺序核对整份历史，再判定旧批次，不能把畸形批次当成已撤回。
+function inspectToolHistory(messages) {
+  if (!Array.isArray(messages)) return;
+  const seen = new Set(), pending = new Set(), groups = [];
+  let group;
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    if (!m || (m.toolCalls != null && !Array.isArray(m.toolCalls))
+      || (m.toolCalls?.length && m.role !== "assistant") || (m.toolCallId != null && m.role !== "tool")) return;
+    if (m.role === "tool") {
+      if (m.content == null || isSyntheticToolResult(m) || !pending.delete(m.toolCallId)) return;
+      group = undefined;
+    } else if (m.role === "assistant" && m.toolCalls?.length) {
+      if (!group) {
+        if (pending.size) return;
+        groups.push(group = []);
+      }
+      for (const call of m.toolCalls) {
+        const id = call?.id;
+        if (typeof id !== "string" || !id || /\s/u.test(id) || seen.has(id)
+          || typeof call.name !== "string" || !call.name.trim() || typeof call.arguments !== "string") return;
+        seen.add(id);
+        pending.add(id);
+        group.push(id);
+      }
+    } else if (!isSystemRole(m.role) && !(m.role === "user" && isToolContext(m, messages[i - 1]))) {
+      if (pending.size || (m.role !== "assistant" && m.role !== "user")) return;
+    }
+  }
+  if (!pending.size) return { seen, groups };
+}
+
+export function hasCompleteToolHistory(messages) {
+  return Boolean(inspectToolHistory(messages));
+}
+
+// 整批摘要只证明整组相等。单项可以逐个排除，并行批次缺组时无法排除残留的某一对。
+export function stripHeldToolBatch(messages, point, { allowAbsent = false } = {}) {
+  const { batchHash, count } = point ?? {};
+  if (!validDigest(batchHash) || !Number.isSafeInteger(count) || count < 1 || (count > 128 && !point.batchId))
+    return null;
+  const history = inspectToolHistory(messages);
+  if (!history) return null;
+  const matches = history.groups.filter(ids => ids.length === count && hashDigests([...ids].sort()) === batchHash);
+  if (matches.length > 1) return null;
+  if (!matches.length) {
+    if (!allowAbsent || (count > 1 && history.seen.size)) return null;
+    // 同一编号被合进更大的 assistant 调用组，不能按整组未命中推断它消失了。
+    for (const id of history.seen) if (hashDigests([id]) === batchHash) return null;
+  }
+  const remove = new Set(matches[0]);
+  const stripped = messages.filter((m, i) => {
+    if (m.role === "tool") return !remove.has(m.toolCallId);
+    if (m.toolCalls?.length) return !remove.has(m.toolCalls[0].id);
+    return !isHistoryImageEcho(m, messages[i - 1]);
+  });
+  return { messages: stripped, count: remove.size };
+}
+
+export function isHistoryImageEcho(message, previous) {
+  if (message.role !== "user") return false;
+  const marker = Array.isArray(message.content) ? message.content[0]?.text : message.content;
+  return classifyMessage(message, previous) === "tool_image_echo" || isToolImageEchoText(marker);
 }
 
 // 已发前缀完全相同的回填只作诊断。不能凭排队中的调用推断客户端已收到下一批。
@@ -215,6 +281,7 @@ export function rememberOffer(offersByEntry, hub, entry, calls, responseId, conv
 }
 
 export const LATE_RETURN_NOTICE = "上游已取消这批工具请求。已核对迟到回填，未重新执行或转发结果。请核实实际执行状态，如需继续请提出新问题。";
+export const RESTART_RETURN_NOTICE = "宿主已重载，已在本地核对这批工具回填。结果未转发，工具未重新执行。请先核实实际状态，再用新问题继续。";
 
 // 只用于拦截，不能授权恢复。即使终态到期，也不能把旧回填和本地确认回声当普通追问发送。
 export function hasCancelledOffer(hub, entry) {
@@ -243,26 +310,38 @@ export function canResumeCancelledOffer(entry, offer, { hub, offersByEntry, clie
 
 // 从已核对的非系统前缀向后读，兼容 Responses 分开的 assistant 文本与并行调用。
 // 本地确认可以随下一次通知一起出现。除此之外的答复、占位、乱序和混批均拒收。
-export function classifyLateToolReturn(entry, offer, messages, digests) {
+export function classifyLateToolReturn(entry, offer, messages, digests, { restart = false } = {}) {
   const start = shiftedHistoryOffset(digests, entry.sentHistory);
   if (start <= 0 || !entry.replyHash || messages.some(isSyntheticToolResult)) return;
   const prefix = messages.slice(0, start);
+  if (restart) {
+    const { core } = historyProjectionOf(prefix, digests.slice(0, start));
+    if (hashDigests(core.map(item => item.digest)) !== entry.sentHistory.coreHash) return;
+  }
   // 连续工具轮的上一份增量输入可能只有结果。仍需匹配整份输入、当前批次和完整答复。
-  if (!prefix.some(isUserPrompt) && !(entry.toolRecovery?.scope === "incremental" && ownsBatch(entry)
+  if (!prefix.some(isUserPrompt) && !(!restart && entry.toolRecovery?.scope === "incremental" && ownsBatch(entry)
     && prefix.some(m => m.role === "tool") && prefix.every(m => isSystemRole(m.role) || m.role === "tool"))) return;
   const calls = [], text = [], remaining = new Set(offer.ids), indexes = new Set();
-  let results = false, notification = false;
+  let results = false, notification = false, body = false;
   for (let i = start; i < messages.length; i++) {
     const m = messages[i];
     if (m.role === "tool") {
-      if (m.toolCalls?.length || !remaining.delete(m.toolCallId)) return;
+      if (m.toolCalls?.length || !remaining.delete(m.toolCallId) || (restart && (!calls.length || m.content == null))) return;
       results = true;
       continue;
     }
     if (m.toolCallId) return;
     if (m.role === "assistant") {
       if (!results) {
-        text.push(textOfContent(m.content ?? ""));
+        const value = textOfContent(m.content ?? "");
+        if (restart) {
+          if (m.name || (Array.isArray(m.content) && m.content.some(p => p?.type !== "text"))) return;
+          if (!m.toolCalls?.length || value) {
+            if (body || calls.length) return;
+            body = true;
+          }
+        }
+        text.push(value);
         calls.push(...m.toolCalls ?? []);
       } else if (remaining.size || !offer.acknowledged || indexes.size || m.toolCalls?.length
         || textOfContent(m.content) !== LATE_RETURN_NOTICE) return;
@@ -270,6 +349,7 @@ export function classifyLateToolReturn(entry, offer, messages, digests) {
     }
     if (m.toolCalls?.length) return;
     if (isBackgroundNotice(m)) { notification = true; continue; }
+    if (!remaining.size && isModelSwitchNotice(m)) continue;
     if (classifyMessage(m, messages[i - 1]) !== "core") continue;
     if (m.role !== "user" || remaining.size) return;
     if (isUserPrompt(m, i, messages) && indexes.size < 16) indexes.add(i);
@@ -279,6 +359,20 @@ export function classifyLateToolReturn(entry, offer, messages, digests) {
     || calls.some(c => !offer.ids.has(c.id))
     || replyDigest({ role: "assistant", content: text.join(""), toolCalls: calls }) !== entry.replyHash) return;
   return { indexes, notification };
+}
+
+// 冷启动没有可写的原桥。先用完整输入核对调用回声和每项结果，再由防重表核对原交付代次。
+// 不允许增量结果、占位、助手正文拼接、同号错参或未交付的排队项代替原始调用。
+export function hostRestartInput(entry, batch, messages, digests, clientRoot) {
+  const point = entry.toolRecovery;
+  if (!matchesHeldCheckpoint(entry, hashDigests([clientRoot])) || !ownsBatch(entry)
+    || point.state !== "offered" || !validDigest(entry.replyHash) || !validDigest(entry.nodeId)
+    || batch.historyOnly || batch.calls.length !== point.count || batch.results.length !== point.count
+    || entry.sentHistory?.rootHash !== point.rootHash || entry.sentHistory.toolChoiceHash !== digests.toolChoiceHash) return;
+  const ids = new Set(batch.calls);
+  if (ids.size !== point.count || hashDigests([...ids].sort()) !== point.batchHash) return;
+  const input = classifyLateToolReturn(entry, { ids }, messages, digests, { restart: true });
+  if (input) return { ids, indexes: input.indexes };
 }
 
 // 每次复核都重读交付引用、原桥和整批超时记录。调用方另查锁、磁盘及正在进行的中断。
@@ -349,14 +443,15 @@ export function settledHistory(messages, digests, limit = Infinity) {
   return { count: prefix.length, hash: hashDigests(prefix), offset };
 }
 
-export function interruptedQuestions(prior, messages, digests, reject) {
+export function interruptedQuestions(prior, messages, digests, reject, replyHash) {
   const current = settledHistory(messages, digests, prior.count);
   if (current.count !== prior.count || current.hash !== prior.hash) reject("history_mismatch");
   let start = current.offset;
   const echo = messages[start];
-  // 客户端可省略失败答复或留下一个空占位。不能略过文字、工具调用或其他内容。
+  // 允许空占位。唯一可略过的非空文字是本地确认节点自身的完整回声。
   if (echo?.role === "assistant" && !echo.toolCalls?.length && !echo.toolCallId && !echo.name
-    && (echo.content == null || echo.content === "" || (Array.isArray(echo.content) && !echo.content.length))) start++;
+    && (echo.content == null || echo.content === "" || (Array.isArray(echo.content) && !echo.content.length)
+      || (textOfContent(echo.content) === RESTART_RETURN_NOTICE && replyDigest(echo) === replyHash))) start++;
   const indexes = new Set();
   let question = false;
   for (let i = start; i < messages.length; i++) {
@@ -381,7 +476,7 @@ export function interruptedInput(entry, { isCompatible, clientRoot, messages, in
   if (point.interrupted.attempted) reject("already_attempted");
   if (!isCompatible()) reject("incompatible_request");
   if (point.rootHash !== hashDigests([clientRoot])) reject("root_mismatch");
-  const indexes = interruptedQuestions(point.interrupted, messages, inputDigests(), reject);
+  const indexes = interruptedQuestions(point.interrupted, messages, inputDigests(), reject, entry.replyHash);
   return { point, indexes };
 }
 
@@ -461,13 +556,15 @@ export function subscriptionFailureReason(session) {
 // 注意：调用方此时已经通过 conversations.acquire() 持有该 entry（entry.busy 必然是当前请求自己设的），
 // 因此这里不能以 entry.busy 判断“是否在途”；别的请求并发时会先被 acquire 的 busy 分支挡住，不会走到这里。
 export function recoverStaleHeldTool(options, key, entry, hasReservation) {
-  if (!entry?.heldTool)
+  if (!entry?.heldTool || entry.filteredToolHistory)
     return false;
   const jamId = entry.jamId;
   const reserved = typeof hasReservation === "function"
     ? hasReservation(jamId)
     : options.toolBridge?.invocations?.hasPendingForJam?.(jamId);
-  if (options.toolBridge?.hasPending?.(jamId) || reserved)
+  if (options.toolBridge?.hasPending?.(jamId) || reserved || options.toolBridge?.sessionOf?.(jamId)
+    || (entry.toolRecovery?.batchId && options.toolBridge?.invocations?.ledger && options.conversations?.isHostRestartedHeld?.(entry))
+    || (entry.toolRecovery?.batchId && options.toolBridge?.contextOf?.(jamId)))
     return false;
   let dropped = false;
   if (key && options.conversations)

@@ -17,6 +17,8 @@ import {
 } from "../src/capy/application/turn-projection.mjs";
 import { activitySnapshot } from "../src/capy/application/turn-reuse.mjs";
 
+const toolConflict = { status: 409, retryable: false, message: /工具可能已执行.*检查文件或进程状态/u };
+
 const user = content => ({ role: "user", content });
 const text = text => ({ type: "text", text });
 const goal = user("Inspect this file");
@@ -56,7 +58,8 @@ for (const [label, message, intent] of [
   ["混合图片、占位和正文", user([image, omitted, text("为什么？")]), "question"],
   ["环境", environment], ["记忆", memory], ["后台通知", notice],
   ["显式后台来源", { ...question, source: { kind: "tool-jobs" } }],
-  ["压缩摘要", summary], ["分段压缩摘要", user([text("<compacted-summary>"), text("Why?")])],
+  ["压缩摘要", summary], ["分段压缩摘要", user([text("<compacted-summary>"), text("Why?"), text("</compacted-summary>")])],
+  ["未闭合的分段摘要保留用户问题", user([text("<compacted-summary>"), text("Why?")]), "question"],
   ["图片回声", user([marker, image])], ["图片标记", user(marker.text)],
   ["图片占位", user([omitted])], ["图片预览", user("Image demo; request preview 20x30px.")],
   ["附件标签", user([text("[附件: demo.txt]"), text("[图片: demo.png]")])],
@@ -82,7 +85,7 @@ for (const [label, message, intent] of [
       assert.equal(fork().question, 3);
     } else {
       assert.throws(resume, /no_question|unexpected_tail/u);
-      assert.throws(fork, { status: 400 });
+      assert.throws(fork, toolConflict);
     }
   });
 }
@@ -106,7 +109,7 @@ test("独立图片可作用户输入，紧随工具的纯图片和卸载后的�
     const input = [...prefix, echo];
     assert.equal(buildTurnInput(input).at(-1).toolRelation.kind, "image_echo");
     assert.equal(latestToolReturn(input).userTail, false);
-    assert.throws(() => inspectSidechat([goal, card, forked, echo]), { status: 400 });
+    assert.throws(() => inspectSidechat([goal, card, forked, echo]), toolConflict);
     assert.equal(inspectSidechat([goal, card, forked, echo, question]).question, 4);
     const next = [...input, question];
     assert.deepEqual(recoveryQuestions(offer, latestToolReturn(next.slice(1)), next, false), new Set([4]));
@@ -138,7 +141,7 @@ test("普通结果可回填，可疑结果只拒收，分支结果才可用来�
     assert.equal(messageFactOf(tool).toolRelation.synthetic, kind);
     assert.equal(isSyntheticToolResult(tool), kind !== "none");
     assert.equal(Boolean(latestToolReturn(messages)), kind === "none");
-    if (kind === "suspect") assert.throws(() => inspectSidechat(messages), { status: 400 });
+    if (kind === "suspect") assert.throws(() => inspectSidechat(messages), toolConflict);
     else assert.equal(inspectSidechat(messages)?.question, kind === "fork" ? 3 : undefined);
   }
 });
@@ -185,12 +188,12 @@ test("旧版侧聊按 VERSION=1 公式取子键，逐项核对原桥且父条目
   assert.equal(verifiedPrefix(parent, ctx.reuse.sidechat, ctx.request.messages, digests), 1);
   assert.equal(sidechatScope(ctx, scope), expected);
   ctx.reuse.hasReservation = () => true;
-  assert.throws(select, { status: 400 });
+  assert.throws(select, toolConflict);
   ctx.reuse.hasReservation = () => false;
   const pending = { jamId: "parent", settled: false };
   const bridge = { clientRoot: root, offeredCallIds: new Set(["c"]), pending: new Map([["c", pending]]) };
   ctx.toolBridgeHub.findByCallId = id => id === "c" ? pending : undefined;
-  assert.throws(select, { status: 400 });
+  assert.throws(select, toolConflict);
   ctx.toolBridgeHub.contextOf = () => bridge;
   assert.equal(select().key, expected);
   assert.deepEqual(parent, before);
@@ -199,25 +202,25 @@ test("旧版侧聊按 VERSION=1 公式取子键，逐项核对原桥且父条目
     { pending: new Map([["c", { ...pending }]]) },
   ]) {
     ctx.toolBridgeHub.contextOf = () => ({ ...bridge, ...patch });
-    assert.throws(select, { status: 400 });
+    assert.throws(select, toolConflict);
   }
   ctx.toolBridgeHub.contextOf = () => bridge;
   registry.matchesDisk = () => false;
-  assert.throws(select, { status: 400 });
+  assert.throws(select, toolConflict);
   assert.deepEqual(parent, before);
 });
 
 test("普通分支保持原哈希公式且不能借用无 batchId 的侧聊路径，两轨均拒绝过期的交付版本", () => {
   for (const sidechat of [false, true]) {
     const { parent, select, digests } = branchFixture(sidechat);
-    if (!sidechat) assert.throws(select, { status: 400 });
+    if (!sidechat) assert.throws(select, toolConflict);
     Object.assign(parent.toolRecovery, {
       batchId: "batch", state: "offered", generation: 2, ownerRevision: 3, ownerHash: "owner",
     });
     const branch = select();
     if (!sidechat) assert.equal(branch.key, hashDigests(["branch", scope, rootHash, hashDigests(digests)]));
     parent.revision++;
-    assert.throws(select, { status: 400 });
+    assert.throws(select, toolConflict);
   }
 });
 

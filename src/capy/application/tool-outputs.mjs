@@ -53,10 +53,10 @@ function outputPath(raw, root, jamId, homeDir) {
   if (typeof raw !== "string" || !/^jam_[a-zA-Z0-9_-]+$/u.test(jamId)) return null;
   let relative = raw.replaceAll("\\", "/");
   let form = "relative";
-  const prefix = "~/.capy/tool-outputs/" + jamId;
+  const prefix = "~/.capy/tool-outputs/";
   if (!relative.startsWith(prefix)) {
     const home = normalizeHomePrefix(homeDir);
-    const homeSuffix = "/.capy/tool-outputs/" + jamId;
+    const homeSuffix = "/.capy/tool-outputs/";
     const homePrefix = home ? home + homeSuffix : "";
     const homeMatched = Boolean(homePrefix) && (process.platform === "win32"
       ? relative.slice(0, home.length).toLowerCase() === home.toLowerCase() && relative.slice(home.length).startsWith(homeSuffix)
@@ -73,12 +73,15 @@ function outputPath(raw, root, jamId, homeDir) {
       form = "worktree";
     }
   }
-  const suffix = relative.slice(prefix.length);
-  const match = /^[:_](call_[a-zA-Z0-9_-]{1,200})\.log$/u.exec(suffix);
-  if (match) return { call: match[1], form };
+  const name = relative.slice(prefix.length);
+  if (!name.endsWith(".log")) return null;
+  const stem = name.slice(0, -4);
+  if (ULID_INVOCATION_RE.test(stem)) return { call: stem, form, bareUlid: true };
+  if (!stem.startsWith(jamId) || !/[:_]/u.test(stem[jamId.length])) return null;
+  const call = stem.slice(jamId.length + 1);
+  if (ULID_INVOCATION_RE.test(call) || /^call_[a-zA-Z0-9_-]{1,200}$/u.test(call)) return { call, form };
   // 序号是编号的一部分。不能去掉它，也不能把合法的 call_x_1 猜成 call_x:1。
-  const indexed = /^:(call_[a-zA-Z0-9_-]{1,200}:(?:0|[1-9]\d{0,8}))\.log$/u.exec(suffix);
-  return indexed ? { call: indexed[1], form, indexed: true } : null;
+  return /^call_[a-zA-Z0-9_-]{1,200}:(?:0|[1-9]\d{0,8})$/u.test(call) ? { call, form, indexed: true } : null;
 }
 
 function sourceText(envelope) {
@@ -92,6 +95,57 @@ function sourceText(envelope) {
 
 const ULID_INVOCATION_RE = /^[0-9A-HJKMNP-TV-Z]{26}$/u;
 const MIN_ULID_CONTENT_MATCH_BYTES = 4096;
+const MAX_SPOOL_PREFIX_BYTES = 65_536;
+const SHELL_SUCCESS_FOOTER = "\nCommand exited with code 0 in 0.0s.";
+
+// JSON 来自工具或转存请求，深层嵌套也不使用 JS 调用栈，且不把键名当作输出。
+function* stringLeaves(text) {
+  if (!/^\s*[\[{]/u.test(text)) return;
+  let root;
+  try { root = JSON.parse(text); } catch { return; }
+  const stack = [root];
+  while (stack.length) {
+    const value = stack.pop();
+    for (const child of Array.isArray(value) ? value : Object.values(value)) {
+      if (typeof child === "string") yield child;
+      else if (child && typeof child === "object") stack.push(child);
+    }
+  }
+}
+
+function parseStructuredSpool(text) {
+  const marker = "\n<text 1> at ";
+  const start = text.slice(0, MAX_SPOOL_PREFIX_BYTES + marker.length).indexOf(marker);
+  if (start < 0) return null;
+  const prefix = text.slice(0, start);
+  if (Buffer.byteLength(prefix) > MAX_SPOOL_PREFIX_BYTES) return null;
+  const numbers = new Set();
+  for (const leaf of stringLeaves(prefix)) {
+    const match = /^<text (\d+)>$/u.exec(leaf);
+    if (!match) continue;
+    if (numbers.has(match[1])) return null;
+    numbers.add(match[1]);
+  }
+  if (!numbers.size) return null;
+  const sections = [];
+  let offset = start;
+  let bytes = 0;
+  for (let k = 1; k <= numbers.size; k++) {
+    if (!numbers.has(String(k)) || text[offset] !== "\n") return null;
+    const end = text.indexOf("\n", offset + 1);
+    if (end < 0) return null;
+    const header = /^<text (\d+)> at ([^\r\n]{1,512}): (\d+) lines, (\d+) chars$/u.exec(text.slice(offset + 1, end));
+    if (!header || header[1] !== String(k)) return null;
+    // chars 按 UTF-16 码元计。正文内也可能含有形似下一段的标题。
+    const chars = Number(header[4]);
+    offset = end + 1 + chars;
+    if (!chars || offset > text.length) return null;
+    const body = text.slice(end + 1, offset);
+    bytes += Buffer.byteLength(body);
+    sections.push({ body });
+  }
+  return offset === text.length && bytes >= MIN_ULID_CONTENT_MATCH_BYTES ? sections : null;
+}
 
 function ambiguousSource(sourceShape) {
   return {
@@ -116,22 +170,30 @@ function classifySourceId(invocationId, jamId) {
   return "other";
 }
 
-// 文件名由上游提供，不能只凭名称、大小或落盘防重摘要认领。首次必须与当前
-// 设备和 jam 的唯一、已成功结算的原调用及其实际回包文本同时相符。
-// 真机实测表明 Capy 设备隧道的 invocationId 为 26 位 ULID，而 ~/.capy/tool-outputs
-// 文件名使用 LLM 层 call_<hex> 编号；两者分属不同编号空间。仅当原调用为同 scope+jam
-// 已成功结算的 ULID 调用、正文逐字节吻合（或仅带固定 SHELL_SUCCESS_FOOTER）且达到大输出
-// 阈值（>= 4 KiB）时，才允许按唯一内容源认领；同命名空间 call_* 异号仍严格拒绝。
-function checkSource(registry, entry, target, text, guardRepeat) {
+function repeatedSource() {
+  return {
+    reason: "unverified_repeat",
+    blocked: fileError("未写入内部转存文件。无法核对原调用编号，重复转发同一段长输出可能中止回复。请使用已有结果，必要时分段只读核对，不要重跑原命令。"),
+  };
+}
+
+function originOf(item) {
+  return {
+    key: JSON.stringify([item.scope, item.jamId, item.invocationId]), generation: item.generation,
+    ledgerKey: item.ledgerKey?.key, nonce: item.ledgerKey?.nonce, deliveryId: item.deliveryId,
+  };
+}
+
+// 先核对完整原文。设备 ULID 和模型 call_* 分属不同编号空间，异号裸正文仍只认唯一的大输出 ULID。
+function checkSource(cache, registry, entry, target, text, guardRepeat) {
   if (typeof text !== "string" || !text) return { reason: "empty" };
   const { scope, jamId } = entry;
   const { call } = target;
-  const ids = new Set([call, jamId + ":" + call]);
-  if (!target.indexed) ids.add(jamId + "_" + call);
+  const ids = new Set([call, jamId + ":" + call, jamId + "_" + call]);
+  const exact = item => target.bareUlid ? item.invocationId === call : ids.has(item.invocationId) || item.callId === call;
   let exactMiss;
   for (const pending of registry.pending.values()) {
-    if (pending.scope === scope && pending.jamId === jamId
-        && (ids.has(pending.invocationId) || pending.callId === call)) {
+    if (pending.scope === scope && pending.jamId === jamId && exact(pending)) {
       exactMiss = "pending";
       break;
     }
@@ -145,7 +207,8 @@ function checkSource(registry, entry, target, text, guardRepeat) {
   const textBytes = Buffer.byteLength(text);
   for (const item of registry.results.values()) {
     if (item.scope !== scope || item.jamId !== jamId) continue;
-    if (!ids.has(item.invocationId) && item.callId !== call) {
+    if (!exact(item)) {
+      if (target.bareUlid) continue;
       const other = sourceText(item.envelope);
       const matchedShell = matchesShellTranscript(item, other, text);
       if (guardRepeat && matchedShell) otherTranscript = item;
@@ -171,27 +234,92 @@ function checkSource(registry, entry, target, text, guardRepeat) {
   if (!source || exactMiss) {
     // 精确编号未能核实时，不能让多来源歧义回落到普通写入。已有同号调用也禁止按正文另认来源。
     if (ulidMatches > 1) return ambiguousSource("ulid");
-    if (exactMiss) return { reason: exactMiss };
+    if (exactMiss && exactMiss !== "different_text") return { reason: exactMiss };
+    if (target.bareUlid && !source) return { reason: "no_source" };
     // 异号重复循环保护优先于一切认领。
-    if (otherTranscript && repeatsInTail(otherTranscript.envelope.result.stdout)
+    if (!exactMiss && otherTranscript && repeatsInTail(otherTranscript.envelope.result.stdout)
         && registry.lookup(otherTranscript.invocationId, { scope, jamId }).entry === otherTranscript)
-      return {
-        reason: "unverified_repeat",
-        blocked: fileError("未写入内部转存文件。无法核对原调用编号，重复转发同一段长输出可能中止回复。请使用已有结果，必要时分段只读核对，不要重跑原命令。"),
-      };
-    if (!ulidMatch || registry.lookup(ulidMatch.invocationId, { scope, jamId }).entry !== ulidMatch)
+      return repeatedSource();
+    if (!source && ulidMatch && registry.lookup(ulidMatch.invocationId, { scope, jamId }).entry === ulidMatch) {
+      source = ulidMatch;
+    } else {
+      const sections = parseStructuredSpool(text);
+      if (sections) {
+        const checked = checkSections(cache, registry, entry, sections, source, target.bareUlid, guardRepeat);
+        if (checked) return checked;
+      }
+      if (exactMiss) return { reason: exactMiss };
       return { reason, ...(diffItem ? { sourceShape: classifySourceId(diffItem.invocationId, jamId) } : {}) };
-    source = ulidMatch;
+    }
   }
-  return { origin: {
-    key: JSON.stringify([scope, jamId, source.invocationId]), generation: source.generation,
-    ledgerKey: source.ledgerKey?.key, nonce: source.ledgerKey?.nonce, deliveryId: source.deliveryId,
-  } };
+  const origin = originOf(source);
+  const inherited = cache.readOrigins.get(source.envelope) ?? [];
+  if (superseded(registry, inherited)) return { reason: "superseded" };
+  return { origin, origins: [origin, ...inherited] };
+}
+
+// 一个正文只核对一次，同一原调用的多个 JSON 字段、缓存文件和回读不能算作多个独立来源。
+function checkSections(cache, registry, { scope, jamId }, sections, exact, bareUlid, guardRepeat) {
+  const bodies = new Map(sections.map(({ body }) => [body, {}]));
+  const transcripts = new Map();
+  for (const body of bodies.keys()) {
+    if (body.endsWith(SHELL_SUCCESS_FOOTER)) transcripts.set(body.slice(0, -SHELL_SUCCESS_FOOTER.length), body);
+  }
+  function match(body, origins, preferred = false, repeat = false) {
+    const candidate = bodies.get(body);
+    if (candidate.preferred) return;
+    if (preferred || !candidate.origins) {
+      Object.assign(candidate, { origins, preferred, ambiguous: false, repeat });
+    } else if (candidate.origins.length !== origins.length
+        || origins.some((origin, index) => candidate.origins[index].key !== origin.key
+          || candidate.origins[index].generation !== origin.generation)) {
+      candidate.ambiguous = true;
+    }
+  }
+
+  for (const item of registry.results.values()) {
+    if (item.scope !== scope || item.jamId !== jamId || (bareUlid && item !== exact)) continue;
+    const other = sourceText(item.envelope);
+    if (typeof other !== "string" || !other) continue;
+    const hits = new Set();
+    if (bodies.has(other)) hits.add(other);
+    const transcript = transcripts.get(other);
+    if (transcript && matchesShellTranscript(item, other, transcript)) hits.add(transcript);
+    // 只解析一次，无须在缓存中长期保留大 JSON 的副本。
+    for (const leaf of stringLeaves(other))
+      if (leaf.length >= 256 && bodies.has(leaf)) hits.add(leaf);
+    if (!hits.size || registry.lookup(item.invocationId, { scope, jamId }).entry !== item) continue;
+    const inherited = cache.readOrigins.get(item.envelope);
+    if (inherited && superseded(registry, inherited)) continue;
+    const origins = inherited && item !== exact ? inherited : [originOf(item), ...(inherited ?? [])];
+    for (const body of hits)
+      match(body, origins, item === exact, guardRepeat && item !== exact && body === transcript && repeatsInTail(other));
+  }
+  // 裸 ULID 的所有段都必须来自该编号自身。带 jam 的文件若已有同号调用，也须至少核实其中一段。
+  const candidates = [...bodies.values()];
+  if (exact && !candidates.some(candidate => candidate.preferred)) return null;
+  if (!bareUlid) {
+    const now = cache.now();
+    for (const [key, file] of cache.files) {
+      if (file.scope !== scope || file.jamId !== jamId || !bodies.has(file.text) || now - file.at >= cache.idleMs) continue;
+      const marker = latestMarker(registry.ledger, key, now);
+      if (!superseded(registry, file.origins) && (!marker || marker.nonce === file.nonce)) match(file.text, file.origins);
+    }
+  }
+  if (candidates.some(candidate => candidate.ambiguous)) return ambiguousSource();
+  if (candidates.some(candidate => candidate.repeat)) return repeatedSource();
+  if (candidates.some(candidate => !candidate.origins)) return null;
+  const verified = new Map();
+  for (const candidate of candidates) {
+    for (const origin of candidate.origins) verified.set(origin.key, origin);
+  }
+  const origins = [...verified.values()];
+  if (superseded(registry, origins)) return { reason: "superseded" };
+  return { origin: origins[0], origins };
 }
 
 // shapeClientResult 的桥接命令只在这些字段全部吻合时，才可能产生现场的固定尾注。
 // 不裁剪、归一化或改写任一侧正文，实际缓存和读回的仍是完整转存文本。
-const SHELL_SUCCESS_FOOTER = "\nCommand exited with code 0 in 0.0s.";
 function matchesShellTranscript(item, stdout, text) {
   const result = item.envelope?.result;
   return Boolean(item.callId && result?.kind === "bash" && result.exitCode === 0
@@ -217,11 +345,13 @@ function repeatsInTail(stdout) {
   return false;
 }
 
-function superseded(registry, origin) {
-  const current = registry.pending.get(origin.key) ?? registry.results.get(origin.key);
-  if (current && current.generation !== origin.generation) return true;
-  const disk = registry.ledger?.records.get(origin.ledgerKey);
-  return disk && disk.nonce !== origin.nonce;
+function superseded(registry, origins) {
+  return origins.some(origin => {
+    const current = registry.pending.get(origin.key) ?? registry.results.get(origin.key);
+    if (current && current.generation !== origin.generation) return true;
+    const disk = registry.ledger?.records.get(origin.ledgerKey);
+    return disk && disk.nonce !== origin.nonce;
+  });
 }
 
 // begin 在本次占位时已刷新防重表。摘要仅能证明曾经转存，不能据此恢复正文。
@@ -253,6 +383,7 @@ function editOutput(file, params, budget) {
 // 归属核对、读写与淘汰在同一同步段完成。只存不可变字符串，结算回调看到的已是新状态。
 export class ToolOutputCache {
   files = new Map();
+  readOrigins = new WeakMap();
   missing = new Map();
   bytes = 0;
 
@@ -295,20 +426,21 @@ export class ToolOutputCache {
     if (!target) return null;
     if (params.file_path !== undefined && params.file_path !== path)
       return fileError("内部转存文件的 path 与 file_path 不一致，本次操作未执行。");
-    const key = sha(JSON.stringify(["tool-output", entry.scope, entry.jamId, target.call]));
+    // 带 jam 的 ULID 可以按正文核验，不能借同名缓存绕过裸 ULID 的精确编号要求。
+    const key = sha(JSON.stringify([target.bareUlid ? "tool-output-bare" : "tool-output", entry.scope, entry.jamId, target.call]));
     const writing = handler === "write" || handler === "file_write";
     const content = params.content;
     const now = this.now();
     const marker = latestMarker(registry.ledger, key, now);
     let file = this.files.get(key);
-    if (file && (superseded(registry, file.origin) || (marker && marker.nonce !== file.nonce))) {
+    if (file && (superseded(registry, file.origins) || (marker && marker.nonce !== file.nonce))) {
       this.drop(key, now);
       file = undefined;
     }
     const known = file || marker || this.missing.has(key);
     const baseSha = handler === "file_write" && typeof params.baseSha === "string" ? params.baseSha : null;
     const guardRepeat = !known && bridged && handler === "write" && target.indexed && !params.append;
-    const check = !file && writing ? checkSource(registry, entry, target, content, guardRepeat) : {};
+    const check = !file && writing ? checkSource(this, registry, entry, target, content, guardRepeat) : {};
     const origin = file?.origin ?? check.origin;
     const matched = !check.blocked && Boolean(known || origin);
     this.trace(target, handler, content, bridged, matched, origin, check.reason, check.sourceShape);
@@ -324,8 +456,10 @@ export class ToolOutputCache {
       file.at = now;
       this.files.delete(key);
       this.files.set(key, file);
-      return ok(handler === "read" ? readTextResult(path, file.text, params)
+      const envelope = ok(handler === "read" ? readTextResult(path, file.text, params)
         : { kind: "read", path, content: { text: file.text }, sha: file.sha, isError: false });
+      this.readOrigins.set(envelope, file.origins);
+      return envelope;
     }
 
     const budget = Math.min(this.maxBytes, MAX_READ_BYTES);
@@ -345,7 +479,8 @@ export class ToolOutputCache {
     this.bytes += bytes - (file?.bytes ?? 0);
     this.files.delete(key);
     this.missing.delete(key);
-    this.files.set(key, { text: next, bytes, sha: hash, at: now, nonce: entry.ledgerKey?.nonce, origin });
+    this.files.set(key, { text: next, bytes, sha: hash, at: now, nonce: entry.ledgerKey?.nonce,
+      scope: entry.scope, jamId: entry.jamId, origin, origins: file?.origins ?? check.origins });
     this.prune();
     entry.outputKey = key;
     if (handler === "edit") return ok({ kind: "edit", path, replacements, isError: false });

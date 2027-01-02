@@ -3,7 +3,7 @@ import fs from "node:fs"
 import path from "node:path"
 import { sessionOfAuth } from "./magpie-auth.mjs"
 import {
-  extractClientWorkDirFromMessages, parseRequestSessionIdentity, requestHeaderOf,
+  extractClientCapabilities, extractClientWorkDirFromMessages, parseRequestSessionIdentity, requestHeaderOf,
   resolveConversationIdentity as resolveClientConversationIdentity,
 } from "../compat/client-identity.mjs"
 import { estimateTokens, estimateTokensOfMessages } from "../platform/token-estimate.mjs"
@@ -12,21 +12,60 @@ import { withFreshJwt } from "../../application/session-jwt.mjs"
 import { sameExecutor } from "../../application/response-lineage.mjs"
 import { sealToolCalls } from "../../application/turn-finalize.mjs"
 import { latestToolReturn } from "../../application/tool-recovery.mjs"
+import { refreshReturnSnapshot } from "../../application/turn-reuse.mjs"
 import { classifySyntheticToolResult } from "../compat/client-messages.mjs"
 import { isPassiveUser } from "../../application/turn-projection.mjs"
 import { applyResponseOptions, parseResponseOptions, responseFormatDirective } from "../../application/request-options.mjs"
 import { guardRegionRefusalStream } from "../../application/response-guards.mjs"
 import { learnToolLimits } from "../../application/tool-limits.mjs"
-import { sanitizeMessageUserMessages, sanitizeMessageUserStream, sniffToolStream } from "../../application/tool-sniff.mjs"
+import { restoreToolOutputFields } from "../../application/tool-mapping.mjs"
+import { HISTORY_TRUNCATION_PREFIX, sanitizeMessageUserMessages, sanitizeMessageUserStream, sniffToolStream } from "../../application/tool-sniff.mjs"
 import { validateToolTrackCalls } from "../../application/legacy-tool-envelope.mjs"
 import { accountKey } from "../../domain/account.mjs"
 import { contextUsageSample } from "../../domain/context-usage.mjs"
 import { CapyError, unconfirmedToolResult } from "../../domain/errors.mjs"
 import { reasoningModeOf, resolveModelId } from "../../domain/model.mjs"
 import {
-  encodeChatStream, encodeCompletion, encodeErrorResponse, encodeModelList, encodeToolCallCompletion, parseChatRequest,
+  encodeChatStream, encodeCompletion, encodeErrorResponse, encodeModelList, encodeToolCallCompletion, outputCalls, parseChatRequest,
 } from "../../protocol/openai.mjs"
 import { encodeResponsesCompletion, encodeResponsesStream, parseResponsesRequest } from "../../protocol/responses.mjs"
+
+export { extractClientCapabilities }
+
+// Magpie 的 readline 已在读取 stdin。这里只观察结束，不读取输入或改变流动状态。
+const hostInputs = new WeakMap()
+export function watchHostInput(input, conversations) {
+  if (!input?.on || !input.off || input.isTTY) return () => {}
+  const retire = () => {
+    try { conversations.retireHost() } catch {}
+  }
+  if (input.readableEnded || input.closed) {
+    retire()
+    return () => {}
+  }
+  let group = hostInputs.get(input)
+  if (!group) {
+    const subscribers = new Set()
+    const detach = () => {
+      input.off("end", finish)
+      input.off("close", finish)
+      hostInputs.delete(input)
+    }
+    const finish = () => {
+      detach()
+      for (const notify of subscribers) notify()
+      subscribers.clear()
+    }
+    group = { subscribers, detach }
+    hostInputs.set(input, group)
+    input.on("end", finish)
+    input.on("close", finish)
+  }
+  group.subscribers.add(retire)
+  return () => {
+    if (group.subscribers.delete(retire) && !group.subscribers.size) group.detach()
+  }
+}
 
 // DSH 每轮都会重发完整历史（含 read_image 回传的 base64 图片），2MiB 会误杀正常长会话。
 // 默认放宽到 64MiB，可用 MAGPIE_CAPY_MAX_REQUEST_MB 调整；超限仍快速 413。
@@ -248,9 +287,11 @@ export function createUsageEnricher({ run, session, getThreadId, promptTokens, c
   return { usageState, enrichUsage }
 }
 
-export async function* passthroughStream(events, { run, enrichUsage }) {
+export async function* passthroughStream(events, { run, enrichUsage, usageState, responseFormat }) {
   const iterator = events?.[Symbol.asyncIterator]?.() ?? events?.[Symbol.iterator]?.()
   if (!iterator) return
+  let allowNotice = !responseFormat
+  let leading = ""
   try {
     for (;;) {
       const { done, value } = await iterator.next()
@@ -260,6 +301,23 @@ export async function* passthroughStream(events, { run, enrichUsage }) {
         throw new CapyError("invalid_request", "恢复首轮只允许文字答复，未交付工具。请先核实旧操作。")
       if (value?.type === "done" || value?.type === "tool") await enrichUsage(value.type)
       if (run.signal?.aborted) throw new DOMException("Aborted", "AbortError")
+      // 经过空答复、地区拒绝、工具嗅探和输出预算检查后才展示。final 已由清洗器转成 delta。
+      if (allowNotice && run.historyTruncated === true && (value.type === "delta" || value.type === "tool")) {
+        if (value.type === "delta" && !value.text.trim()) {
+          leading += value.text
+          continue
+        }
+        // 工具先到时先用协议层的规则校验，不能为无法编码的调用单独发出提示。
+        if (value.type === "tool") outputCalls(value.calls, run.outputId)
+        allowNotice = false
+        if (usageState) usageState.displayPrefixLength = HISTORY_TRUNCATION_PREFIX.length
+        const prefix = HISTORY_TRUNCATION_PREFIX + leading
+        if (value.type === "delta") {
+          yield { ...value, text: prefix + value.text }
+          continue
+        }
+        yield { type: "delta", text: prefix }
+      }
       yield value
     }
   } finally {
@@ -327,10 +385,11 @@ async function encodeOutput(events, meta, usageState, { isResponses, stream, onC
   }
   const output = await collectOutput(events, ids)
   const toolText = output.calls.map(call => `${call.name}${call.arguments}`).join("")
+  const modelText = output.text.slice(usageState.displayPrefixLength ?? 0)
   const usage = {
     ...usageState,
     completionTokens: usageState.completionTokensOverride
-      ?? (estimateTokens(output.text + toolText) + (isResponses ? estimateTokens(output.reasoning) : 0)),
+      ?? (estimateTokens(modelText + toolText) + (isResponses ? estimateTokens(output.reasoning) : 0)),
   }
   if (isResponses)
     return encodeResponsesCompletion({ id: meta.id, model: meta.model, createdAt: meta.created, ...output, usage })
@@ -372,6 +431,9 @@ function responseConversationDeclared(body) {
 async function handleCompletion(deps, { session, input, init, route, signal, isResponses, body }) {
   const { chat, app, ids, clock, logger, minimalGate, configuredVariant, loadCatalogFor, uploadAttachments } = deps
   const request = isResponses ? parseResponsesRequest(body) : parseChatRequest(body)
+  restoreToolOutputFields(request.tools, body.tools)
+  const clientCapabilities = extractClientCapabilities(body, input, init)
+  if (clientCapabilities) request.clientCapabilities = clientCapabilities
   const responseOptions = parseResponseOptions(body, { responses: isResponses, logger })
   const explicitResponseConversation = isResponses && responseConversationDeclared(body)
   const directive = responseFormatDirective(responseOptions.responseFormat)
@@ -398,6 +460,13 @@ async function handleCompletion(deps, { session, input, init, route, signal, isR
   const responseId = isResponses ? `resp_${ids.ulid()}` : `chatcmpl-${ids.ulid()}`
   // 摘要先认领一次。即使正文恰好是工具 JSON，也不能转成客户端工具，或查找主线程引用。
   const compaction = deps.compactionBridge && chat.prepareCompaction(conversation, modelId, prepared.messages)
+  if (!compaction?.summary && isResponses && request.previousResponseId && chat.options?.conversations) {
+    const incoming = latestToolReturn(prepared.messages)
+    if (incoming) await refreshReturnSnapshot(chat, {
+      account: accountKey(session), session, request: { ...request, messages: prepared.messages },
+      run: { conversation, clientWorkDir, signal }, incoming, modelId,
+    })
+  }
   const previousEntry = !compaction?.summary && isResponses && request.previousResponseId
     ? previousResponse(deps.conversations, request.previousResponseId, messages, session, conversation, request.stream)
     : undefined
@@ -448,7 +517,7 @@ async function handleCompletion(deps, { session, input, init, route, signal, isR
     run, session, getThreadId: () => activeThreadId, promptTokens, chat, app, logger,
   })
   const stream = outputEvents(events, chatRequest, run, responseOptions, deps)
-  return encodeOutput(passthroughStream(stream, { run, enrichUsage }), meta, usageState, {
+  return encodeOutput(passthroughStream(stream, { run, enrichUsage, usageState, responseFormat: responseOptions.responseFormat }), meta, usageState, {
     isResponses, stream: request.stream, onCancel: () => readerAbort.abort(), ids,
   })
 }

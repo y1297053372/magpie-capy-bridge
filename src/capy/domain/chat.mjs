@@ -71,7 +71,7 @@ export function fitPromptText(prompt, limit = PROMPT_CHAR_LIMIT) {
   return trimBlockText(String(prompt ?? ""), Number.isFinite(max) && max > 0 ? max : PROMPT_CHAR_LIMIT, true);
 }
 
-function allocateTurnBudget(blocks, budget) {
+function allocateTurnBudget(blocks, budget, priorityUserIndex) {
   const n = blocks.length;
   const sizes = blocks.map((block) => block.text.length);
   const separators = 2 * Math.max(0, n - 1);
@@ -84,10 +84,12 @@ function allocateTurnBudget(blocks, budget) {
     keep[index] = Math.min(keep[index], PROMPT_TRIM_CAP[blocks[index].kind] ?? PROMPT_TRIM_CAP.user);
   if (keep.reduce((sum, size) => sum + size, 0) <= available)
     return keep;
-  // 尾段连续用户输入中最早的一块优先保留，给末段首条真实提问留出空间，
-  // 再从尾部回填。只为最终保留的块计算分隔符，避免长历史吃光预算。
-  let tailQuestion = blocks.findLastIndex(block => block.kind === "user");
-  while (tailQuestion > 0 && blocks[tailQuestion - 1].kind === "user") tailQuestion--;
+  // 续聊可指定已核对的问题，避免把切换通知当作提问。默认预留末组 user 的首块。
+  let tailQuestion = blocks.findLastIndex(block => block.kind === "user" && block.messageIndex === priorityUserIndex);
+  if (tailQuestion < 0) {
+    tailQuestion = blocks.findLastIndex(block => block.kind === "user");
+    while (tailQuestion > 0 && blocks[tailQuestion - 1].kind === "user") tailQuestion--;
+  }
   const reserved = tailQuestion >= 0 ? Math.min(sizes[tailQuestion], PROMPT_TRIM_MIN, budget) : 0;
   let remaining = budget - reserved;
   let kept = reserved > 0;
@@ -162,7 +164,7 @@ export function buildPrompt(messages, options = {}) {
     throw promptError("messages 为空");
   const systems = [];
   const turns = [];
-  for (const message of messages) {
+  for (const [messageIndex, message] of messages.entries()) {
     if (!message) continue;
     const text = textOfContent(message.content).trim();
     if (message.role === "system" || message.role === "developer") {
@@ -172,7 +174,7 @@ export function buildPrompt(messages, options = {}) {
     }
     if (message.role === "user") {
       if (text)
-        turns.push({ role: "user", text });
+        turns.push({ role: "user", text, messageIndex });
       continue;
     }
     if (message.role === "assistant") {
@@ -200,8 +202,10 @@ export function buildPrompt(messages, options = {}) {
   const toolInstruction = options.toolInstruction ?? "";
   const trimmedInstruction = toolInstruction.trim();
   if (turns.length === 1 && turns[0]?.role === "user" && systems.length === 0 && !trimmedInstruction) {
-    if (options.allowTruncation === false && turns[0].text.length > PROMPT_CHAR_LIMIT)
-      return null;
+    if (turns[0].text.length > PROMPT_CHAR_LIMIT) {
+      if (options.allowTruncation === false) return null;
+      options.onTruncate?.(new Set([turns[0].messageIndex]));
+    }
     return fitPromptText(turns[0].text);
   }
   const rawNonce = typeof options.nonce === "string" ? options.nonce.trim() : "";
@@ -228,7 +232,7 @@ ${escapeForPrompt(systems.join(`
     }
     if (turn.text) {
       const header = tag(turn.role === "assistant" ? "ASSISTANT" : "USER") + "\n";
-      turnBlocks.push({ kind: turn.role, header, text: header + escapeForPrompt(turn.text) });
+      turnBlocks.push({ kind: turn.role, header, text: header + escapeForPrompt(turn.text), messageIndex: turn.messageIndex });
     }
     if (turn.toolCalls?.length) {
       const header = tag("TOOL-CALLS") + "\n";
@@ -266,9 +270,11 @@ ${escapeForPrompt(systems.join(`
     const fixedLengthNow = fixed.reduce((sum, block) => sum + block.text.length, 0) + 2 * Math.max(0, fixed.length - 1);
     budget = Math.max(0, PROMPT_CHAR_LIMIT - fixedLengthNow - PROMPT_OMIT_RESERVE);
   }
-  const keep = allocateTurnBudget(turnBlocks, budget);
+  const keep = allocateTurnBudget(turnBlocks, budget, options.priorityUserIndex);
   fitToolGroups(turnBlocks, keep);
   const kept = [];
+  // 只在裁剪时报告仍有正文的用户块，位置相对于传给 buildPrompt 的消息序列。
+  const keptUsers = options.onTruncate && new Set();
   let omitted = 0;
   for (let index = 0; index < turnBlocks.length; index += 1) {
     const block = turnBlocks[index];
@@ -277,6 +283,7 @@ ${escapeForPrompt(systems.join(`
       continue;
     }
     const header = block.header ?? "";
+    if (block.kind === "user") keptUsers?.add(block.messageIndex);
     kept.push({ kind: block.kind, text: header + trimBlockText(block.text.slice(header.length), keep[index] - header.length) });
   }
   const blocks = [...systemBlocks];
@@ -285,6 +292,7 @@ ${escapeForPrompt(systems.join(`
 （受提示词长度限制，已省略 ${omitted} 条消息。需要细节时请先核对原始记录或文件，避免重复执行已生效的操作。）` });
   }
   blocks.push(...kept, ...instructionBlocks);
+  options.onTruncate?.(keptUsers);
   return fitPromptText(join(blocks));
 }
 export function buildDeltaPrompt(messages, sentCount = 0) {

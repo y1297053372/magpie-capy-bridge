@@ -23,6 +23,7 @@ test("主轨只发送本轮约束和工作目录，声明与禁用文案均不�
   assert.equal(track.toolInstruction, "");
   assert.equal(track.toolHash, "");
   assert.equal(track.promptInstruction, track.turnInstruction);
+  assert.ok(track.cwdNote.endsWith("除非用户明确指定其他路径，新建的脚本、中间产物和输出文件请优先放在当前工作目录内，不要写到 ~/.capy/work。"));
   assert.match(track.promptInstruction, /tool_choice=required[\s\S]*回答问题[\s\S]*\/demo/u);
   assert.doesNotMatch(track.promptInstruction, /opaque_probe|JSON|tool_calls/u);
   for (const reason of [track.nativeToolBlockReason, bridgeContextBlockReason(options, track.clientTools, "")]) {
@@ -473,6 +474,9 @@ test("默认 30 秒内只有心跳和 usage 且剩余一项未写回，错误帧
   assert.equal(event.type, "error");
   assert.ok(event.error instanceof CapyError);
   assert.equal(event.error.kind, "upstream_unavailable");
+  assert.equal(event.error.status, 409);
+  assert.equal(event.error.retryable, false);
+  assert.equal(event.error.hint, "");
   assert.match(event.error.message, /工具结果.*Capy 云端.*放弃等待.*文件或进程状态.*避免盲目重复执行/u);
   assert.equal(entry.heldTool, false);
   assert.equal(entry.toolRecovery.interrupted.attempted, false);
@@ -482,6 +486,25 @@ test("默认 30 秒内只有心跳和 usage 且剩余一项未写回，错误帧
   assert.equal((await stream.next()).done, true);
   await get(1);
   assert.equal(log.length, 5);
+});
+
+test("长工具回填后若队列只剩已断流且未交付的调用，流继续消费真实正文", async t => {
+  const { stream, hub, entry, first, source, advance, get, log } = await bufferedTurn(t);
+  await get(0);
+  await advance(1);
+  const held = hub.hold(entry.jamId, {
+    invocationId: "queued", handler: "mcp_call", params: { name: "opaque_probe" }, respond: assert.fail,
+  });
+  const calls = hub.flushHeld(entry.jamId);
+  held.detach();
+  await advance(10_000);
+  source.push({ type: "held_tool", calls });
+  source.push(text);
+  source.push(done);
+  assert.deepEqual((await first).value, text);
+  assert.deepEqual(await Array.fromAsync(stream), [done]);
+  assert.equal(hub.invocations.terminalOf(entry.jamId, held.callId).settlementReason, "upstream_abandoned");
+  assert.deepEqual(log, ["register", "recheck", "commit", "unlock"]);
 });
 
 test("自定义宽限期到期时即使未启用心跳也能唤醒静默队列", async t => {

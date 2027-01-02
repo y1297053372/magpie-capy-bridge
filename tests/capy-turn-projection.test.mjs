@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  classifyMessage, inspectMessage, isSnapshotOnly, isTurnUpdate, projectMessages, standaloneClock,
+  classifyMessage, inspectMessage, isSnapshotOnly, isTurnUpdate, isUserPrompt, projectMessages, standaloneClock,
 } from "../src/capy/application/turn-projection.mjs";
 import * as history from "../src/capy/application/turn-history.mjs";
 import * as recovery from "../src/capy/application/tool-recovery.mjs";
@@ -101,12 +101,12 @@ for (const [label, content] of [
   ["MCP 名称上限", mcp("x".repeat(256))],
 ]) {
   test(label + " 仅接受独立文本帧，工具回填不扩展旧快照范围", () => {
-    for (const text of [content, content.replaceAll("\n", "\r\n")]) {
+    for (const text of [content, " " + content, content.replaceAll("\n", "\r\n")]) {
       check(user(text), "turn_update", false, true);
       for (const type of ["text", "input_text"]) check(user([{ type, text }]), "turn_update", false, true);
     }
     for (const message of [
-      user("引用\n" + content), user(content + "\n问题"), user(" " + content), user(frame(content)),
+      user("引用\n" + content), user(content + "\n问题"), user(frame(content)),
       user([{ type: "text", text: content }, image]), user([{ type: "output_text", text: content }]),
       { ...user(content), name: "demo" }, { ...user(content), toolCallId: "one" },
       { ...user(content), toolCalls: toolCall.toolCalls },
@@ -141,9 +141,9 @@ test("独立 Codex 环境和 Claude 日期快照只扩展投影，引用、混�
 
 test("短时钟、完整时钟和截短快照具有不同的全历史及中断摘要语义", () => {
   for (const text of [compact, compact.padEnd(512), compact.replace("3<", "3: 2026-12-30T00:00:00Z<")])
-    check(user(text), "clock_reminder", true, false, true);
+    check(user(text), "clock_reminder", true, true, true);
   check(user(frame(time)), "clock_reminder", true, true, true);
-  check(user(compact.padEnd(513)), "core", true, false);
+  check(user(compact.padEnd(513)), "clock_reminder", true, true, false);
   check(user("<system-reminder>\n" + time + " …"), "snapshot", true, true);
   for (const text of [
     rich, rich.replaceAll("\n", "\r\n"), rich.replace("model-visible message", "step context"),
@@ -163,7 +163,7 @@ test("时钟帧的混合输入、边界空白、嵌套和非法时间不会被�
     user([{ type: "text", text: compact }, image]), user([{ type: "output_text", text: compact }]),
     { ...user(compact), toolCalls: toolCall.toolCalls }, { ...user(compact), toolCallId: "one" },
     { ...user(compact), name: "clock" }, user(compact + " question"), user(compact.replace("3<", "3: bad<")),
-  ]) check(message, "core", true, false);
+  ]) check(message, "core", false, false);
   check(user("解释\n" + rich), "core", false, false);
   check(user(frame(time.replace("step 3", "step 3x"))), "core", false, false);
 });
@@ -186,7 +186,28 @@ test("MNEMON 完整单段记忆、旧快照、空消息与伪造前缀严格区�
     { ...user(memory), toolCalls: toolCall.toolCalls }, { ...user(memory), toolCallId: "one" },
     user([{ type: "output_text", text: memory }]),
   ]) check(message, "core", false, false);
-  check(user([{ type: "text", text: legacy }, image]), "core", true, false);
+  check(user([{ type: "text", text: legacy }, image]), "core", false, false);
+});
+
+test("截短时钟只兼容固定格式，帧后的真实输入和附加文本仍按原下标提问", () => {
+  for (const header of ["<system-reminder>" + time, "<system-reminder>\r\n" + time + " …"]) {
+    check(user(header), "snapshot", true, true);
+    for (const message of [user(header + "\n请继续"), user(header + " why?"),
+      user([{ type: "text", text: header }, { type: "input_text", text: "请确认" }])]) {
+      check(message, "core", false, false);
+      assert.equal(isUserPrompt(message), true);
+    }
+  }
+});
+
+test("降采样预览及图片仍是回声，附言、文件证据和外链不能被忽略", () => {
+  const preview = { type: "text", text: "Image demo; request preview 20x30px. normalized copy at F:/project/demo.png" };
+  for (const content of [[marker, image], [marker, preview, image], [marker, preview]])
+    check(user(content), "tool_image_echo", true, true);
+  for (const part of [{ ...preview, text: preview.text + " 请继续" }, { ...preview, attachmentDigest: "digest" },
+    { ...image, url: "https://example.org/pic" }, marker])
+    check(user([marker, preview, part]), "core", false, false);
+  assert.equal(isUserPrompt(user([marker, preview, image, { type: "text", text: "问题" }])), true);
 });
 
 test("图片回声只接受标记后紧随的内联图片，用户标记引用、外链、空图和额外文本不吞掉", () => {

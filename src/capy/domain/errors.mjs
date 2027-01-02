@@ -92,13 +92,20 @@ export function toolWaitText(waitMs) {
 
 const TOOL_RESULT_CAUTION = "工具可能已执行，当前连接无法确认结果。请先检查文件或进程状态，避免重复操作。不要重发旧结果。";
 
+// 本地历史或工具证据不足时保留原会话现场。409 表示资源状态冲突，retryable=false
+// 表示客户端不得自动重发可能产生副作用的请求。
+export function localRecoveryConflict(message) {
+  const caution = message.includes(TOOL_RESULT_CAUTION) ? "" : " 请保留原会话和现场。" + TOOL_RESULT_CAUTION;
+  return new CapyError("invalid_request", message + caution, {
+    status: 409, retryable: false, hint: "",
+  });
+}
+
 export function toolHistoryMismatch() {
-  return new CapyError(
-    "invalid_request",
+  return localRecoveryConflict(
     "前文与原会话记录不符，无法核对工具结果。重复发送“继续”或同一问题无法解决这个冲突。"
       + TOOL_RESULT_CAUTION
       + "请从故障前最后一条完整答复选择「在新对话中分支」，或在新对话中引用原对话并重述目标。",
-    { hint: "" }
   );
 }
 
@@ -107,11 +114,9 @@ export function unconfirmedToolResult(prefix = "", timedOutAfterMs) {
   const reason = timedOutAfterMs
     ? `收到结果时，至少一项工具调用已超时，本地等待上限为 ${toolWaitText(timedOutAfterMs)}。`
     : lead || "当前工具桥无法匹配这次返回的结果。可能已超过等待上限、插件已重载，或客户端重复提交了旧结果。";
-  return new CapyError(
-    "invalid_request",
+  return localRecoveryConflict(
     `${reason}${TOOL_RESULT_CAUTION}确认进度后，用新消息说明还要完成哪些步骤。`
       + (timedOutAfterMs ? "下次可拆分长任务，或提前调大 MAGPIE_CAPY_TOOL_WAIT_MS（毫秒）。" : ""),
-    { hint: "" }
   );
 }
 
@@ -319,7 +324,8 @@ export function toOpenAiError(error) {
       message,
       type: openAiErrorType(status),
       code: publicCodeOf(kind),
-      status
+      status,
+      ...(status === 409 && isCapyError(error) && error.retryable === false ? { retryable: false } : {})
     }
   };
 }
@@ -455,6 +461,9 @@ function publicCodeOf(kind) {
 function publicStatusOf(error, kind) {
   if (kind === "not_found")
     return 502;
+  // 已在本地结算的工具结果不能按普通的上游暂不可用重试。
+  if (kind === "upstream_unavailable" && error.status === 409 && error.retryable === false)
+    return 409;
   if (isCapyError(error) && (kind === "upstream_error" || kind === "invalid_request")) {
     if (kind === "upstream_error" && error.status === 404) return 502;
     return errorStatus(error.status, kind);

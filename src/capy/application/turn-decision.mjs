@@ -1,6 +1,6 @@
 import { phaseOfEntry, THREAD_PHASE } from "../domain/thread-fsm.mjs";
 import { findPrefixMismatch, hashDigests, replyDigest, shiftedHistoryOffset } from "./conversation.mjs";
-import { isPassiveUser, isSnapshotOnly, isSystemRole, isTurnUpdate } from "./turn-projection.mjs";
+import { classifyMessage, isPassiveUser, isSnapshotOnly, isSystemRole, isTurnUpdate } from "./turn-projection.mjs";
 
 const STALE_PROBE_MS = 300_000;
 
@@ -69,7 +69,9 @@ function prefixOf(entry, state, { messages, digests, history, derived, deltaInpu
   const repeated = !deltaInput && end > 0 && end === offset && matched;
   if (repeated) {
     if (toolReturn) return reject("repeated_tool");
-    if (entry.forkOf || state.rootBound || history?.repeatsMemoryTurn(entry)) return reject("repeated_input");
+    if (entry.forkOf || state.rootBound || history?.repeatsMemoryTurn(entry)
+      || (history && entry.sentHistory?.coreHash && entry.replyHash && !entry.heldTool && !entry.toolRecovery))
+      return reject("repeated_input");
     if (derived && isSystemRole(messages.at(-1)?.role)) return reject("system_only");
   }
   return { matched, raw, offset, repeated };
@@ -84,6 +86,14 @@ function changedTurn(entry, state, input, invalid) {
     return { action: "recover_tools", probe: "read_only" };
   }
   if (sameScope && history && !input.deltaInput && !input.derived) {
+    const projected = history.projectedBoundary?.(entry);
+    if (projected?.reason) return reject(projected.reason);
+    if (projected && (entry.heldTool || entry.toolRecovery || entry.recoveryAttempt))
+      return reject("tool_history");
+    // 已选中的隔离子支也绑定目录。仅在严格撤下旧记忆后仍能核对同一答复时允许换位。
+    if (projected && entry.recoveryRootHash
+      && (!input.isolated || history.memoryBoundary(entry).echo !== projected.echo))
+      return reject("tool_history");
     const branch = history.independentBranch(entry, input.restarted, invalid.mismatch);
     if (branch) return { ...branch, action: "fork", start: 0, probe: "none", missing: "reject" };
     if (history.previousPrefix(entry, invalid.mismatch)) return reject("previous_prefix");
@@ -122,8 +132,48 @@ export function decideTurn(entry, input) {
   }
   const prefix = prefixOf(entry, state, input);
   if (prefix.action === "reject") return prefix;
-  if (state.requiresInterruptedCheck) return { action: "resume_interrupted", kind: "after_tool_error", probe: "read_only", missing: "reject" };
+  if (state.requiresInterruptedCheck) {
+    if (sameScope && history && !deltaInput && !derived && !toolReturn) {
+      const mismatch = findPrefixMismatch(messages, entry.msgDigests, entry.sentCount, digests);
+      const branch = history.independentBranch(entry, input.restarted, mismatch);
+      if (branch?.kind === "fresh_branch" && branch.distinctPrompt === true) {
+        return {
+          ...branch, action: "fork", start: 0, probe: "none", missing: "reject",
+          invalid: {
+            reason: messages.length < entry.sentCount ? "shorter_than_sent"
+              : messages.length === entry.sentCount ? "same_length_unmatched" : "prefix_changed",
+            prefixMatch: false, mismatch,
+          },
+        };
+      }
+    }
+    return { action: "resume_interrupted", kind: "after_tool_error", probe: "read_only", missing: "reject" };
+  }
   const { matched, raw, offset, repeated } = prefix;
+  if (sameScope && history && !deltaInput && !derived && !toolReturn && !entry.heldTool && !entry.toolRecovery) {
+    const prior = entry.sentHistory;
+    if (prior?.coreHash && matched && !history.coreMatches(prior)) return reject("history_mismatch");
+    if (prior?.coreHash && (matched || history.coreMatches(prior)) && prior.toolChoiceHash !== digests.toolChoiceHash)
+      return reject("tool_history");
+    if (matched && !repeated && offset > 0 && entry.replyHash) {
+      // 追加用户段可以省略答复。若带了回声，则不允许在它之前插入新的核心消息。
+      let firstCore = -1;
+      for (let i = offset; i < messages.length; i++) {
+        const m = messages[i];
+        if (classifyMessage(m, messages[i - 1]) !== "core") continue;
+        if (firstCore < 0) firstCore = i;
+        if (m.role === "assistant") {
+          if (i !== firstCore || m.toolCallId || m.name || replyDigest(m) !== entry.replyHash)
+            return reject("memory_reply");
+          if (i > offset && messages.slice(offset, i).some(item => !isSystemRole(item.role))
+            && history.projectedBoundary?.(entry)) {
+            // 旧前缀原样保留、在答复前增插上下文，也必须走只读换位核验。
+            return changedTurn(entry, state, input, { prefixMatch: true });
+          }
+        }
+      }
+    }
+  }
   if (!sameScope || !(deltaInput || repeated || (messages.length > offset && matched))) {
     if (derived) return reject("derived_scope");
     const reason = !deltaInput && !repeated && messages.length <= entry.sentCount

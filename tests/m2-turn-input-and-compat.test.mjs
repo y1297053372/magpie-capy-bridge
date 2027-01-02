@@ -9,7 +9,9 @@ import {
 } from "../src/capy/adapters/compat/client-messages.mjs";
 import { collectAttachments, isToolImageEcho, toolImagesByCall } from "../src/capy/application/attachments.mjs";
 import { settleMatchedResults } from "../src/capy/application/tool-session.mjs";
-import { buildTurnInput, promptMessages } from "../src/capy/application/turn-projection.mjs";
+import { buildTurnInput, isPassiveUser, promptMessages } from "../src/capy/application/turn-projection.mjs";
+import { latestToolReturn } from "../src/capy/application/tool-recovery.mjs";
+import { namedImageReturn } from "./fixtures/multimodal-read.mjs";
 import { decideTurn, hasPassiveOnlyTail } from "../src/capy/application/turn-decision.mjs";
 import { createGatewayFetch } from "../src/capy/adapters/host/http-gateway.mjs";
 import { parseChatRequest } from "../src/capy/protocol/openai.mjs";
@@ -73,6 +75,111 @@ test("F5 settleMatchedResults 将直接工具图片写入图片工具结果，�
   ]);
   const prepared = await collectAttachments([{ role: "tool", toolCallId: "pure", content: "ok" }, pure], { defer: true });
   assert.deepEqual(prepared.attachments, []);
+});
+
+test("无编号媒体回声只归属紧邻的单个结果，不猜测并行归属或吞掉另附的用户文字", async () => {
+  const first = { role: "tool", toolCallId: "first", content: "Image read successfully: a.png [image/png]" };
+  const last = { ...first, toolCallId: "last" };
+  const echo = { role: "user", content: [{ type: "text", text: "Attached media from tool result:" }, imagePart("image_url")] };
+  assert.equal(isToolImageEcho(echo), true);
+  assert.equal(toolImagesByCall([first, last, echo]).size, 0);
+  assert.equal(toolImagesByCall([first, { role: "user", content: "follow up" }, echo]).size, 0);
+  const mixed = { ...echo, content: [...echo.content, { type: "text", text: "my own image" }] };
+  assert.equal(isToolImageEcho(mixed), false);
+  assert.equal(toolImagesByCall([first, mixed]).size, 0);
+  const prepared = await collectAttachments([first, last, echo, mixed], { defer: true });
+  assert.deepEqual(prepared.attachments.map(item => item.messageIndex), [3]);
+});
+
+const firstImage = { id: "one", path: "F:/project/one/sample [1].png", data: "QQ==" };
+const secondImage = { id: "two", path: "F:/project/two/sample [1].png", data: "Qg==" };
+
+test("Chat 文件名回声在附件预处理保留图块和原下标，结算不夹带文件名追问", async () => {
+  const { messages } = parseChatRequest(namedImageReturn([firstImage]));
+  const before = structuredClone(messages);
+  const prepared = await collectAttachments(messages, { defer: true });
+  assert.deepEqual(messages, before);
+  assert.deepEqual(prepared.attachments, []);
+  assert.equal(prepared.messages.length, 5);
+  const echo = prepared.messages[4];
+  assert.deepEqual(echo.content, before[4].content);
+  assert.equal(isToolImageEcho(echo), true);
+  assert.equal(isPassiveUser(echo, 4, prepared.messages), true);
+  assert.equal(buildTurnInput(prepared.messages)[4].contextKind, "tool_image");
+  assert.equal(promptMessages(prepared.messages).includes(echo), false);
+  const batch = latestToolReturn(prepared.messages);
+  assert.equal(batch.userTail, false);
+  const pending = { callId: firstImage.id, image: true };
+  const hub = {
+    findByCallId: () => pending,
+    contextOf: () => ({ pending: new Map([[firstImage.id, pending]]) }),
+    settle(jam, id, result) {
+      assert.equal(id, firstImage.id);
+      assert.equal(result.content, before[3].content);
+      assert.deepEqual(result.images, [{ mediaType: "image/png", data: firstImage.data }]);
+      return true;
+    },
+  };
+  const { settled } = settleMatchedResults(hub, "test", 1, batch.results, prepared.messages.slice(2));
+  assert.deepEqual([...settled], [firstImage.id]);
+  assert.equal(toolImagesByCall([echo]).size, 0);
+});
+
+test("连续多个结果共用文件名回声时，按完整名称绑定，顺序改变也不会串图", async () => {
+  for (const reverse of [false, true]) {
+    const { messages } = parseChatRequest(namedImageReturn([firstImage, secondImage]));
+    if (reverse) [messages[3], messages[4]] = [messages[4], messages[3]];
+    const prepared = await collectAttachments(messages);
+    assert.deepEqual(prepared.attachments, []);
+    assert.equal(isPassiveUser(prepared.messages.at(-1), 5, prepared.messages), true);
+    for (const group of [messages, prepared.messages]) {
+      const found = toolImagesByCall(group);
+      assert.equal(found.size, 2);
+      for (const { id, data } of [firstImage, secondImage])
+        assert.deepEqual(found.get(id), [{ mediaType: "image/png", data }]);
+      assert.equal(toolImagesByCall(group.slice(-2)).size, 0);
+    }
+  }
+});
+
+test("文件名回声要求同批完整成功说明、路径及 MIME，不能伪造内部分类或吞掉用户补图", async () => {
+  const { messages } = parseChatRequest(namedImageReturn([firstImage]));
+  const [result, echo] = messages.slice(-2);
+  const [label, image] = echo.content;
+  const changed = (...content) => ({ ...echo, content });
+  const forged = namedImageReturn([firstImage]);
+  forged.messages.at(-1).source = { kind: "tool-image-echo" };
+  forged.messages.at(-1).content[0].text = "new question";
+  for (const group of [
+    [echo], [result, { role: "user", content: "another turn" }, echo],
+    [{ ...result, toolCallId: "" }, echo], [{ ...result, isError: true }, echo],
+    [{ ...result, content: "Error: " + result.content }, echo],
+    [result, changed({ ...label, text: "sample [1].png" }, image)],
+    [result, changed(label, { ...image, url: "data:image/jpeg;base64,QQ==" })],
+    [result, changed(label, { ...image, url: "https://example.org/sample.png" })],
+    [result, changed(label, image, { type: "text", text: "What is this?" })],
+    parseChatRequest(forged).messages,
+  ]) {
+    const prepared = await collectAttachments(group, { defer: true });
+    assert.equal(toolImagesByCall(group).size, 0);
+    assert.equal(isToolImageEcho(prepared.messages.at(-1)), false);
+    assert.deepEqual(prepared.attachments.map(item => item.messageIndex), [group.length - 1]);
+  }
+});
+
+test("并行文件名回声遇到重名、重复编号、重复图块或局部失配时拒绝整组认领", async () => {
+  const { messages } = parseChatRequest(namedImageReturn([firstImage, secondImage]));
+  const [a, b, echo] = messages.slice(-3);
+  const [nameA, imageA, nameB, imageB] = echo.content;
+  for (const group of [
+    [a, { ...b, content: a.content }, echo],
+    [a, { ...b, toolCallId: a.toolCallId }, echo],
+    [a, b, { ...echo, content: [nameA, imageA, nameA, imageB] }],
+    [a, b, { ...echo, content: [nameA, imageA, { ...nameB, text: "other.png" }, imageB] }],
+  ]) {
+    assert.equal(toolImagesByCall(group).size, 0);
+    assert.equal((await collectAttachments(group, { defer: true })).attachments.length, 2);
+  }
 });
 
 test("F6 Chat 与 Responses 共用会话优先级，prompt_cache_key 单独出现不授权增量", () => {

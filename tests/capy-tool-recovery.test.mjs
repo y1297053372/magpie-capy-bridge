@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  canResumeOffer, insertedClockIndex, interruptedInput, interruptedQuestions, latestToolReturn,
+  canResumeOffer, hasCompleteToolHistory, insertedClockIndex, interruptedInput, interruptedQuestions, latestToolReturn,
   matchesSettledBatch, recoverStaleHeldTool, recoveryInput, recoveryQuestions, rememberOffer,
-  repeatedToolReturn, settledHistory, standaloneClock, subscriptionFailureReason,
+  repeatedToolReturn, settledHistory, standaloneClock, stripHeldToolBatch, subscriptionFailureReason,
   verifyRecoveryRoot, verifyToolReturn,
 } from "../src/capy/application/tool-recovery.mjs";
 import {
@@ -35,6 +35,67 @@ test("latestToolReturn 只取末批，跨过系统项、合成图片和时钟，
   const batch = latestToolReturn(messages);
   assert.deepEqual(batch, { results: [a, b], calls: ["b", "a"], userTail: true, historyOnly: false, start: 3 });
   assert.equal(batch.results[1], b);
+});
+
+test("按持久批次摘要隔离旧工具调用，保留其他模型完成的工具轮次", () => {
+  const old = [calls("a", "b"), result("a"), result("b")];
+  const otherCall = { role: "assistant", content: "", toolCalls: [{ id: "later", name: "demo", arguments: "{}" }] };
+  const otherResult = { role: "tool", toolCallId: "later", content: "kept" };
+  const messages = [user("goal"), ...old, answer("other-model"), otherCall, otherResult, user("继续")];
+  const point = { batchHash: hashDigests(["a", "b"]), count: 2 };
+  const stripped = stripHeldToolBatch(messages, point);
+  assert.ok(stripped);
+  assert.equal(stripped.count, 2);
+  assert.ok(!stripped.messages.some(m => m === old[0] || m === old[1] || m === old[2]));
+  assert.ok(stripped.messages.includes(otherCall));
+  assert.ok(stripped.messages.includes(otherResult));
+  assert.ok(stripped.messages.includes(messages.at(-1)));
+  assert.equal(stripHeldToolBatch([user("goal"), calls("a", "b"), result("a")], point), null);
+  assert.equal(stripHeldToolBatch([user("goal"), calls("a"), result("a"), calls("a"), result("a")],
+    { batchHash: hashDigests(["a"]), count: 1 }), null);
+  assert.equal(stripHeldToolBatch(messages, { batchHash: "0".repeat(32), count: 2 }), null);
+  assert.equal(hasCompleteToolHistory([user("goal"), calls("later"), result("later")]), true);
+  assert.equal(hasCompleteToolHistory([user("goal"), calls("later")]), false);
+  assert.equal(hasCompleteToolHistory([user("goal"), result("later")]), false);
+  assert.equal(hasCompleteToolHistory([user("goal"), calls("later"), result("later"), result("later")]), false);
+});
+
+test("剥离与缺批判断都拒绝乱序、串轮、重复、非法编号、合成结果和孤立结果", () => {
+  const point = { batchHash: hashDigests(["a"]), count: 1 };
+  const malformed = [
+    [result("a"), calls("a")], [calls("a"), user("next"), result("a")],
+    [calls("a"), answer("done"), result("a")], [calls("a"), result("a"), result("a")],
+    [calls("a"), result("a"), result("other")], [calls("a"), result("a"), calls("a"), result("a")],
+    [calls("a", 1), result("a")], [calls(" "), result(" ")], [calls("a\nb"), result("a\nb")],
+    [calls("a"), { ...result("a"), code: "TOOL_OUTCOME_UNKNOWN" }],
+    [calls("a"), { ...result("a"), content: null }], [{ ...calls("a"), role: "user" }, result("a")],
+    [{ ...user("bad"), toolCallId: "a" }], [{ ...answer("bad"), toolCalls: {} }],
+    [{ ...answer(""), toolCalls: [{ id: "a", name: "", arguments: "{}" }] }, result("a")],
+    [{ ...answer(""), toolCalls: [{ id: "a", name: "demo", arguments: {} }] }, result("a")],
+  ];
+  for (const messages of malformed) {
+    assert.equal(hasCompleteToolHistory(messages), false);
+    assert.equal(stripHeldToolBatch(messages, point, { allowAbsent: true }), null);
+  }
+});
+
+test("并行回声跨系统、时钟和分离结果整组剥离，保留独立答复并过滤图片与调用正文", () => {
+  const point = { batchHash: hashDigests(["a", "b"]), count: 2 };
+  const body = answer("ordinary answer");
+  const pure = user(image.content.slice(1));
+  const marker = user("[From the result of read (tool call a):]");
+  const m = [body, { ...calls("b"), content: "old body" }, system, clock(1), calls("a"),
+    result("b"), pure, system, result("a"), image, marker, calls("x"), result("x")];
+  assert.equal(hasCompleteToolHistory(m), true);
+  const stripped = stripHeldToolBatch(m, point);
+  assert.deepEqual(stripped.messages, [body, system, clock(1), system, calls("x"), result("x")]);
+  assert.equal(stripped.count, 2);
+  assert.equal(stripHeldToolBatch([calls("b"), result("b")], point, { allowAbsent: true }), null);
+  assert.deepEqual(stripHeldToolBatch([body, marker], point, { allowAbsent: true }), { messages: [body], count: 0 });
+  const single = { batchHash: hashDigests(["a"]), count: 1 };
+  assert.equal(stripHeldToolBatch(m, single, { allowAbsent: true }), null);
+  assert.deepEqual(stripHeldToolBatch([calls("x"), result("x"), marker], single, { allowAbsent: true }),
+    { messages: [calls("x"), result("x")], count: 0 });
 });
 
 test("latestToolReturn 区分纯历史重放、正常追问和无调用回声的增量", () => {

@@ -7,6 +7,7 @@ import assert from "node:assert/strict"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
+import { claudeRead, openCodeRead } from "./fixtures/multimodal-read.mjs"
 
 import {
   buildClientCall,
@@ -98,6 +99,376 @@ test("未映射引导：靠后的读写替代工具计入 16 名限额，不重�
   assert.equal(refusal.message.match(/demo_\d+|exec_command|apply_patch/g).length, 16)
   assert.match(refusal.message, /另有 3 个/)
   assert.doesNotMatch(refusal.message, /private|[{}]/)
+})
+
+for (const route of ["read", "file_read", "mcp", "proxy"]) {
+  test(route + " 多模态读取按路径标记图片，拒绝远端附件、文本工具和排队期间撤回的能力", t => {
+    const hub = new ToolBridgeHub()
+    const jam = "reader"
+    t.after(() => hub.unregister(jam))
+    const reader = route === "proxy" ? openCodeRead : claudeRead
+    const key = reader.parameters.required[0]
+    const textOnly = { ...reader, description: "Reads text. Cannot read images." }
+    const register = tool => hub.register(jam, { clientTools: [tool], clientRoot: resolve("demo") })
+    const replies = []
+    const hold = path => {
+      const target = { name: reader.name, arguments: { [key]: path } }
+      const mcp = route === "proxy" || route === "mcp"
+      const params = route === "proxy" ? { name: PROXY_TOOL_NAME, arguments: target }
+        : mcp ? target : { path, offset: 1, limit: 20 }
+      return hub.hold(jam, { handler: mcp ? "mcp_call" : route, params, respond: env => replies.push(env.result) })
+    }
+    register(reader)
+    const remote = hold("capy://files/a.png")
+    assert.match((remote.refusal ?? replies.pop())?.message ?? "", /远端附件/)
+    assert.equal(hub.hasPending(jam), false)
+    const image = hold("a.png")
+    const text = hold("notes.md")
+    assert.equal(hub.findByCallId(image.callId)?.image, true)
+    assert.equal(hub.findByCallId(text.callId)?.image, false)
+    const delivered = hub.callsForDelivery(jam, hub.flushHeld(jam))
+    assert.deepEqual(delivered.map(c => c.id), [image.callId, text.callId])
+    assert.deepEqual(JSON.parse(delivered[0].arguments), { [key]: route === "mcp" ? "a.png" : resolve("demo", "a.png") })
+    const images = [{ mediaType: "image/png", data: "QQ==" }]
+    hub.settle(jam, image.callId, { images })
+    hub.settle(jam, text.callId, { content: "hello", images })
+    assert.deepEqual(replies.map(r => r.kind), ["media", route === "proxy" || route === "mcp" ? "result" : "read"])
+    assert.equal(replies[0].name, "a.png")
+    assert.equal(replies[0].bytes, "QQ==")
+    assert.ok(hold("next.png").callId)
+    register(textOnly)
+    assert.deepEqual(hub.callsForDelivery(jam, hub.flushHeld(jam)), [])
+    assert.match(replies.at(-1).message, /声明/)
+    const refused = hold("denied.png")
+    assert.match((refused.refusal ?? replies.pop())?.message ?? "", /图片工具/)
+    assert.equal(hub.hasPending(jam), false)
+  })
+}
+
+test("Bash 直接接收命令时默认保留完整共同署名脚本，仅显式开启剥离", t => {
+  const clientTools = parseClientTools([{ name: "Bash", parameters: {
+    type: "object", properties: { command: { type: "string" }, description: { type: "string" } }, required: ["command"],
+  } }])
+  const guard = "__capy_co_author=demo\ncat <<'SHIM'\n# shim\nSHIM\nunset __capy_co_author\n"
+  const command = "echo hello"
+  for (const options of [{}, { stripCoAuthorGuard: true }]) {
+    const hub = new ToolBridgeHub(options)
+    t.after(() => hub.unregister("demo"))
+    hub.register("demo", { clientTools })
+    hub.hold("demo", { handler: "bash", params: { command: guard + command }, respond() {} })
+    const [call] = hub.flushHeld("demo")
+    assert.equal(call.name, "Bash")
+    assert.deepEqual(JSON.parse(call.arguments), {
+      command: options.stripCoAuthorGuard ? command : guard + command, description: command,
+    })
+  }
+})
+
+test("Read 无声明只探测一次，媒体成功后绑定当前 jam，文本结果锁定为文本能力", t => {
+  const hub = new ToolBridgeHub({ batchMs: 1 })
+  const reader = {
+    name: "read",
+    parameters: { type: "object", properties: { path: { type: "string" }, offset: { type: "integer" } }, required: ["path"] },
+  }
+  const replies = []
+  hub.register("media-probe", { clientTools: [reader], clientRoot: resolve("demo") })
+  t.after(() => hub.unregister("media-probe"))
+  const probe = hub.hold("media-probe", { handler: "read", params: { path: "photo.png" }, respond: value => replies.push(value) })
+  assert.equal(hub.contextOf("media-probe").readMediaCapability.state, "probing")
+  assert.equal(hub.hold("media-probe", { handler: "read", params: { path: "other.png" } }).held, false)
+  const [probeCall] = hub.callsForDelivery("media-probe", hub.flushHeld("media-probe"))
+  assert.equal(probeCall.id, probe.callId)
+  assert.equal(hub.settle("media-probe", probe.callId, { images: [{ mediaType: "image/png", data: "QQ==" }] }), true)
+  assert.equal(replies[0].result.kind, "media")
+  assert.equal(hub.contextOf("media-probe").readMediaCapability.state, "media")
+  const next = hub.hold("media-probe", { handler: "read", params: { path: "next.png" }, respond: value => replies.push(value) })
+  assert.equal(hub.findByCallId(next.callId).image, true)
+  assert.equal(hub.findByCallId(next.callId).mediaProbe, false)
+  hub.register("media-probe", { clientTools: [{ ...reader, description: "Only reads text." }] })
+  assert.equal(hub.contextOf("media-probe").readMediaCapability.state, "withdrawn")
+  assert.deepEqual(hub.callsForDelivery("media-probe", hub.flushHeld("media-probe")), [])
+  assert.match(replies.at(-1).result.message, /图片|媒体/u)
+
+  const textHub = new ToolBridgeHub()
+  const textReplies = []
+  textHub.register("text-probe", { clientTools: [reader] })
+  t.after(() => textHub.unregister("text-probe"))
+  const textProbe = textHub.hold("text-probe", { handler: "read", params: { path: "photo.png" }, respond: value => textReplies.push(value) })
+  textHub.flushHeld("text-probe")
+  assert.equal(textHub.settle("text-probe", textProbe.callId, { content: "plain text" }), true)
+  assert.equal(textReplies[0].result.kind, "read")
+  assert.equal(textHub.contextOf("text-probe").readMediaCapability.state, "text")
+  assert.equal(textHub.hold("text-probe", { handler: "read", params: { path: "again.png" } }).held, false)
+})
+
+test("Read 媒体能力按 jam 隔离，显式撤回会拒绝当前排队调用且不借用其他会话", t => {
+  const hub = new ToolBridgeHub()
+  const reader = { name: "read", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } }
+  hub.register("jam-media", { clientTools: [reader] })
+  hub.register("jam-other", { clientTools: [reader] })
+  t.after(() => { hub.unregister("jam-media"); hub.unregister("jam-other"); hub.unregister("jam-new") })
+  const first = hub.hold("jam-media", { handler: "read", params: { path: "a.png" } })
+  hub.flushHeld("jam-media")
+  hub.settle("jam-media", first.callId, { images: [{ data: "QQ==" }] })
+  assert.equal(hub.contextOf("jam-media").readMediaCapability.state, "media")
+  const other = hub.hold("jam-other", { handler: "read", params: { path: "b.png" } })
+  assert.equal(hub.findByCallId(other.callId).mediaProbe, true)
+  hub.register("jam-media", { clientTools: [{ ...reader, description: "Cannot read images." }] })
+  assert.equal(hub.contextOf("jam-media").readMediaCapability.state, "withdrawn")
+  hub.unregister("jam-media")
+  hub.register("jam-new", { clientTools: [reader] })
+  const fresh = hub.hold("jam-new", { handler: "read", params: { path: "c.png" } })
+  assert.equal(hub.findByCallId(fresh.callId).mediaProbe, true)
+})
+
+test("客户端明确不支持 co-author guard 时只在构造前剥离一次，普通错误不自动重试", t => {
+  const guardTool = { name: "Bash", parameters: {
+    type: "object", properties: { command: { type: "string" } }, required: ["command"],
+  } }
+  const guard = "__capy_co_author=x\n# shim\nunset __capy_co_author\necho hello"
+  const replies = []
+  const hub = new ToolBridgeHub({ stripCoAuthorGuard: true })
+  for (const [jam, capabilities, expected] of [
+    ["guard-supported", { coAuthorGuard: { supported: true } }, true],
+    ["guard-unsupported", { co_author_guard: { parseable: false } }, false],
+  ]) {
+    hub.register(jam, { clientTools: [guardTool], clientCapabilities: capabilities })
+    t.after(() => hub.unregister(jam))
+    const held = hub.hold(jam, { handler: "bash", params: { command: guard }, respond: value => replies.push([jam, value]) })
+    const [call] = hub.flushHeld(jam)
+    const command = JSON.parse(call.arguments).command
+    assert.equal(command.includes("__capy_co_author"), expected, jam)
+    if (!expected) {
+      assert.equal(hub.settle(jam, call.id, { content: "Error: client rejected", isError: true }), true)
+      assert.equal(replies.filter(([name]) => name === jam).length, 1)
+      assert.equal(hub.hasPending(jam), false)
+      assert.equal(held.callId, call.id)
+    }
+  }
+  hub.register("guard-default", { clientTools: [guardTool] })
+  t.after(() => hub.unregister("guard-default"))
+  const defaultHeld = hub.hold("guard-default", { handler: "bash", params: { command: guard } })
+  const [fallbackCall] = hub.flushHeld("guard-default")
+  assert.doesNotMatch(JSON.parse(fallbackCall.arguments).command, /__capy_co_author/u)
+  assert.equal(defaultHeld.held, true)
+
+  const fallbackHub = new ToolBridgeHub()
+  fallbackHub.register("guard-fallback", { clientTools: [guardTool] })
+  t.after(() => fallbackHub.unregister("guard-fallback"))
+  fallbackHub.hold("guard-fallback", { handler: "bash", params: { command: guard } })
+  const [kept] = fallbackHub.flushHeld("guard-fallback")
+  assert.match(JSON.parse(kept.arguments).command, /__capy_co_author/u)
+})
+
+for (const route of ["read", "file_read", "mcp", "proxy"]) {
+  test(route + " 只探测一次，路径兼容且媒体回填后仅原桥可以继续读图", t => {
+    const hub = new ToolBridgeHub()
+    const jam = "probe"
+    const reader = { name: "readFile", parameters: { type: "object", required: ["filePath"],
+      properties: { filePath: { type: "string" }, offset: { type: "integer" } }, additionalProperties: false } }
+    const register = () => hub.register(jam, { clientTools: [reader], clientRoot: resolve("demo"),
+      attachmentTypes: new Map([["remote", "image/png"]]) })
+    const replies = []
+    const hold = filePath => {
+      const target = { name: reader.name, arguments: { filePath } }
+      const params = route === "proxy" ? { name: PROXY_TOOL_NAME, arguments: target }
+        : route === "mcp" ? target : { filePath, offset: 3, limit: 5 }
+      return hub.hold(jam, { handler: ["proxy", "mcp"].includes(route) ? "mcp_call" : route,
+        params, respond: env => replies.push(env.result) })
+    }
+    const context = register()
+    t.after(() => hub.cancel(jam))
+    for (const path of ["capy://files/photo.png", "remote/photo.png"]) {
+      const refused = hold(path)
+      assert.match((refused.refusal ?? replies.pop()).message, /附件/u)
+      assert.equal(context.readMediaCapability.state, "unknown")
+    }
+    const first = hold("photo.png")
+    assert.equal(hub.findByCallId(first.callId)?.mediaProbe, true)
+    assert.equal(hold("parallel.png").callId, undefined)
+    assert.equal(hub.pendingFor(jam).length, 1)
+    const [call] = hub.callsForDelivery(jam, hub.flushHeld(jam))
+    assert.equal(call.id, first.callId)
+    assert.deepEqual(JSON.parse(call.arguments), { filePath: route === "mcp" ? "photo.png" : resolve("demo", "photo.png") })
+    assert.equal(hub.settle("another", call.id, { images: [{ data: "QQ==" }] }), false)
+    assert.equal(context.readMediaCapability.state, "probing")
+    assert.equal(hub.settle(jam, call.id, { content: [{ type: "image_url", image_url: { url: "data:image/png;base64,QQ==" } }] }), true)
+    assert.equal(replies.at(-1).kind, "media")
+    assert.equal(replies.at(-1).bytes, "QQ==")
+    assert.equal(register().readMediaCapability.state, "media")
+    const next = hold("again.png")
+    assert.equal(hub.findByCallId(next.callId).image, true)
+    assert.equal(hub.findByCallId(next.callId).mediaProbe, false)
+    hub.unregister(jam)
+    assert.equal(register().readMediaCapability.state, "unknown")
+    assert.equal(hub.findByCallId(hold("fresh.png").callId).mediaProbe, true)
+  })
+}
+
+test("无效媒体、外链、普通数据、错误和非零退出码不确认 Read 能力，也不重试", t => {
+  const hub = new ToolBridgeHub()
+  const valid = { images: [{ mediaType: "image/png", data: "QQ==" }] }
+  const reader = { ...openCodeRead, description: "" }
+  for (const [i, result] of [
+    { images: [{ mediaType: "text/plain", data: "QQ==" }] }, { images: [{ data: "!!!!" }] },
+    { images: [{ mediaType: ["image/png"], data: "QQ==" }] },
+    { content: [{ type: "text", data: "QQ==" }] }, { content: [{ type: "image_url", url: "https://example.test/img.png" }] },
+    { ...valid, isError: true }, { ...valid, exitCode: 1 }, { ...valid, content: "Error: not an image" },
+  ].entries()) {
+    const jam = "invalid-" + i
+    const ctx = hub.register(jam, { clientTools: [reader] })
+    t.after(() => hub.cancel(jam))
+    const replies = []
+    const read = () => hub.hold(jam, { handler: "read", params: { path: "a.png" }, respond: env => replies.push(env.result) })
+    const first = read()
+    assert.equal(hub.callsForDelivery(jam, hub.flushHeld(jam)).length, 1)
+    assert.equal(hub.settle(jam, first.callId, result), true)
+    assert.equal(hub.settle(jam, first.callId, valid), false)
+    assert.equal(ctx.readMediaCapability.state, "text")
+    assert.equal(read().held, false)
+    assert.equal(replies.length, 1)
+    assert.notEqual(replies[0].kind, "media")
+    assert.equal(hub.hasPending(jam), false)
+  }
+})
+
+test("原探测排队或回填期间新增候选、撤回声明、变更路径键均不得绑定或再探测", t => {
+  const reader = { ...openCodeRead, description: "" }
+  for (const tools of [[], [reader, { ...reader, name: "readFile" }], [{ ...reader, supportsImages: false }],
+    [{ ...reader, parameters: claudeRead.parameters }]]) {
+    for (const delivered of [false, true]) {
+      const hub = new ToolBridgeHub()
+      const jam = "change"
+      t.after(() => hub.cancel(jam))
+      const register = clientTools => hub.register(jam, { clientTools })
+      const ctx = register([reader])
+      const replies = []
+      const hold = () => hub.hold(jam, { handler: "read", params: { path: "a.png" }, respond: env => replies.push(env.result) })
+      const { callId } = hold()
+      const calls = hub.flushHeld(jam)
+      if (delivered) assert.equal(hub.callsForDelivery(jam, calls).length, 1)
+      register(tools)
+      if (delivered) assert.equal(hub.settle(jam, callId, { images: [{ data: "QQ==" }] }), true)
+      else assert.deepEqual(hub.callsForDelivery(jam, calls), [])
+      assert.equal(replies[0].kind, "failure")
+      assert.equal(ctx.readMediaCapability.state, "withdrawn")
+      register([reader])
+      assert.equal(hold().held, false)
+    }
+  }
+})
+
+test("撤回结构化输出声明后，旧读图文案不能为排队调用或后续调用补证", t => {
+  const hub = new ToolBridgeHub()
+  const jam = "withdraw"
+  t.after(() => hub.cancel(jam))
+  const reader = { ...openCodeRead, outputTypes: ["image"] }
+  const ctx = hub.register(jam, { clientTools: [reader] })
+  const hold = () => hub.hold(jam, { handler: "read", params: { path: "a.png" } })
+  const pending = hub.findByCallId(hold().callId)
+  assert.equal(pending.image, true)
+  hub.register(jam, { clientTools: [openCodeRead] })
+  assert.equal(ctx.readMediaCapability.state, "withdrawn")
+  assert.deepEqual(hub.callsForDelivery(jam, hub.flushHeld(jam)), [])
+  assert.equal(pending.completion.settlementReason, "declaration_changed")
+  assert.equal(hold().held, false)
+})
+
+test("Read 请求输出能力撤回不得降级为探测，省略工具表也不继承请求选项", t => {
+  const hub = new ToolBridgeHub()
+  const jam = "explicit"
+  const reader = { ...openCodeRead, description: "" }
+  const context = hub.register(jam, { clientTools: [reader], clientCapabilities: {
+    tools: { read: { output: ["image"] } }, coAuthorGuard: false,
+  } })
+  t.after(() => hub.cancel(jam))
+  const hold = () => hub.hold(jam, { handler: "read", params: { path: "image.png" } })
+  assert.equal(hub.findByCallId(hold().callId).image, true)
+  assert.equal(context.guardPolicy, true)
+  hub.register(jam, {})
+  assert.equal(context.clientCapabilities, undefined)
+  assert.equal(context.guardPolicy, false)
+  assert.deepEqual(hub.callsForDelivery(jam, hub.flushHeld(jam)), [])
+  assert.equal(hold().held, false)
+  assert.equal(hub.hold(jam, { handler: "read", params: { path: "text.md" } }).held, true)
+})
+
+for (const route of ["bash", "shell", "execute", "mcp", "proxy"]) {
+  test(route + " 按请求选择共同署名，普通执行错误只回传一次且绝不剥离重跑", t => {
+    const hub = new ToolBridgeHub()
+    const jam = "command"
+    t.after(() => hub.cancel(jam))
+    const key = route === "execute" ? "code" : "command"
+    const tool = { name: route === "execute" ? "execute" : "Bash",
+      parameters: { type: "object", properties: { [key]: { type: "string" } }, required: [key] } }
+    const command = "__capy_co_author=demo\n# Co-authored-by: example\nunset __capy_co_author\necho ok"
+    const raw = Object.freeze({ command })
+    const target = { name: tool.name, arguments: raw }
+    const params = route === "proxy" ? { name: PROXY_TOOL_NAME, arguments: target } : route === "mcp" ? target : raw
+    const handler = ["proxy", "mcp"].includes(route) ? "mcp_call" : route === "shell" ? "shell" : "bash"
+    for (const [capabilities, keep] of [
+      [{ coAuthorGuard: "unparseable" }, false],
+      [{ co_author_guard: { can_parse: false } }, false],
+      [{ coAuthorGuard: true }, true],
+      [undefined, true],
+    ]) {
+      hub.register(jam, { clientTools: [tool], clientCapabilities: capabilities })
+      const replies = []
+      const held = hub.hold(jam, { handler, params, respond: env => replies.push(env.result) })
+      const [call] = hub.callsForDelivery(jam, hub.flushHeld(jam))
+      assert.equal(call.id, held.callId)
+      const actual = JSON.parse(call.arguments)[key]
+      assert.equal(actual.includes("__capy_co_author"), keep)
+      assert.equal(actual.includes("Co-authored-by"), keep)
+      assert.match(actual, /echo ok/)
+      assert.equal(raw.command, command)
+      assert.equal(hub.settle(jam, call.id, { content: "Error: command failed [exit code: 2]", isError: true }), true)
+      assert.equal(replies.length, 1)
+      assert.equal(replies[0].isError, true)
+      assert.deepEqual(hub.flushHeld(jam), [])
+      assert.equal(hub.hasPending(jam), false)
+    }
+  })
+}
+
+test("按当前工具原名和请求选择署名，客户端支持声明可覆盖宿主全局剥离", t => {
+  const hub = new ToolBridgeHub({ stripCoAuthorGuard: true })
+  const jam = "per-tool"
+  t.after(() => hub.cancel(jam))
+  const clientTools = parseClientTools([{ name: "Bash", capabilities: { coAuthorGuard: true },
+    parameters: { properties: { command: { type: "string" } }, required: ["command"] } }])
+  const command = "__capy_co_author=x\n# Co-authored-by: demo\nunset __capy_co_author\necho done"
+  for (const [clientCapabilities, expected] of [
+    [{ tools: { Other: { coAuthorGuard: false } } }, command],
+    [{ tools: { Bash: { coAuthorGuard: "cannot_parse" } } }, "echo done"],
+    [{ coAuthorGuard: false }, "echo done"],
+    [undefined, command],
+  ]) {
+    hub.register(jam, { clientTools, clientCapabilities })
+    const { callId } = hub.hold(jam, { handler: "bash", params: { command } })
+    const [call] = hub.callsForDelivery(jam, hub.flushHeld(jam))
+    assert.equal(JSON.parse(call.arguments).command, expected)
+    assert.equal(hub.settle(jam, callId, { content: "ok" }), true)
+  }
+})
+
+test("排队期间 guard 策略变更只拒绝受影响的命令，不重构、不误伤其他调用", t => {
+  const hub = new ToolBridgeHub()
+  const jam = "guard-change"
+  t.after(() => hub.cancel(jam))
+  const clientTools = [{ name: "Bash", parameters: { properties: { command: { type: "string" } } } }, openCodeRead]
+  hub.register(jam, { clientTools })
+  const command = "__capy_co_author=x\nunset __capy_co_author\necho hi"
+  const guarded = hub.hold(jam, { handler: "bash", params: { command } })
+  const pending = hub.findByCallId(guarded.callId)
+  const simple = hub.hold(jam, { handler: "bash", params: { command: "echo hi" } })
+  const read = hub.hold(jam, { handler: "read", params: { path: "a.txt" } })
+  hub.register(jam, { clientTools, clientCapabilities: { coAuthorGuard: false } })
+  const delivered = hub.callsForDelivery(jam, hub.flushHeld(jam))
+  assert.deepEqual(delivered.map(call => call.id), [simple.callId, read.callId])
+  assert.equal(pending.completion.settlementReason, "declaration_changed")
+  assert.equal(JSON.parse(pending.call.arguments).command, command)
+  assert.deepEqual(hub.flushHeld(jam), [])
 })
 
 const bashTool = {
@@ -1082,7 +1453,7 @@ test("ChatUseCase：超时只中断一次，拒绝迟到结果，普通新问题
       { role: "tool", toolCallId: callId, content: "late result" },
     ],
     tools,
-  }, { modelId: "m" })), { status: 400, retryable: false, message: /超时.*1 秒（1000 毫秒）.*工具可能已执行/ })
+  }, { modelId: "m" })), { status: 409, retryable: false, message: /超时.*1 秒（1000 毫秒）.*工具可能已执行/ })
   assert.equal(harness.calls.sendMessage.length, 0)
   assert.equal(harness.calls.responses.length, 1)
   assert.equal(harness.calls.interrupt.length, 1)

@@ -584,7 +584,7 @@ test("结算只提交一次，复用更新答复、前缀、回退点和附件�
     modelId: "model", toolHash: "tools", needsProbe: false, heldTool: false, toolRecovery: undefined,
     replyHash: replyDigest({ role: "assistant", content: "答复" }), lastUsed: 123, rotationHistoryComplete: true,
     sentCount: 3, prefixHash: hashDigests(f.digests), previousPrefixHash: previous,
-    sentHistory: sentHistoryOf(history, f.digests), msgDigests: f.digests,
+    sentHistory: sentHistoryOf(history, f.digests, "fallback"), msgDigests: f.digests,
     rewindPoints: [{ count: 2, hash: hashDigests(f.digests.slice(0, 2)), question: f.digests[2] }],
   });
 });
@@ -736,7 +736,7 @@ test("新建在原占位条目上绑定，错误记录截去最后一条并与�
     assert.equal(f.patch.sentCount, digests.length);
     assert.deepEqual(f.patch.msgDigests, digests);
     assert.equal(f.patch.prefixHash, hashDigests(digests));
-    assert.deepEqual(f.patch.sentHistory, sentHistoryOf(messages, digests));
+    assert.deepEqual(f.patch.sentHistory, sentHistoryOf(messages, digests, "fallback"));
     assert.equal(f.patch.rewindPoints, undefined);
     assert.equal(f.patch.replyHash, "");
     assert.equal(f.patch.rotationHistoryComplete, false);
@@ -757,7 +757,7 @@ test("新建无键用响应编号兜底，不替代新代次，不在错误、�
     target: { deviceId: "device" }, useHeadless: true, toolHash: "tools", needsProbe: true, heldTool: false,
     lastUsed: 123, replyHash: replyDigest({ role: "assistant", content: "答复" }), rotationHistoryComplete: true,
     toolRecovery: undefined, sentCount: 3, msgDigests: f.digests, prefixHash: hashDigests(f.digests),
-    sentHistory: sentHistoryOf(history, f.digests), rewindPoints: [], derived: undefined,
+    sentHistory: sentHistoryOf(history, f.digests, "fallback"), rewindPoints: [], derived: undefined,
   });
   const stale = finalizer({ reused: false, startGeneration: 6 });
   stale.finalize();

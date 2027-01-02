@@ -17,6 +17,7 @@ import {
   hashMessages,
   lastUserText,
   messageDigestsOf,
+  replyDigest,
   sentHistoryOf,
 } from "../src/capy/application/conversation.mjs";
 import { sniffToolPrefix } from "../src/capy/application/tool-sniff.mjs";
@@ -28,6 +29,8 @@ import { cleanupOwnedJam } from "../src/capy/application/thread-state.mjs";
 import { buildDeltaPrompt } from "../src/capy/domain/chat.mjs";
 import { contextUsageSample } from "../src/capy/domain/context-usage.mjs";
 import { CapyError } from "../src/capy/domain/errors.mjs";
+
+const historyConflict = { status: 409, retryable: false, message: /工具可能已执行.*检查文件或进程状态/u };
 
 const session = {
   accountId: "tester",
@@ -460,7 +463,7 @@ for (const directory of ["", "F:/project/private-directory"]) {
   }
 }
 
-test("派生隔离：无目录和两个已知目录互不借用，声明会话仍按标识复用", async () => {
+test("派生隔离：无目录和两个已知目录互不借用，声明会话核对目录后复用", async () => {
   const f = derivedFixture();
   const messages = f.history("shared");
   for (const clientWorkDir of ["F:/project/demo-a", "F:/project/demo-b", ""])
@@ -472,7 +475,12 @@ test("派生隔离：无目录和两个已知目录互不借用，声明会话�
   assert.equal(f.calls.send[0].jamId, "jam_1_2");
   const conversation = { sessionId: "declared", clientFingerprint: "same-client" };
   await f.turn(messages, "strong", { conversation, clientWorkDir: "F:/project/demo-a" });
-  await f.turn([...messages, f.reply, { role: "user", content: "more" }], "strong-more", { conversation, clientWorkDir: "F:/project/demo-b" });
+  const next = [...messages, f.reply, { role: "user", content: "more" }];
+  await assert.rejects(f.turn(next, "wrong-root", { conversation, clientWorkDir: "F:/project/demo-b" }),
+    { ...historyConflict, message: /原会话的工作目录.*工具可能已执行.*检查文件或进程状态/ });
+  assert.equal(f.calls.send.length, 1);
+  assert.equal(f.registry().getResponse("wrong-root"), undefined);
+  await f.turn(next, "strong-more", { conversation, clientWorkDir: "F:/project/demo-a" });
   assert.equal(f.calls.create.length, 4);
   assert.equal(f.calls.send[1].jamId, "jam_1_4");
 });
@@ -748,7 +756,7 @@ test("历史整理：有明确标识，用户改写早期问题且补充后文�
   const messages = f.history("followup");
   await f.turn(messages, "base", run);
   const changed = [{ ...f.first, content: "changed-task" }, ...messages.slice(1), f.reply, { role: "user", content: "more" }];
-  await assert.rejects(f.turn(changed, "edited", run), { status: 400 });
+  await assert.rejects(f.turn(changed, "edited", run), historyConflict);
   assert.equal(f.registry().getResponse("base").busy, false);
   assert.equal(f.registry().getResponse("edited"), undefined);
   assert.equal(f.calls.create.length, 1);
@@ -768,7 +776,7 @@ const turnCases = [
   { name: "完整前缀", kind: "matched", start: 3 },
   { name: "系统移位", kind: "system_shift", start: 4, shift: true },
   { name: "陈旧前缀", kind: "matched", start: 3, stale: true, probe: "standard" },
-  { name: "重复主支", kind: "repeated", start: 2, repeat: true },
+  { name: "重复主支", reason: "repeated_input", repeat: true },
   { name: "记忆换位", kind: "memory_shift", start: 4, indexes: [4, 6, 7], memory: true, probe: "read_only" },
   { name: "历史整理", kind: "reconciled", start: 1, compact: true, probe: "standard" },
   { name: "回退改问", kind: "rewind", start: 0, edit: true, probe: "read_only" },
@@ -777,7 +785,7 @@ const turnCases = [
   { name: "旧回退位置", rollback: true, reason: "previous_prefix" },
   { name: "回声失配", edit: true, badEcho: true, reason: "rewind_mismatch" },
   { name: "旧记忆证据不足", memory: true, badEcho: true, reason: "memory_reply" },
-  { name: "回声失配且系统消息之后仅有更新", memory: true, badEcho: true, splitTail: true, reason: "snapshot_only" },
+  { name: "回声失配且系统消息之后仅有更新", memory: true, badEcho: true, splitTail: true, reason: "memory_reply" },
 ];
 
 async function turnCase(c) {
@@ -834,7 +842,7 @@ for (const c of turnCases) {
       uploads.push([start, end, indexes && [...indexes]]);
       return [];
     } });
-    if (c.reason) await assert.rejects(submit, { status: 400 });
+    if (c.reason) await assert.rejects(submit, ["memory_reply", "rewind_mismatch"].includes(c.reason) ? historyConflict : { status: 400 });
     else assert.equal((await submit).at(-1).type, "done");
     const fork = c.kind === "rewind";
     assert.deepEqual(uploads, c.reason ? [] : [[c.start, undefined, c.indexes]]);
@@ -1043,7 +1051,7 @@ test("动态上下文：不放行改写、缺失回声、多问或未知附加�
   ]) {
     const input = structuredClone([...f.base, f.ask("third"), runtimeMemory("current"), runtimeContext()]);
     edit(input);
-    await assert.rejects(f.turn(input, "denied"), { status: 400 });
+    await assert.rejects(f.turn(input, "denied"), reason === "memory_no_question" ? { status: 400, message: /快照/ } : historyConflict);
     assert.equal(events.at(-1)?.reason, reason);
     assert.equal(f.original.busy, false);
     assert.equal(f.original.sentCount, 184);
@@ -1085,7 +1093,7 @@ test("动态上下文：缺少记忆摘要时说明缺口，即使只收到一�
   f.restart();
   const events = [];
   f.options().logger = { event: (name, fields) => { if (name === "history_resume_blocked") events.push(fields.reason); } };
-  await assert.rejects(f.turn([...f.next, runtimeContext()], "blocked"), { status: 400 });
+  await assert.rejects(f.turn([...f.next, runtimeContext()], "blocked"), historyConflict);
   assert.deepEqual(events, ["memory_missing"]);
   await assert.rejects(f.turn([...f.first, f.reply, runtimeClock], "clock"), { status: 400 });
   assert.equal(f.calls.send.length, 0);
@@ -1103,7 +1111,7 @@ test("双端压缩：只有检查点文字而无提交证据，不触发线程�
   const entry = f.registry().getResponse("first-memory");
   f.restart();
   const input = [f.ask("<compacted-summary>fact</compacted-summary>"), f.reply, f.ask("follow")];
-  await assert.rejects(f.turn(input, "unknown-checkpoint"), { status: 400 });
+  await assert.rejects(f.turn(input, "unknown-checkpoint"), historyConflict);
   assert.deepEqual([f.calls.create.length, f.calls.get.length, f.calls.send.length, f.calls.interrupt.length], [1, 0, 0, 0]);
   assert.equal(f.registry().getResponse("first-memory").jamId, entry.jamId);
 });
@@ -1123,12 +1131,12 @@ test("动态上下文：重载后目录变化或上传期间目录失效时阻�
   f.restart();
   const original = f.registry().getResponse("first-memory");
   const input = [...f.next, runtimeContext()];
-  await assert.rejects(f.turn(input, "different", { clientWorkDir: "F:/project/another" }), { status: 400 });
+  await assert.rejects(f.turn(input, "different", { clientWorkDir: "F:/project/another" }), historyConflict);
   assert.equal(f.calls.get.length, 0);
   let root = clientWorkDir;
   await assert.rejects(f.turn(input, "changed", {
     clientWorkDir, currentClientRoot: () => root, uploadFiles: async () => { root = ""; return []; },
-  }), { status: 400 });
+  }), historyConflict);
   assert.equal(original.busy, false);
   assert.deepEqual([f.calls.create.length, f.calls.send.length, f.calls.interrupt.length], [1, 0, 0]);
   await f.turn(input, "valid", { clientWorkDir });
@@ -1144,12 +1152,12 @@ test("动态上下文：旧记录只按原前缀核对目录，损坏的目录�
     else delete prior.rootHash;
     f.restart();
     const clientWorkDir = "F:/project/demo";
-    await assert.rejects(f.turn(f.next, "blind", { clientWorkDir }), { status: 400 });
+    await assert.rejects(f.turn(f.next, "blind", { clientWorkDir }), historyConflict);
     const run = { clientWorkDir, verifiedRoot: prefix => {
       assert.deepEqual(prefix, f.first.slice(0, -1));
       return clientWorkDir;
     } };
-    if (invalid) await assert.rejects(f.turn(f.next, "invalid", run), { status: 400 });
+    if (invalid) await assert.rejects(f.turn(f.next, "invalid", run), historyConflict);
     else await f.turn(f.next, "verified", run);
     assert.equal(f.calls.send.length, invalid ? 0 : 1);
   }
@@ -1223,16 +1231,18 @@ for (const reload of [false, true]) {
 test("记忆快照换位：旧问题、工具、答复或新快照不符时不发送", async () => {
   const f = await memoryShiftFixture();
   const original = f.registry().getResponse("first-memory");
+  const removeQuestion = a => a.splice(51, 1);
   for (const change of [
     a => { a[1].content = "edited"; }, a => { a[7].toolCalls[0].arguments = '{"n":1}'; },
     a => { a[8].content = "other"; }, a => { a[8].isError = true; },
     a => { a[50].content = "other"; }, a => { a.splice(50, 1); },
-    a => { a.splice(51, 1); }, a => { a.pop(); }, a => { a[52].content = "MNEMON RUNTIME MEMORY SNAPSHOT\nordinary"; },
+    removeQuestion, a => { a.pop(); }, a => { a[52].content = "MNEMON RUNTIME MEMORY SNAPSHOT\nordinary"; },
     a => { a[51] = runtimeMemory("another"); }, a => { a.splice(7, 0, f.ask("extra")); },
   ]) {
     const input = structuredClone(f.next);
     change(input);
-    await assert.rejects(f.turn(input, "bad-memory"), { status: 400 });
+    await assert.rejects(f.turn(input, "bad-memory"), change === removeQuestion
+      ? { status: 400, message: /快照/ } : historyConflict);
     assert.equal(f.registry().getResponse("first-memory"), original);
     assert.equal(original.busy, false);
     assert.equal(original.sentCount, 51);
@@ -1245,7 +1255,7 @@ test("记忆快照换位：旧快照缺少摘要或摘要损坏时保留保护",
     const f = await memoryShiftFixture();
     f.snapshot().entries[0].sentHistory.withoutMemory = invalid;
     f.restart();
-    await assert.rejects(f.turn(f.next, "missing-memory"), { status: 400 });
+    await assert.rejects(f.turn(f.next, "missing-memory"), historyConflict);
     assert.equal(f.calls.send.length, 0);
     assert.equal(f.registry().getResponse("first-memory").sentCount, 51);
   }
@@ -1461,7 +1471,7 @@ for (const mode of ["legacy", "missing-echo", "changed-echo", "history-edit", "s
     if (mode === "snapshot") input.splice(-1, 1, timeSnapshot);
     if (mode === "oversize") input.push(f.question("x".repeat(1e6)));
     const before = structuredClone(f.snapshot());
-    await assert.rejects(f.turn(input, "bad"), { status: 400 });
+    await assert.rejects(f.turn(input, "bad"), ["snapshot", "oversize"].includes(mode) ? { status: 400 } : historyConflict);
     assert.deepEqual(f.snapshot(), before);
     assert.equal(f.registry().getResponse("old").busy, false);
     assert.deepEqual([f.calls.create.length, f.calls.send.length, f.calls.get.length, f.calls.interrupt.length], [1, 5, 0, 0]);
@@ -1529,7 +1539,7 @@ test("回退分支：只保留最近 16 个核对点，过早的编辑不能靠�
   f.restart();
   const entry = f.registry().getResponse("old");
   assert.equal(entry.rewindPoints.length, 16);
-  await assert.rejects(f.turn(f.edited, "too-old"), { status: 400 });
+  await assert.rejects(f.turn(f.edited, "too-old"), historyConflict);
   assert.equal(f.calls.create.length, 1);
   assert.equal(f.calls.get.length, 0);
   assert.equal(entry.busy, false);
@@ -1539,7 +1549,7 @@ test("回退分支：损坏的核对点不能授权重建，完整前缀仍可�
   const f = await rewindFixture();
   f.snapshot().entries[0].rewindPoints[0].count = -1;
   f.restart();
-  await assert.rejects(f.turn(f.edited, "invalid"), { status: 400 });
+  await assert.rejects(f.turn(f.edited, "invalid"), historyConflict);
   await f.turn([...f.old, f.reply, f.question("new")], "ok");
   assert.equal(f.registry().getResponse("ok"), f.registry().getResponse("old"));
   assert.equal(f.calls.create.length, 1);
@@ -1627,7 +1637,7 @@ for (const restart of [false, true]) {
       if (mode === "shifted") changed.unshift({ role: "developer", content: "shift" });
       const next = { role: "user", content: "new-question" };
       const edited = mode === "rewind" ? [f.first, f.reply, next] : [...changed, f.reply, next];
-      await assert.rejects(f.turn(edited, "edited", run), e => e.status === 400 && /改写|回退|编辑/u.test(e.message));
+      await assert.rejects(f.turn(edited, "edited", run), { ...historyConflict, message: /(?:改写|回退|编辑).*工具可能已执行.*检查文件或进程状态/u });
       assert.deepEqual(f.snapshot(), before);
       assert.equal(f.registry().getResponse("edited"), undefined);
       assert.equal(f.registry().getResponse("base"), entry);
@@ -1701,7 +1711,7 @@ for (const shape of ["legacy", "malformed", "oversized"]) {
     const entry = f.registry().getResponse("base");
     assert.equal(entry.sentHistory, undefined);
     const next = { role: "user", content: "more" };
-    await assert.rejects(f.turn([...f.history("changed"), f.reply, next], "bad", run), { status: 400 });
+    await assert.rejects(f.turn([...f.history("changed"), f.reply, next], "bad", run), historyConflict);
     assert.equal(entry.busy, false);
     await f.turn([...history, f.reply, next], "good", run);
     assert.equal(f.registry().getResponse("good"), entry);
@@ -1727,7 +1737,7 @@ for (const mode of ["first-only", "same-opening", "last-echo", "contiguous"]) {
       "last-echo": [{ ...f.first, content: "changed" }, f.reply, second],
       contiguous: [f.first, { ...second, content: "changed" }],
     }[mode];
-    await assert.rejects(f.turn(input, "rewound", run), { status: 400 });
+    await assert.rejects(f.turn(input, "rewound", run), historyConflict);
     assert.equal(f.registry().getResponse("base").busy, false);
     assert.equal(f.registry().getResponse("rewound"), undefined);
     assert.deepEqual([f.calls.create.length, f.calls.send.length, f.calls.get.length], [1, 0, 0]);
@@ -1756,7 +1766,7 @@ for (const restart of [false, true]) {
     if (restart) f.restart();
     const entry = f.registry().getResponse("base");
     const next = { role: "user", content: "after" };
-    await assert.rejects(f.turn([{ ...f.first, content: "edited" }, opening, next], "bad", run), { status: 400 });
+    await assert.rejects(f.turn([{ ...f.first, content: "edited" }, opening, next], "bad", run), historyConflict);
     assert.equal(entry.busy, false);
     assert.equal(f.registry().getResponse("bad"), undefined);
     assert.deepEqual([f.calls.create.length, f.calls.get.length, f.calls.send.length], [1, 0, 0]);
@@ -1798,7 +1808,7 @@ for (const count of [0, 16, 17]) {
   test(`历史整理：失配后尾部 ${count} 条用户消息，越界时不能丢弃映射并重发`, async () => {
     const f = await probeFixture();
     const messages = [
-      { role: "assistant", content: "earlier" },
+      { role: "assistant", content: "ok" },
       ...Array.from({ length: count }, (_, i) => ({ role: "user", content: "question-" + i })),
     ];
     let probes = 0;
@@ -1812,7 +1822,7 @@ for (const count of [0, 16, 17]) {
       assert.match(f.calls.send[0].input.text, /question-0[\s\S]*question-15/u);
       assert.equal(f.entry.busy, false);
     } else {
-      await assert.rejects(result, { status: 400 });
+      await assert.rejects(result, historyConflict);
       assert.equal(probes, 0);
       await f.checkRelease();
     }
@@ -1824,7 +1834,11 @@ test("历史整理：用户正文提及摘要和快照不改变会话归属", as
   f.app.getJam = async () => ({ status: "idle" });
   const text = "解释 /compact 和 MNEMON RUNTIME MEMORY SNAPSHOT 的区别，写一段摘要";
   const messages = [{ role: "assistant", content: "older" }, { role: "user", content: text }];
-  await collect(f.chat.stream(session, { model: "m", messages }, { conversationKey: f.key }));
+  const send = () => collect(f.chat.stream(session, { model: "m", messages }, { conversationKey: f.key }));
+  await assert.rejects(send(), historyConflict);
+  assert.equal(f.calls.send.length, 0);
+  messages[0].content = "ok";
+  await send();
   assert.equal(f.calls.create.length, 1);
   assert.equal(f.calls.send[0].jamId, f.entry.jamId);
   assert.ok(f.calls.send[0].input.text.includes(text));
@@ -1853,7 +1867,7 @@ test("compaction 导致前缀失配且线程空闲时原地接续同一 jam（�
   await assert.rejects(request([
     { role: "user", content: "[summary] 此前对话已摘要压缩" },
     { role: "assistant", content: "明白" },
-  ]), { status: 400 });
+  ]), historyConflict);
   await request([{ role: "user", content: "q2" }, { role: "assistant", content: "a2" }]);
   assert.equal(calls.create.length, 1, "compaction 失配不再新建 jam 重发全历史");
   assert.equal(calls.send.length, 1);
@@ -1889,7 +1903,7 @@ test("compaction 对账：末尾整块 user 消息（真实问题 + 时间/记�
   await assert.rejects(request([
     { role: "user", content: "[summary] 此前对话已摘要压缩" },
     { role: "assistant", content: "明白" },
-  ]), { status: 400 });
+  ]), historyConflict);
   await request([{ role: "user", content: "q2" }, { role: "assistant", content: "a2" }]);
   assert.equal(calls.create.length, 1, "仍原地复用同一 jam");
   assert.equal(calls.send.length, 1);
@@ -2440,14 +2454,17 @@ test("ChatUseCase：同会话并发请求占用时返回 503，不新建线程",
   assert.equal(calls.send.length, 0);
 });
 
-test("ChatUseCase：同一会话重复发送相同消息时复用同一线程，不新建线程", async () => {
+test("ChatUseCase：拒绝重复输入，核对答复后同文追问仍复用原线程", async () => {
   const { app, calls } = makeApp();
   const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
   const { chat } = makeChat({ app, realtime: makeRealtime(), conversations });
   const messages = [{ role: "user", content: "hi" }];
   await collect(chat.stream(session, { model: "m", messages }, { modelId: "m", conversation: { sessionId: "s1" } }));
   assert.equal(calls.create.length, 1);
-  await collect(chat.stream(session, { model: "m", messages }, { modelId: "m", conversation: { sessionId: "s1" } }));
+  const send = messages => collect(chat.stream(session, { model: "m", messages }, { modelId: "m", conversation: { sessionId: "s1" } }));
+  await assert.rejects(send(messages), { status: 400, message: /相同输入/ });
+  assert.equal(calls.send.length, 0);
+  await send([...messages, { role: "assistant", content: "ok" }, ...messages]);
   assert.equal(calls.create.length, 1);
   assert.equal(calls.send.length, 1);
   assert.equal(calls.send[0].jamId, "jam_1");
@@ -3079,7 +3096,7 @@ test("附件按消息归属投递：复用线程本轮没有新附件时不传 f
 
 test("ChatUseCase：复用线程的新用户消息直接发原文，不再带 assistant 回声与列表包装", async () => {
   const { app, calls } = makeApp();
-  const realtime = makeRealtime();
+  const realtime = makeRealtime({ reply: "上一轮很长的回答…" });
   const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
   const { chat } = makeChat({ app, realtime, conversations });
   await collect(chat.stream(session, {
@@ -3311,11 +3328,12 @@ test("用量边界：预检异常释放锁，限流不继续发送或补查", as
 test("用量边界：上轮回复被改写时不轮换，不把改写文本当作可重建依据", async () => {
   const f = await rotationFixture();
   const [first, reply, next] = f.history;
-  await collect(f.turn([first, { ...reply, content: "edited-answer" }, next]));
+  const before = structuredClone(f.entry);
+  await assert.rejects(collect(f.turn([first, { ...reply, content: "edited-answer" }, next])), historyConflict);
   assert.equal(f.calls.create.length, 1);
-  assert.equal(f.calls.send[0].input.text, "next");
-  assert.equal(f.rotations().at(-1).payload.reason, "incomplete_history");
-  assert.equal(f.entry.rotationHistoryComplete, false);
+  assert.equal(f.calls.send.length, 0);
+  assert.deepEqual(f.rotations(), []);
+  assert.deepEqual(f.entry, before);
   assert.deepEqual(f.reads, { usage: 0, state: 0 });
   await f.checkOld();
 });
@@ -3462,16 +3480,29 @@ for (const state of ["busy", "waiting", "missing", "unknown"]) {
 }
 
 for (const route of ["previous", "delta", "rewrite", "missing-reply", "duplicate", "over-budget"]) {
-  test(`轮换保护：${route} 缺乏重建依据时只复用旧线程`, async () => {
+  test(`轮换保护：${route} 缺乏重建依据时不切换线程`, async () => {
     const f = await rotationFixture();
     // 两条增量路径不依赖日志器，也必须独立拦住丢历史的轮换。
     const incremental = route === "previous" || route === "delta";
     if (incremental) f.chat.options.logger = undefined;
     const [first, reply, next] = f.history;
+    if (route === "over-budget") {
+      reply.content = "a".repeat(1_000_000);
+      f.entry.replyHash = replyDigest(reply);
+    }
     const stream = route === "missing-reply" ? f.turn([first, next])
       : route === "duplicate" ? f.turn([first])
-      : route === "over-budget" ? f.turn([first, { ...reply, content: "a".repeat(1_000_000) }, next])
+      : route === "over-budget" ? f.turn([first, reply, next])
       : f.follow(route, { responseId: "next-response" });
+    if (route === "duplicate") {
+      await assert.rejects(collect(stream), { status: 400, message: /相同输入/ });
+      assert.equal(f.calls.create.length, 1);
+      assert.equal(f.calls.send.length, 0);
+      assert.equal(f.conversations.getResponse("next-response"), undefined);
+      assert.deepEqual(f.rotations(), []);
+      await f.checkOld();
+      return;
+    }
     await collect(stream);
     assert.equal(f.calls.create.length, 1);
     assert.deepEqual(f.calls.send.map(c => c.jamId), [f.original]);

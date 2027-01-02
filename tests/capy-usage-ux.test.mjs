@@ -10,10 +10,14 @@ import { collectDiagnostics, formatDoctorReport, proxySummary, runtimeInfo } fro
 import { CapyAppClient } from "../src/capy/adapters/capy/app-client.mjs";
 import { CAPY_UPDATE_MANIFEST_URL, FALLBACK_DESKTOP_VERSION } from "../src/capy/adapters/capy/client-version.mjs";
 import { CapyPublicClient } from "../src/capy/adapters/capy/public-client.mjs";
+import { ModelSnapshotStore } from "../src/capy/adapters/capy/model-snapshot-store.mjs";
 import { HeadlessDeviceRuntime } from "../src/capy/adapters/capy/device-tunnel.mjs";
+import { RealtimeClient } from "../src/capy/adapters/capy/realtime-client.mjs";
 import { MemoryCache } from "../src/capy/adapters/platform/memory-cache.mjs";
 import { detectSqliteRuntime } from "../src/capy/adapters/platform/sqlite-adapter.mjs";
 import { ChatUseCase } from "../src/capy/application/chat.mjs";
+import { invocationScopeOf } from "../src/capy/application/invocations.mjs";
+import { RESTART_RETURN_NOTICE } from "../src/capy/application/tool-recovery.mjs";
 import { ToolBridgeHub } from "../src/capy/application/tool-bridge.mjs";
 import { buildUsage, money, UsageUseCase, withDeviceWindow } from "../src/capy/application/usage.mjs";
 import { CapyError, createAdsNotLoadedError } from "../src/capy/domain/errors.mjs";
@@ -230,7 +234,7 @@ function offlineAccount(uid = "demo") {
   });
 }
 
-function withPlugin(t, run, { models, appModels, balance, option, options } = {}) {
+function withPlugin(t, run, { models, appModels, routing, balance, option, options } = {}) {
   return withState(async (dir, env) => {
     const overrides = {
       ...env, MAGPIE_CAPY_COMPACTION_BRIDGE: "0", MAGPIE_CAPY_PROVIDER_ID: "capy",
@@ -246,9 +250,9 @@ function withPlugin(t, run, { models, appModels, balance, option, options } = {}
     const app = CapyAppClient.prototype;
     const api = CapyPublicClient.prototype;
     const network = t.mock.method(globalThis, "fetch", async () => { throw new Error("禁止联网"); });
-    t.mock.method(app, "sessionJwt", async () => "offline");
+    t.mock.method(app, "sessionJwt", async clerk => clerk.sessionId);
     t.mock.method(app, "listAppModels", appModels ?? (async () => []));
-    t.mock.method(app, "listModelsRouting", async () => ({}));
+    t.mock.method(app, "listModelsRouting", routing ?? (async () => ({})));
     t.mock.method(api, "listModels", models ?? (async () => [{ id: "paid" }]));
     t.mock.method(api, "usage", async () => ({ tokens: { inputTokens: 4 } }));
     t.mock.method(api, "balance", balance ?? (async () => ({ remainingDollars: 0 })));
@@ -267,6 +271,251 @@ function withPlugin(t, run, { models, appModels, balance, option, options } = {}
     }
   });
 }
+
+const adsId = "sample/previous-ads";
+const baseline = [{ id: "paid" }, { id: adsId, ads: true, free: true, reasoningModes: ["high"] }];
+const routes = (...ids) => ({ credentials: [{ ticks: [{ models: ids.map(entryId => ({ entryId })) }] }] });
+const offline = async () => { throw new Error("private-fixture-marker"); };
+
+function seedCatalog(dir) {
+  const store = new ModelSnapshotStore({ dir });
+  store.save(baseline);
+  const original = fs.readFileSync(store.file(), "utf8");
+  return { store, unchanged: () => assert.equal(fs.readFileSync(store.file(), "utf8"), original) };
+}
+
+async function gatewayModels(loader) {
+  const response = await loader.fetch("https://example.invalid/v1/models");
+  assert.equal(response.status, 200);
+  return (await response.json()).data.map(item => item.id).sort();
+}
+
+test("重叠宿主枚举模型不争用设备，Responses 冷引用仅确认一次，下一轮按需连接", t => {
+  const options = { proxy: false, prewarmDevice: true, deviceId: "", realtime: true };
+  const connections = [];
+  const text = "生成进度".repeat(2048);
+  let reload;
+  const device = { id: "offline-device", connected: true };
+  const runtime = HeadlessDeviceRuntime.prototype;
+  t.mock.method(runtime, "ensure", async function (_session, signal) {
+    connections.push({ runtime: this, signal });
+    return device;
+  });
+  t.mock.method(runtime, "storedId", async () => device.id);
+  t.mock.method(runtime, "peek", () => device);
+  t.mock.method(CapyAppClient.prototype, "getContextUsage", async () => undefined);
+  const create = t.mock.method(CapyAppClient.prototype, "createJam", async (_auth, _org, { jamId }) =>
+    ({ id: jamId, primaryMachine: { kind: "device" }, ask: null }));
+  t.mock.method(RealtimeClient.prototype, "stream", async function* ({ onSubscribed, jamId }) {
+    onSubscribed();
+    if (connections.length === 1) {
+      yield { type: "delta", text };
+      await reload();
+      const hub = connections[0].runtime.toolBridge;
+      const held = hub.hold(jamId, {
+        invocationId: "demo-write", scope: invocationScopeOf("demo@offline", "offline", device.id),
+        handler: "write", params: { path: "done.txt", content: "done" }, respond: assert.fail,
+      });
+      assert.ok(held.held);
+    } else yield { type: "delta", text: "ok" };
+    yield { type: "done" };
+  });
+  return withPlugin(t, async old => {
+    const getAuth = offlineAccount();
+    let next, loader;
+    reload = async () => {
+      next = await CapyAuthPlugin({ magpie: {} }, options);
+      loader = await next.auth.loader(getAuth);
+      assert.ok((await next.provider.models({}, { auth: await getAuth() })).paid);
+      assert.deepEqual(await gatewayModels(loader), ["paid"]);
+      assert.equal(connections.length, 1);
+    };
+    const initial = [{ role: "user", content: "write sample" }];
+    const send = (loader, input, previous_response_id, session = "old") => loader.fetch("https://example.invalid/v1/responses", {
+      method: "POST", headers: { "x-magpie-session": session },
+      body: JSON.stringify({ model: "paid", input, previous_response_id,
+        tools: [{ type: "function", name: "write", parameters: { type: "object",
+          properties: { path: { type: "string" }, content: { type: "string" } }, required: ["path", "content"] } }] }),
+    });
+    try {
+      const original = await send(await old.auth.loader(getAuth), initial);
+      const first = await original.json();
+      assert.equal(original.status, 200, first.error?.message);
+      const call = first.output.find(item => item.type === "function_call");
+      assert.equal(first.output[0].content[0].text, text);
+      assert.equal(call.name, "write");
+      assert.equal(connections.length, 1);
+      assert.equal(connections[0].runtime.closed, false);
+      assert.ok(connections[0].runtime.toolBridge.findByCallId(call.call_id));
+      await old.dispose();
+      assert.equal(connections[0].runtime.closed, true);
+      const output = { type: "function_call_output", call_id: call.call_id, output: "demo output" };
+      const full = [...initial, ...first.output, output];
+      assert.equal((await send(loader, [output], first.id)).status, 409);
+      assert.equal((await send(loader, full, first.id, "other")).status, 409);
+      const ack = await send(loader, full, first.id);
+      const body = await ack.json();
+      assert.equal(ack.status, 200, body.error?.message);
+      assert.equal(body.output[0].content[0].text, RESTART_RETURN_NOTICE);
+      assert.equal((await send(loader, full, first.id)).status, 409);
+      assert.equal(connections.length, 1);
+      assert.equal(create.mock.callCount(), 1);
+      const fresh = await send(loader, initial, undefined, "fresh");
+      assert.equal(fresh.status, 200);
+      assert.equal((await fresh.json()).output[0].content[0].text, "ok");
+      assert.equal(connections.length, 2);
+      assert.notEqual(connections[0].runtime, connections[1].runtime);
+      assert.ok(connections.every(c => c.signal instanceof AbortSignal && !c.signal.aborted));
+    } finally {
+      await next?.dispose();
+    }
+  }, { options });
+});
+
+test("App 双源失败时 provider、GET /models 和聊天共用完整快照，保留推理档且日志不含异常原文", t => {
+  const log = t.mock.method(console, "error", () => {});
+  const stream = t.mock.method(ChatUseCase.prototype, "stream", async function* () {
+    yield { type: "delta", text: "ok" };
+    yield { type: "done" };
+  });
+  return withPlugin(t, async (plugin, dir) => {
+    const { unchanged } = seedCatalog(dir);
+    const getAuth = offlineAccount();
+    const models = await plugin.provider.models({}, { auth: await getAuth() });
+    assert.deepEqual(Object.keys(models).sort(), ["paid", adsId]);
+    assert.equal(models[adsId].free, true);
+    const loader = await plugin.auth.loader(getAuth);
+    assert.deepEqual(await gatewayModels(loader), ["paid", adsId]);
+    const response = await loader.fetch("https://example.invalid/v1/chat/completions", {
+      method: "POST", body: JSON.stringify({
+        model: "capy/" + adsId, reasoning_effort: "high", messages: [{ role: "user", content: "demo" }]
+      })
+    });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).model, adsId);
+    const run = stream.mock.calls[0].arguments[2];
+    assert.equal(run.modelId, adsId);
+    assert.equal(run.adsModel, true);
+    assert.equal(run.reasoningMode, "high");
+    unchanged();
+    const messages = log.mock.calls.map(call => call.arguments[0]).filter(line => line.includes("model_catalog_degraded"));
+    assert.equal(messages.length, 3);
+    assert.ok(messages.every(line => JSON.parse(line).modelCount === 2));
+    assert.doesNotMatch(messages.join(""), /private-fixture-marker|previous-ads/);
+  }, { appModels: offline, routing: offline });
+});
+
+test("App 两源交替失败、空表与无效路由只补充目录，完整刷新后允许下线最后一个广告模型", t => {
+  let appModels = offline, routing = async () => routes("sample/routing-ads");
+  return withPlugin(t, async (plugin, dir) => {
+    const { store, unchanged } = seedCatalog(dir);
+    const getAuth = offlineAccount();
+    const provider = async () => plugin.provider.models({}, { auth: await getAuth() });
+    assert.deepEqual(Object.keys(await provider()).sort(), ["paid", adsId, "sample/routing-ads"]);
+    unchanged();
+    appModels = async () => [{ id: "sample/app" }];
+    routing = offline;
+    const union = ["paid", "sample/app", adsId, "sample/routing-ads"];
+    const loader = await plugin.auth.loader(getAuth);
+    assert.deepEqual(await gatewayModels(loader), union);
+    unchanged();
+    for (const body of [
+      {}, { credentials: [] }, routes(), { credentials: [{ ticks: "broken" }] },
+      { credentials: [...routes("paid").credentials, { status: "unavailable" }] }
+    ]) {
+      routing = async () => body;
+      assert.deepEqual(await gatewayModels(loader), union);
+      unchanged();
+    }
+    routing = async () => routes("paid");
+    for (const list of [[], [{ id: "paid", unavailable: true }], [{ id: "paid" }, null]]) {
+      appModels = async () => list;
+      assert.deepEqual(await gatewayModels(loader), union);
+      unchanged();
+    }
+    appModels = async () => [{ id: "sample/app" }];
+    assert.deepEqual(Object.keys(await provider()).sort(), ["paid", "sample/app"]);
+    assert.deepEqual(store.load().map(m => m.id).sort(), ["paid", "sample/app"]);
+    assert.deepEqual(await gatewayModels(loader), ["paid", "sample/app"]);
+  }, { appModels: () => appModels(), routing: () => routing() });
+});
+
+test("公开源失败、空表与部分结果保留快照和可用 App 条目，恢复后更新磁盘", t => {
+  let models = offline;
+  return withPlugin(t, async (plugin, dir) => {
+    const { store, unchanged } = seedCatalog(dir);
+    const loader = await plugin.auth.loader(offlineAccount());
+    assert.deepEqual(await gatewayModels(loader), ["paid", "sample/app", adsId]);
+    unchanged();
+    models = async () => [];
+    assert.deepEqual(await gatewayModels(loader), ["paid", "sample/app", adsId]);
+    unchanged();
+    models = async () => [null, { id: "new" }];
+    assert.deepEqual(await gatewayModels(loader), ["new", "paid", "sample/app", adsId]);
+    unchanged();
+    models = async () => [{ id: "new" }];
+    assert.deepEqual(await gatewayModels(loader), ["new", "sample/app"]);
+    assert.deepEqual(store.load().map(m => m.id).sort(), ["new", "sample/app"]);
+  }, { models: () => models(), appModels: async () => [{ id: "sample/app" }], routing: async () => routes("new") });
+});
+
+test("连续降级时可见目录不能挡住新快照，旧快照的免费标记不覆盖实时收费声明", t =>
+  withPlugin(t, async (plugin, dir) => {
+    const getAuth = offlineAccount();
+    const loader = await plugin.auth.loader(getAuth);
+    assert.deepEqual(await gatewayModels(loader), ["paid"]);
+    const store = new ModelSnapshotStore({ dir });
+    store.save([{ id: "paid", free: true }, baseline[1]]);
+    const original = fs.readFileSync(store.file(), "utf8");
+    const models = await plugin.provider.models({}, { auth: await getAuth() });
+    assert.equal(models.paid.free, undefined);
+    assert.equal(models[adsId].free, true);
+    assert.equal(fs.readFileSync(store.file(), "utf8"), original);
+  }, { appModels: offline, routing: offline })
+);
+
+test("取票失败与公开源离线时使用快照，公开源鉴权失败仍返回过期", t => {
+  let models = offline;
+  t.mock.method(ChatUseCase.prototype, "sessionJwt", async () => { throw new CapyError("session_expired", "offline"); });
+  return withPlugin(t, async (plugin, dir) => {
+    const { unchanged } = seedCatalog(dir);
+    const getAuth = offlineAccount();
+    const loader = await plugin.auth.loader(getAuth);
+    assert.deepEqual(await gatewayModels(loader), ["paid", adsId]);
+    models = async () => { throw new CapyError("session_expired", "offline"); };
+    await assert.rejects(plugin.provider.models({}, { auth: await getAuth() }), { signIn: "expired" });
+    assert.equal((await loader.fetch("https://example.invalid/v1/models")).status, 401);
+    unchanged();
+  }, { models: () => models() });
+});
+
+test("无快照时降级目录不落盘，恢复后缓存到期再降级也不能续期或覆盖快照", t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  let appModels = async () => [], routing = offline;
+  return withPlugin(t, async (plugin, dir) => {
+    const store = new ModelSnapshotStore({ dir });
+    const loader = await plugin.auth.loader(offlineAccount());
+    assert.deepEqual(await gatewayModels(loader), ["paid"]);
+    assert.equal(fs.existsSync(store.file()), false);
+    appModels = async () => [{ id: "paid" }];
+    routing = async () => routes("paid", adsId);
+    assert.deepEqual(await gatewayModels(loader), ["paid", adsId]);
+    const original = fs.readFileSync(store.file(), "utf8");
+    const save = t.mock.method(ModelSnapshotStore.prototype, "save");
+    assert.deepEqual(await gatewayModels(loader), ["paid", adsId]);
+    assert.equal(save.mock.callCount(), 0);
+    now += 300_001;
+    routing = offline;
+    assert.deepEqual(await gatewayModels(loader), ["paid", adsId]);
+    assert.equal(fs.readFileSync(store.file(), "utf8"), original);
+    assert.equal(save.mock.callCount(), 0);
+    routing = async () => routes("paid", "sample/new-ads");
+    assert.deepEqual(await gatewayModels(loader), ["paid", "sample/new-ads"]);
+    assert.deepEqual(store.load().map(m => m.id).sort(), ["paid", "sample/new-ads"]);
+    assert.equal(save.mock.callCount(), 1);
+  }, { appModels: () => appModels(), routing: () => routing() });
+});
 
 test("auth.usage 合并公共与 App 目录，零余额只影响付费模型", t => withPlugin(t, async plugin => {
   const card = await plugin.auth.usage(offlineAccount());
@@ -302,6 +551,8 @@ test("auth.usage 目录失败不跨账号使用落盘快照，仍保留余额接
   assert.ok(!card.windows.some(w => w.name === "免费模型"));
   assert.equal((await plugin.auth.usage(offlineAccount("expired"))).signIn, "expired");
 }, {
+  appModels: async id => id === "first" ? [{ id: "other-free" }] : [],
+  routing: async () => routes("other-free"),
   models: async id => {
     if (id === "first") return [{ id: "other-free", free: true }];
     throw new Error("offline");

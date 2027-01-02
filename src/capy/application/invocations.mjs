@@ -18,7 +18,7 @@ const DEFAULT_TTL_MS = 30 * 60_000;
 const DEFAULT_MAX_RECORDS = 256;
 const SETTLEMENT_RETRY_MS = [25, 100, 400];
 const REASONS = new Set([
-  "client_result", "upstream_cancel", "tool_timeout", "missing_result", "declaration_changed",
+  "client_result", "upstream_cancel", "upstream_abandoned", "tool_timeout", "missing_result", "declaration_changed",
   "unregister", "caller_abort", "fail_all", "tool_failure", "device_result",
 ]);
 
@@ -30,9 +30,42 @@ function digest(parts) {
   return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 }
 
+export function invocationScopeOf(account, orgId, deviceId) {
+  return digest([account, orgId, deviceId]);
+}
+
+const hash = value => typeof value === "string" && /^[a-f0-9]{64}$/u.test(value);
+
+// 交付单逐项依附原占位，沿用同一把文件锁、代次、TTL 和容量。批次头只取不可变字段，
+// 不含 hostClosed、busy、状态或恢复占位。核对时必须从当前会话快照重新计算。
+function deliveryBatch(entry) {
+  const point = entry.toolRecovery;
+  return digest([entry.accountKey, entry.orgId, entry.key, entry.jamId, entry.modelId, entry.targetKey,
+    entry.target?.workspace?.root, entry.conversationHash, entry.ownerHash, entry.generation, entry.revision,
+    entry.nodeId, entry.prefixHash, entry.sentCount, entry.sentHistory?.hash, entry.sentHistory?.coreHash,
+    entry.replyHash, point.scope, point.batchId, point.bridgeEpoch, point.ownerResponseHash,
+    point.rootHash, point.batchHash, point.count]);
+}
+
+function deliverySeal(row, proof) {
+  return digest([row.key, row.lookupKey, row.signature, row.nonce, row.jamHash, row.scopeHash,
+    proof.version, proof.offered, proof.batch, proof.callHash, proof.deliveryId, proof.rootHash, proof.startedAt]);
+}
+
+function validDelivery(row) {
+  const proof = row.delivery;
+  return proof?.version === 1 && proof.offered === true && Object.keys(proof).length === 8
+    && hash(row.jamHash) && hash(row.scopeHash) && hash(proof.batch) && hash(proof.callHash) && hash(proof.rootHash)
+    && Number.isSafeInteger(proof.deliveryId) && proof.deliveryId > 0 && Number.isFinite(proof.startedAt)
+    && (row.state !== "pending" || row.at === proof.startedAt)
+    && proof.seal === deliverySeal(row, proof);
+}
+
 function validRecord(item) {
-  const hash = (value) => typeof value === "string" && /^[a-f0-9]{64}$/u.test(value);
   return item && hash(item.key) && hash(item.lookupKey) && hash(item.signature)
+    && ((item.jamHash === undefined && item.scopeHash === undefined) || (hash(item.jamHash) && hash(item.scopeHash)))
+    && (item.delivery === undefined || validDelivery(item))
+    && (item.recovery === undefined || (item.delivery && item.state === "completed" && hash(item.recovery)))
     && (item.outputKey === undefined || hash(item.outputKey))
     && (item.nonce === undefined || (typeof item.nonce === "string" && /^[a-f0-9]{16,64}$/u.test(item.nonce)))
     && Number.isFinite(item.at) && (item.state === "pending" || item.state === "completed");
@@ -48,6 +81,7 @@ export class InvocationLedger {
   records = new Map();
   warned = false;
   diskUnavailable = false;
+  fileSeen = false;
   lockFile;
 
   constructor(file, { now = Date.now, ttlMs = DEFAULT_TTL_MS, maxRecords = DEFAULT_MAX_RECORDS, onWarn } = {}) {
@@ -99,16 +133,21 @@ export class InvocationLedger {
           throw new Error("invalid record");
         const { key, lookupKey, signature, nonce = key, state, at } = item;
         next.set(key, { key, lookupKey, signature, nonce, state, at,
+          ...item.jamHash ? { jamHash: item.jamHash, scopeHash: item.scopeHash } : {},
+          ...item.delivery ? { delivery: Object.freeze(item.delivery) } : {},
+          ...item.recovery ? { recovery: item.recovery } : {},
           ...(state === "completed" && item.outputKey ? { outputKey: item.outputKey } : {}) });
       }
       this.records = next;
+      this.fileSeen = true;
       return true;
     } catch (error) {
-      if (error?.code === "ENOENT") {
+      // 已经见过账本后文件消失也属于读取失败，不能清空已登记的占位。
+      if (!this.fileSeen && error?.code === "ENOENT") {
         this.records.clear();
         return true;
       }
-      if (error?.code === "EISDIR" || error?.code === "ENOTDIR") {
+      if (!this.fileSeen && (error?.code === "EISDIR" || error?.code === "ENOTDIR")) {
         this.diskUnavailable = true;
         this.warn("调用防重路径不可用，当前进程仍会使用内存防重");
         return true;
@@ -196,11 +235,69 @@ export class InvocationLedger {
       }
       const item = {
         key, lookupKey: this.lookupKeyOf(scope, invocationId), signature: itemSignature,
+        jamHash: digest([jamId]), scopeHash: digest([scope]),
         nonce: randomBytes(12).toString("hex"), state: "pending", at: now
       };
       this.records.set(key, item);
       return { item, created: true, changed: true };
     });
+  }
+
+  // 会话核对点已提交、卡片即将发出。任一项失去原占位时，整批都不能作为重启证明。
+  offer(entry, items) {
+    const batch = deliveryBatch(entry);
+    return this.update(now => {
+      for (const item of items) {
+        const row = this.records.get(item.ledgerKey?.key);
+        if (!row || row.delivery || row.state !== "pending" || row.at <= now - this.ttl || row.at > now
+          || row.nonce !== item.ledgerKey.nonce || row.signature !== item.signature
+          || row.jamHash !== digest([entry.jamId]) || row.scopeHash !== digest([item.scope])) return;
+        const proof = { version: 1, offered: true, batch, callHash: digest([item.callId]),
+          deliveryId: item.deliveryId, rootHash: item.invocationRootHash, startedAt: row.at };
+        proof.seal = deliverySeal(row, proof);
+        if (!validDelivery({ ...row, delivery: proof })) return;
+        this.records.set(row.key, { ...row, delivery: Object.freeze(proof) });
+      }
+      return { changed: true };
+    })?.changed === true;
+  }
+
+  // 不从磁盘复活 pending、响应目标或结果缓存。只读预检和最终锁内消费使用同一套条件。
+  matchDelivery(entry, ids, now, receipt) {
+    if (this.diskUnavailable || !ids.size || ids.size !== entry.toolRecovery.count) return;
+    const jam = digest([entry.jamId]);
+    const batch = deliveryBatch(entry);
+    const remaining = new Set(Array.from(ids, id => digest([id])));
+    const rows = [];
+    const serials = new Set();
+    for (const row of this.records.values()) {
+      if (row.at <= now - this.ttl) continue;
+      // 旧表无法排除跨实例预留。新版按 jam 检查，不能被另一 scope 的新占用绕过。
+      if (row.state === "pending" && !row.jamHash) return;
+      if (row.jamHash !== jam) continue;
+      const proof = row.delivery;
+      if (row.state !== "pending" && proof?.batch !== batch) continue;
+      if (proof?.batch !== batch || row.state !== (receipt ? "completed" : "pending")
+        || row.recovery !== receipt || proof.startedAt <= now - this.ttl || proof.startedAt > now
+        || !remaining.delete(proof.callHash) || serials.has(proof.deliveryId)
+        || (rows.length && row.scopeHash !== rows[0].scopeHash)) return;
+      serials.add(proof.deliveryId);
+      rows.push(row);
+    }
+    if (remaining.size) return;
+    return { rows, stamp: digest(rows.map(row => row.delivery.seal).sort()) };
+  }
+
+  consumeDelivery(entry, ids, stamp, receipt, current) {
+    return this.update(now => {
+      const match = this.matchDelivery(entry, ids, now);
+      if (!match || match.stamp !== stamp || !current()) return;
+      for (const row of match.rows) {
+        this.records.delete(row.key);
+        this.records.set(row.key, { ...row, state: "completed", at: now, recovery: receipt });
+      }
+      return { changed: true };
+    })?.changed === true;
   }
 
   complete(item, onSuperseded) {
@@ -219,7 +316,7 @@ export class InvocationLedger {
       const current = this.records.get(item.key);
       if (!current || current.nonce !== item.nonce)
         return { superseded: true };
-      if (current.state !== "pending")
+      if (current.state !== "pending" || (completedAt === null && current.delivery))
         return;
       this.records.delete(item.key);
       // 同一毫秒完成时也按完成顺序淘汰。
@@ -252,6 +349,7 @@ export class InvocationLedger {
       if (!this.lock.owns(owner))
         return false;
       fs.renameSync(temp, this.file);
+      this.fileSeen = true;
       staged = false;
       return true;
     } catch {
@@ -302,9 +400,12 @@ export class InvocationRegistry {
   bytes = 0;
   ledger;
   constructor(options = {}) {
-    const { now = Date.now, resultTtlMs = DEFAULT_TTL_MS, resultMaxBytes = 32 * 1024 * 1024, invocationLedgerFile, onWarn } = options;
+    const { now = Date.now, resultTtlMs = DEFAULT_TTL_MS, resultMaxBytes = 32 * 1024 * 1024, invocationLedgerFile, onWarn,
+      abandonedResetGraceMs = 10_000, abandonedPollGraceMs = 35_000 } = options;
     this.outputs = new ToolOutputCache(options);
     this.now = now;
+    this.abandonedResetGraceMs = abandonedResetGraceMs;
+    this.abandonedPollGraceMs = abandonedPollGraceMs;
     this.ttl = resultTtlMs;
     this.maxBytes = resultMaxBytes;
     this.ledger = invocationLedgerFile ? new InvocationLedger(invocationLedgerFile, { now, ttlMs: resultTtlMs, onWarn }) : null;
@@ -345,10 +446,48 @@ export class InvocationRegistry {
         return item.timedOutAfterMs;
     }
   }
-  // 续聊必须核实整批。隧道在加入桥队列之前就可能已为同一线程预留了调用。
+  // 只有已入桥的队列项才能按监听者判活。隧道预留、异步探针和设备直执行仍可能在运行。
+  isActivePending(entry) {
+    return entry.clientState !== "queued" || !this.isAbandoned(entry);
+  }
   hasPendingForJam(jamId) {
-    for (const item of this.pending.values()) if (item.jamId === jamId) return true;
+    for (const item of this.pending.values()) if (item.jamId === jamId && this.isActivePending(item)) return true;
     return false;
+  }
+  recordDelivery(entry, items) {
+    if (!this.ledger || !items.every(item => item?.invocationId)) return true;
+    const point = entry.toolRecovery;
+    return Boolean(items.length === point.count && items.every(item => item.offered && !item.settled
+      && item.delivery?.checkpoint === point && item.bridgeEpoch === point.bridgeEpoch
+      && item.jamId === entry.jamId && this.pending.get(item.key) === item)
+      && this.ledger.offer(entry, items));
+  }
+  // 仅供宿主 dispose。撤销本实例的响应句柄，保留原防重占位，不触发任何交付回调。
+  retireDelivery(items) {
+    if (items.some(item => !item.ledgerKey || this.pending.get(item.key) !== item || item.settled)) return false;
+    for (const item of items) {
+      this.pending.delete(item.key);
+      item.respond = undefined;
+      item.waiters.length = 0;
+      item.settled = true;
+    }
+    return true;
+  }
+  inspectDelivery(entry, ids, receipt, deviceId) {
+    const ledger = this.ledger;
+    if (!ledger?.refresh() || ledger.diskUnavailable || this.hasPendingForJam(entry.jamId)) return;
+    const match = ledger.matchDelivery(entry, ids, this.now(), receipt);
+    if (!match) return;
+    const { scopeHash } = match.rows[0];
+    const scoped = scopeHash !== digest([""]);
+    // 隧道的作用域来自账户、组织及设备三元组。已有本机设备证据时不能接受其他设备的批次。
+    if (scoped && deviceId && scopeHash !== digest([invocationScopeOf(entry.accountKey, entry.orgId, deviceId)])) return;
+    return Object.freeze({ stamp: match.stamp, scoped });
+  }
+  consumeDelivery(entry, ids, stamp, current) {
+    const receipt = randomBytes(32).toString("hex");
+    if (this.ledger?.consumeDelivery(entry, ids, stamp, receipt,
+      () => !this.hasPendingForJam(entry.jamId) && current())) return receipt;
   }
   // 旧版防重摘要无法按 jam 反查，存在任何未过期的在途记录时都不能据此放行。
   legacyRecoveryReady() {
@@ -428,9 +567,37 @@ export class InvocationRegistry {
     }
     return { entry };
   }
+  hasLiveWaiter(entry) {
+    return Boolean(entry && (typeof entry.respond === "function" || entry.waiters?.length > 0));
+  }
+  isAbandoned(entry, { resetGraceMs = this.abandonedResetGraceMs, pollGraceMs = this.abandonedPollGraceMs } = {}) {
+    if (!entry || entry.settled || entry.offered || !entry.upstreamTracked || this.hasLiveWaiter(entry)) return false;
+    const now = this.now();
+    return (entry.lastDroppedAt > 0 && now - entry.lastDroppedAt >= resetGraceMs)
+      || (entry.lastPollExpiredAt > 0 && now - entry.lastPollExpiredAt >= pollGraceMs);
+  }
+  // 每次挂载独立解绑。只有最后一个响应目标离开才开始计时，迟到的重复解绑不能刷新期限。
+  trackUpstream(entry, respond, remove) {
+    entry.lastActivityAt = this.now();
+    entry.upstreamTracked ||= typeof respond === "function";
+    entry.lastDroppedAt = entry.lastPollExpiredAt = 0;
+    if (entry.settled) return;
+    let attached = true;
+    return ({ pollExpired = false } = {}) => {
+      if (!attached || entry.settled) return;
+      attached = false;
+      remove();
+      const now = this.now();
+      if (pollExpired) entry.lastActivityAt = now;
+      if (this.hasLiveWaiter(entry)) return;
+      if (pollExpired) entry.lastPollExpiredAt = now;
+      else entry.lastDroppedAt = now;
+    };
+  }
   wait(entry, respond, target) {
     if (target && entry.deliveryId) target.deliveryId = entry.deliveryId;
     if (entry.settled) {
+      this.trackUpstream(entry, respond);
       deliver(respond, entry.envelope, entry);
       return { held: true, cached: true };
     }
@@ -438,24 +605,25 @@ export class InvocationRegistry {
       if (target && entry.deliveryId) target.deliveryId = entry.deliveryId;
       return respond ? respond(result) : false;
     };
-    entry.waiters.push(waiter);
+    if (typeof respond === "function") entry.waiters.push(waiter);
     return {
       held: true,
       callId: entry.callId,
-      detach: () => {
+      detach: this.trackUpstream(entry, respond, () => {
         const index = entry.waiters.indexOf(waiter);
         if (index >= 0)
           entry.waiters.splice(index, 1);
-      }
+      })
     };
   }
-  begin(jamId, { scope = "", invocationId, handler, params, respond }, target) {
+  begin(jamId, { scope = "", invocationId, handler, params, respond, root }, target) {
     const id = typeof invocationId === "string" && invocationId.trim() ? invocationId : "";
     const entry = { scope, jamId, invocationId: id, respond, waiters: [], settled: false, invocationState: "pending" };
     if (id) {
       entry.key = JSON.stringify([scope, jamId, id]);
       entry.generation = Symbol();
       entry.signature = signature(handler, params);
+      entry.invocationRootHash = digest([typeof root === "string" ? root : ""]);
       const prior = this.lookup(id, { scope, jamId });
       if (prior.conflict || (prior.entry?.signature && prior.entry.signature !== entry.signature)
           || (prior.entry?.jamId && prior.entry.jamId !== jamId)
@@ -472,7 +640,7 @@ export class InvocationRegistry {
         entry.ledgerKey = ledgerClaim.item;
       this.pending.set(entry.key, entry);
     }
-    return { entry, detach: () => { entry.respond = undefined; } };
+    return { entry, detach: this.trackUpstream(entry, respond, () => { entry.respond = undefined; }) };
   }
   release(entry) {
     if (!entry.key || this.pending.get(entry.key) !== entry)
@@ -485,7 +653,8 @@ export class InvocationRegistry {
       return false;
     entry.settled = true;
     entry.settlementReason = settlementReason(reason);
-    entry.invocationState = reason === "upstream_cancel" ? "cancelled" : reason === "tool_timeout" ? "timed_out" : "completed";
+    entry.invocationState = reason === "upstream_cancel" || reason === "upstream_abandoned" ? "cancelled"
+      : reason === "tool_timeout" ? "timed_out" : "completed";
     if (reason === "client_result") entry.clientState = "returned";
     const result = entry.completion = {
       accepted: false, delivered: false, offered: entry.offered === true,

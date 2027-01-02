@@ -42,6 +42,31 @@ function assertDrained(context) {
   assert.equal(context.toolTimer, null);
 }
 
+test("串行桥只清理失联队列项，超时扫描不会为未交付的废弃调用中断会话", t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 100 });
+  const settled = [];
+  let interrupts = 0;
+  const hub = new ToolBridgeHub({ waitMs: 1000, abandonedResetGraceMs: 10,
+    logger: { event: (_, fields) => { if (fields.phase === "settled") settled.push(fields); } } });
+  const context = hub.register(jam, { clientTools, parallel: false, onTimeout: () => interrupts++ });
+  t.after(() => hub.cancel(jam));
+  const invoke = invocationId => hub.hold(jam, {
+    invocationId, handler: "bash", params: { command: "echo test" }, respond: assert.fail,
+  });
+  invoke("first").detach();
+  t.mock.timers.tick(9);
+  assert.ok(invoke("early").refusal);
+  t.mock.timers.tick(1);
+  invoke("next").detach();
+  assert.equal(settled.length, 1);
+  t.mock.timers.tick(1000);
+  assert.deepEqual(settled.map(e => [e.settlementReason, e.offered, e.pendingCount]),
+    [["upstream_abandoned", false, 0], ["upstream_abandoned", false, 0]]);
+  assert.equal(interrupts, 0);
+  assert.equal(hub.contextOf(jam), context);
+  assertDrained(context);
+});
+
 test("F5 直接工具图片经 Chat 和 Responses 回填后，同批 MCP 文本只报告一次新工具", async t => {
   const url = "data:image/png;base64,QUJD";
   const tools = parseClientTools([{ name: "read_image" }, { name: "lookup" }]);
@@ -103,6 +128,48 @@ test("F5 直接工具图片经 Chat 和 Responses 回填后，同批 MCP 文本�
     assert.equal(replies[2].result.content[0].text, "two", protocol);
     assert.equal(JSON.stringify(replies).match(/\[客户端工具已更新\]/gu)?.length, 1, protocol);
     assertDrained(context);
+  }
+});
+
+test("带追问和纯结果的实际结算、缓存及文件摘要完全一致，末项不受问题内容影响", t => {
+  for (const [handler, params, content] of [
+    ["bash", { command: "test" }, "failure\n[exit code: 2]"],
+    ["bash", { command: "test" }, "success"],
+    ["file_read", { path: "demo.txt" }, "original text\n"],
+    ["read", { path: "demo.png" }, [{ type: "image_url", url: "data:image/png;base64,QQ==" }]],
+  ]) {
+    const settle = tail => {
+      const hub = new ToolBridgeHub();
+      t.after(() => hub.cancel(jam));
+      hub.register(jam, { clientTools: [...clientTools, { name: "read" }, { name: "read_image" }] });
+      const replies = [];
+      const { callId } = hub.hold(jam, { handler, params, invocationId: "original", respond: value => replies.push(value) });
+      const result = { role: "tool", toolCallId: callId, content };
+      const messages = [{ role: "user", content: "old question" }, result, ...tail];
+      const before = structuredClone(messages);
+      const { followUp } = settleMatchedResults(hub, jam, 1, [result], messages);
+      assert.deepEqual(messages, before);
+      assert.deepEqual(followUp?.messages ?? [], tail);
+      assert.equal(hub.waitForInvocation("original", value => replies.push(value)).cached, true);
+      assert.equal(replies.length, 2);
+      assert.deepEqual(replies[1], replies[0]);
+      return replies[0].result;
+    };
+    const plain = settle([]);
+    const combined = settle([{ role: "user", content: "explain this [exit code: 7]" }]);
+    assert.deepEqual(combined, plain);
+    if (handler === "bash") {
+      const failed = content !== "success";
+      assert.equal(combined.isError, failed);
+      assert.equal(combined.exitCode, failed ? 2 : 0);
+      assert.equal(combined.stdout, content);
+    } else if (handler === "file_read") {
+      assert.equal(combined.content.text, content);
+      assert.equal(combined.sha.length, 64);
+    } else {
+      assert.equal(combined.kind, "media");
+      assert.equal(combined.bytes, "QQ==");
+    }
   }
 });
 

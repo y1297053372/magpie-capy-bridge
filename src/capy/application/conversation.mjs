@@ -1,6 +1,7 @@
 import { isDeepStrictEqual as same } from "node:util";
-import { planSnapshotEvictions } from "../adapters/capy/snapshot-reconciler.mjs";
-import { advanceHead, matchesHead, responseRecord, storedHead } from "./response-lineage.mjs";
+import { setTimeout as delay } from "node:timers/promises";
+import { planSnapshotEvictions, validSnapshot } from "../adapters/capy/snapshot-reconciler.mjs";
+import { advanceHead, matchesHead, ownsBatch, responseRecord, storedHead } from "./response-lineage.mjs";
 import { textOfContent } from "../domain/chat.mjs";
 import {
   advanceRewindPoints, ambiguousHistoryChange, clean, digest, findPrefixMismatch, hashDigests,
@@ -16,6 +17,8 @@ export {
 
 export const DEFAULT_THREAD_TTL_MS = 6 * 60 * 60_000;
 export const DEFAULT_THREAD_MAX = 256;
+// 先照顾交付后立即退出的宿主，最多再等 2.5 秒。存活超时不能替代退出证据。
+const OWNER_EXIT_DELAYS_MS = [25, 50, 100, 200, 375, 500, 500, 750];
 // 过期 entry 会被 onEvict 清理掉服务端 jam；6 小时覆盖一整天的工作间隔，
 // 只有真正跨天闲置才回收。活跃期间由 STALE_PROBE 确认线程状态。
 // 无声明会话头时用首条 user 消息派生会话种子。不能把 system/developer 算进去：
@@ -171,6 +174,7 @@ function normalizeEntry(raw, accountKey, now, ttlMs) {
     sentCount,
     prefixHash: clean(raw.prefixHash),
     sentHistory,
+    ...raw.filteredToolHistory === true ? { filteredToolHistory: true } : {},
     rewindPoints: normalizedPoints(raw.rewindPoints, sentHistory?.count),
     ...raw.toolRecovery ? { toolRecovery: toolRecovery ?? { invalid: true } } : {},
     ...raw.recoveryAttempt ? { recoveryAttempt: validDigest(raw.recoveryAttempt) ? raw.recoveryAttempt : true } : {},
@@ -211,6 +215,7 @@ function storedEntry(entry) {
     sentCount: entry.sentCount ?? 0,
     prefixHash: entry.prefixHash ?? "",
     ...entry.sentHistory ? { sentHistory: entry.sentHistory } : {},
+    ...entry.filteredToolHistory ? { filteredToolHistory: true } : {},
     ...entry.rewindPoints ? { rewindPoints: entry.rewindPoints } : {},
     ...entry.toolRecovery ? { toolRecovery: entry.toolRecovery } : {},
     ...entry.recoveryAttempt ? { recoveryAttempt: entry.recoveryAttempt } : {},
@@ -238,7 +243,7 @@ function storedEntry(entry) {
 // 分组只供读取。条目仍是扁平对象，磁盘编解码继续使用独立的版本 1 字段白名单。
 const SECTION_FIELDS = {
   identity: ["key", "jamId", "accountKey", "orgId", "modelId", "targetKey", "target", "useHeadless", "isolationScope"],
-  history: ["sentCount", "prefixHash", "previousPrefixHash", "replyHash", "msgDigests", "sentHistory", "rewindPoints", "derived"],
+  history: ["sentCount", "prefixHash", "previousPrefixHash", "replyHash", "msgDigests", "sentHistory", "filteredToolHistory", "rewindPoints", "derived"],
   lineage: ["generation", "revision", "nodeId", "ownerHash", "conversationHash", "forkOf"],
   delivery: ["toolHash", "heldTool", "ownerPid", "hostClosed", "lastBatchRoot"],
   recovery: ["toolRecovery", "recoveryAttempt", "recoveryRootHash"],
@@ -281,6 +286,9 @@ export class ConversationRegistry {
   onEvict;
   pid;
   isOwnerExited;
+  retiring = false;
+  #inflight = 0;
+  #beforeDrain = new WeakSet();
   nextGeneration = 1;
 
   constructor({ ttlMs = DEFAULT_THREAD_TTL_MS, max = DEFAULT_THREAD_MAX, now = () => Date.now(), store, onWarn, onEvict,
@@ -542,11 +550,63 @@ export class ConversationRegistry {
     }
   }
 
-  refreshColdFamily(owner, key, scope, base, active) {
-    const disk = this.store.readAccount(owner);
+  // 交付先落盘再发给客户端。只为完整回声命中的异进程批次等待退出，不轮询缺失的行。
+  // 等待时不持锁、不改基线。每次重新读取，原宿主可能只补写了 hostClosed。
+  async refreshForReturn(owner, { scope, derived, responseId, batchHash, active, verify, signal }) {
+    if (!this.store?.matches || !this.store.commit || !this.store.readAccount) return;
+    const family = scope && digest(scope);
+    let original;
+    for (let attempt = 0; ; attempt++) {
+      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+      try {
+        const disk = this.store.readAccount(owner);
+        if (!validSnapshot(disk) || disk.accountKey !== owner) return;
+        const ref = responseId && disk.responses.find(r => r.responseId === responseId);
+        const rows = disk.entries.filter(row => row.heldTool && row.toolRecovery?.batchHash === batchHash
+          && (responseId ? row.key === ref?.entryKey : derived ? row.derived?.scope === scope
+            : row.key === scope || row.forkOf === family));
+        if (rows.length !== 1) return;
+        const raw = rows[0];
+        const next = normalizeEntry(raw, owner, this.now(), this.ttlMs);
+        const local = this.entries.get(raw.key);
+        if (!next || raw.accountKey !== owner || !ownsBatch(next) || next.toolRecovery.state !== "offered" || next.key !== raw.key
+          || !Number.isFinite(raw.lastUsed) || !next.ownerPid || active(next)
+          || (local && !this.#coldRow(local, active))) return;
+        if (original && !same(original, { ...raw, hostClosed: false })) return;
+        const exited = exitedOwner(next, this);
+        const base = this.savedAccounts.get(owner) ?? { entries: [], responses: [] };
+        if (exited && same(base.entries.find(row => row.key === raw.key), raw))
+          return original ? "exited" : undefined;
+        if ((!original || exited) && !verify(next, ref)) return;
+        if (exited) {
+          return this.refreshColdFamily(owner, raw.key, scope, base, active, { disk, delivery: raw, derived })
+            ? "refreshed" : "conflict";
+        }
+        if (next.ownerPid === this.pid || attempt >= OWNER_EXIT_DELAYS_MS.length) return "live";
+        original ??= { ...raw, hostClosed: false };
+      } catch {
+        // 读取失败不能发布快照。后续仍由原桥或重载核验按原错误语义拒收。
+        return;
+      }
+      await this.waitForOwner(OWNER_EXIT_DELAYS_MS[attempt], signal);
+    }
+  }
+
+  waitForOwner(ms, signal) {
+    return delay(ms, undefined, { signal });
+  }
+
+  #coldRow(entry, active) {
+    const loaded = this.loadedRows.get(entry);
+    return loaded && !entry.busy && !entry.dropped && !this.holders.has(entry) && !active(entry)
+      && loaded.normalized === JSON.stringify(storedEntry(entry));
+  }
+
+  refreshColdFamily(owner, key, scope, base, active, { disk = this.store.readAccount(owner), delivery, derived } = {}) {
     const now = this.now();
-    const family = scope ? digest(scope) : this.entries.get(key)?.forkOf ?? digest(key);
-    const member = row => row.key === key || row.forkOf === family || digest(row.key) === family;
+    const family = scope ? digest(scope) : this.entries.get(key)?.forkOf ?? delivery?.forkOf ?? digest(key);
+    const member = row => row.key === key || row.forkOf === family || digest(row.key) === family
+      || (derived && row.derived?.scope === scope);
     const before = new Map(base.entries.filter(member).map(row => [row.key, row]));
     const changed = new Map();
     const seen = new Set();
@@ -554,9 +614,7 @@ export class ConversationRegistry {
     // 所有同族条目必须仍是启动时读到的原行。占位、正在投递、未落盘修改均不可接管。
     for (const local of this.entries.values()) {
       if (!member(local)) continue;
-      const loaded = this.loadedRows.get(local);
-      if (local.busy || local.dropped || this.holders.has(local) || active(local) || !loaded
-        || !same(loaded.raw, before.get(local.key)) || loaded.normalized !== JSON.stringify(storedEntry(local))) return false;
+      if (!this.#coldRow(local, active) || !same(this.loadedRows.get(local).raw, before.get(local.key))) return false;
     }
     for (const raw of disk.entries) {
       if (!raw.key || seen.has(raw.key)) return false;
@@ -569,6 +627,7 @@ export class ConversationRegistry {
       const local = this.entries.get(raw.key);
       if (Boolean(old) !== Boolean(local) || (local && !member(local))) return false;
       if (same(old, raw)) continue;
+      if (delivery && raw !== delivery) return false;
       const next = normalizeEntry(raw, owner, now, this.ttlMs);
       if (!next || next.key !== raw.key || !next.heldTool || !next.toolRecovery || next.toolRecovery.invalid
         || next.toolRecovery.timedOut || next.toolRecovery.interrupted || next.recoveryAttempt
@@ -639,10 +698,31 @@ export class ConversationRegistry {
     const point = entry.toolRecovery;
     if (!point || point.invalid || point.timedOut || point.interrupted)
       return false;
+    const loaded = this.loadedRows.get(entry);
+    if (loaded && loaded.normalized !== JSON.stringify(storedEntry(entry))) return false;
     return exitedOwner(entry, this);
   }
 
-  markHeldToolsDisposed() {
+  // fetch 可能尚在读取请求体或目录，SSE 则可能在 fetch 返回后继续运行。
+  // 已接收但尚未取锁的回填只能属于 EOF 前的批次。新交付无需等其他长流结束。
+  beginRequest() {
+    this.#inflight++;
+    return () => {
+      this.#inflight--;
+      if (this.retiring) this.markHeldToolsDisposed(true);
+    };
+  }
+
+  retireHost() {
+    if (!this.retiring && this.#inflight) {
+      for (const entry of this.entries.values())
+        if (entry.heldTool && entry.toolRecovery) this.#beforeDrain.add(entry.toolRecovery);
+    }
+    this.retiring = true;
+    if (!this.#inflight) this.markHeldToolsDisposed(true);
+  }
+
+  markHeldToolsDisposed(draining = false) {
     const affected = new Set();
     for (const entry of this.entries.values()) {
       if (entry.dropped || !entry.heldTool || entry.hostClosed || entry.recoveryAttempt)
@@ -652,6 +732,13 @@ export class ConversationRegistry {
         continue;
       if (this.persistedHeld.has(entry))
         continue;
+      const bridge = this.offerBridges.get(entry);
+      if (draining && (!bridge?.invocations?.ledger || !point.batchId || point.state !== "offered"
+        || entry.ownerPid !== this.pid || entry.busy || (this.#inflight && this.#beforeDrain.has(point)))) continue;
+      if (bridge?.invocations?.ledger && point.batchId && point.state === "offered") {
+        if (this.holders.has(entry) || !bridge.retireForRestart(entry)) continue;
+        this.offerBridges.delete(entry);
+      }
       entry.hostClosed = true;
       if (entry.accountKey)
         affected.add(entry.accountKey);
@@ -667,6 +754,21 @@ export class ConversationRegistry {
     if (this.persistAccount(entry.accountKey, entry.key) !== false) return true;
     point.state = "offered";
     return false;
+  }
+
+  // 原调用已在账本中一次性封存。只发布本地确认节点，原引用不继承新节点的权限。
+  // 下一次真实追问仍需通过整份回填历史、目录、原线程只读探测与中断认领。
+  commitRestartReturn(entry, point, settled, notice, responseId) {
+    if (!this.holders.has(entry) || !this.isHostRestartedHeld(entry) || entry.toolRecovery !== point
+      || point.state !== "offered" || (responseId && this.responses.has(responseId))) return false;
+    return this.bindIfCurrent(entry.key, entry, {
+      heldTool: false, needsProbe: true, rotationHistoryComplete: false, rewindPoints: undefined,
+      replyHash: replyDigest({ role: "assistant", content: notice }),
+      toolRecovery: {
+        ...point, state: "interrupted", ownerRevision: entry.revision + 1, ownerResponseHash: digest(responseId || ""),
+        interrupted: { count: settled.count, hash: settled.hash, attempted: false },
+      },
+    }, true, true, responseId);
   }
 
   markToolTimeout(entry, checkpoint) {
@@ -729,6 +831,7 @@ export class ConversationRegistry {
     if (this.isolatedJams.has(id) && this.now() - this.isolatedJams.get(id) <= this.ttlMs) return true;
     for (const entry of this.entries.values())
       if (entry.recoveryAttempt === id
+        || (entry.jamId === jamId && entry.heldTool && (entry.hostClosed || this.persistedHeld.has(entry)))
         || ((entry.recoveryRootHash || entry.toolRecovery?.interrupted) && entry.jamId === jamId)) return true;
     return false;
   }

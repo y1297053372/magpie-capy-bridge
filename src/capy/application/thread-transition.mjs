@@ -35,6 +35,11 @@ export function beginThreadTransition({
     // 工具恢复只允许已占位的候选完成文字首轮。父记录保留占位，后续不能重放本批次。
     if (kind === "recovered" && (result.heldTool || source.recoveryAttempt !== hashDigests([jamId]))) return;
     const patch = {
+      ...branch ? {
+        recoveryRootHash: undefined, recoveryAttempt: undefined, hostClosed: undefined,
+        // 前缀仍按原始消息核对。过滤过的输入不能在缺失线程时原样重建。
+        filteredToolHistory: rewind?.filteredToolHistory || undefined,
+      } : {},
       ...result,
       ...source.lastBatchRoot ? { lastBatchRoot: undefined } : {},
       lastRotationAt: fork ? undefined : options.clock.now(), rotationAwaitingLow: !fork,
@@ -76,6 +81,7 @@ export function beginThreadTransition({
     }
     if (branch) options.logger?.event?.(`${kind}_committed`, {
       messages: messages.length, prefix: rewind.point?.count ?? 0, held: result.heldTool,
+      ...kind === "fresh_branch" ? { truncated: rewind.truncated === true } : {},
     });
     else if (kind === "recovered") options.logger?.event?.("bridge_recovery_committed", {
       messages: messages.length, state: recoveryState,

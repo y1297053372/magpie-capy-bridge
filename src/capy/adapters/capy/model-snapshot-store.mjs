@@ -39,13 +39,14 @@ export class ModelSnapshotStore {
       tmp = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify({ version: VERSION, savedAt: new Date().toISOString(), models }, null, 2), { encoding: "utf8", mode: 0o600 });
       fs.renameSync(tmp, file);
-    } catch (error) {
+      return true;
+    } catch {
       if (tmp) {
         try {
           fs.rmSync(tmp, { force: true });
         } catch {}
       }
-      this.onWarn?.(`保存模型目录快照失败：${error instanceof Error ? error.message : String(error)}`);
+      this.onWarn?.("model_catalog_save_failed");
     }
   }
 }

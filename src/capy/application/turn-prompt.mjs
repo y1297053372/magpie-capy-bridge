@@ -41,7 +41,7 @@ export function buildTurnPrompt({
     if (interruptedRecovery) {
       prompt = [HISTORY_RECOVERY_INSTRUCTION, extractUserFollowupText(followup)].join("\n\n");
     } else if (!nativeBridgePrimary && entry.toolHash && !toolHash) {
-      if (run.reuseEntry || run.deltaInput || historyKind === "memory_shift") {
+      if (run.reuseEntry || run.deltaInput || historyKind === "memory_shift" || entry.filteredToolHistory) {
         prompt = deltaText();
         prompt += "\n\n（本轮未提供客户端工具，请直接回答。）";
       } else {
@@ -87,8 +87,9 @@ export function buildTurnPrompt({
 
 // 附件按原始下标选取，不能用剥离回声后的长度。恢复和记忆换位可以选择不连续的消息。
 export function selectAttachmentScope({
-  messages, deltaMessages, reused, interruptedRecovery, timedOutRecovery, historyRecovery, memoryTurn, sidechat,
+  messages, deltaMessages, reused, interruptedRecovery, timedOutRecovery, historyRecovery, memoryTurn, sidechat, branchIndexes,
 }) {
+  if (branchIndexes) return { selectedIndexes: branchIndexes, deltaStart: 0 };
   if (sidechat?.opening) return { selectedIndexes: new Set([sidechat.question]), deltaStart: sidechat.question };
   if (sidechat) {
     const deltaStart = memoryTurn?.indexes[0] ?? messages.length - deltaMessages.length;

@@ -49,6 +49,37 @@ export function parseRequestSessionIdentity(body) {
   };
 }
 
+function capabilityRecord(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : undefined;
+}
+
+function parseCapabilityHeader(value) {
+  const text = clean(value);
+  if (!text || text.length > 32_768) return undefined;
+  if (text.startsWith("{")) {
+    try {
+      return capabilityRecord(JSON.parse(text));
+    } catch { return undefined; }
+  }
+  const normalized = text.toLowerCase().replaceAll("-", "_");
+  const match = /^(?:co_author_guard|coauthor_guard)\s*=\s*([a-z_]+)$/u.exec(normalized);
+  if (match) return { coAuthorGuard: match[1] };
+}
+
+// 只提取请求明确提供的能力容器。metadata 和消息正文不参与能力授权，避免普通业务
+// 字段或提示词内容改变工具执行语义。返回值由映射层继续按已知能力键解释。
+export function extractClientCapabilities(body, input, init) {
+  const value = body && typeof body === "object" && !Array.isArray(body) ? body : {};
+  const records = [value.clientCapabilities, value.client_capabilities, value.toolCapabilities,
+    value.tool_capabilities, value.capabilities].map(capabilityRecord).filter(Boolean);
+  const header = parseCapabilityHeader(requestHeaderOf(input, init, "x-magpie-client-capabilities"))
+    ?? parseCapabilityHeader(requestHeaderOf(input, init, "x-capy-client-capabilities"))
+    ?? parseCapabilityHeader(requestHeaderOf(input, init, "x-client-capabilities"));
+  if (header) records.push(header);
+  if (!records.length) return undefined;
+  return Object.fromEntries(records.flatMap(record => Object.entries(record)));
+}
+
 export function resolveConversationIdentity(input, init, route = "") {
   const header = name => requestHeaderOf(input, init, name).trim();
   const clientFingerprint = `${route}|${header("originator")}|${header("user-agent")}`;

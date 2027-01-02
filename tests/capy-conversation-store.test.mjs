@@ -304,6 +304,56 @@ test("快照拒写：绑定保留内存进度，解锁后按旧基线合并重�
   assert.equal(restored.getResponse("before").sentCount, 5);
 });
 
+for (const method of ["readAccount", "loadAll"]) {
+  test("快照读取：Windows " + method + " 在打开目标前让写者完成替换，持锁者不自等", t => {
+    const { a, file } = hosts(t);
+    const reader = new FileConversationStore({ dir: path.dirname(file) });
+    const before = reader.readAccount(owner);
+    const next = { ...before, entries: [{ ...before.entries[0], sentCount: 9 }] };
+    const lock = new StateFileLock(file);
+    const marker = lock.acquireLock();
+    assert.ok(marker);
+    t.mock.method(os, "platform", () => "win32");
+    t.mock.method(performance, "now", () => 0);
+    const read = t.mock.method(fs, "readFileSync");
+    const sleep = t.mock.method(Atomics, "wait", () => {
+      assert.equal(read.mock.callCount(), 0, "让行前不能先打开旧快照");
+      assert.ok(lock.owns(marker));
+      lock.releaseLock(marker);
+      a.store.commit(owner, before, next, "main", 10);
+      return "timed-out";
+    });
+    const result = method === "readAccount" ? reader.readAccount(owner) : reader.loadAll()[0];
+    assert.equal(result.entries[0].sentCount, 9);
+    assert.equal(sleep.mock.callCount(), 1);
+    assert.equal(read.mock.callCount(), 2);
+    assert.ok(!fs.existsSync(lock.lockFile));
+  });
+}
+
+for (const [platform, overslept, expected] of [
+  ["win32", false, [1, 2, 4, 8, 16]], ["win32", true, [1]], ["linux", false, []],
+]) {
+  test("快照读取：持续写锁下仍从磁盘读取完整快照，不接管或清除锁 " + platform + (overslept ? " 调度超时" : ""), t => {
+    const { a, file } = hosts(t);
+    const before = a.store.readAccount(owner);
+    const lock = new StateFileLock(file);
+    const marker = lock.acquireLock();
+    assert.ok(marker);
+    t.mock.method(os, "platform", () => platform);
+    let now = 0;
+    t.mock.method(performance, "now", () => now);
+    const sleep = t.mock.method(Atomics, "wait", (_buf, _index, _value, delay) => { now += overslept ? 64 : delay; });
+    try {
+      assert.deepEqual(a.store.readAccount(owner), before);
+      assert.deepEqual(sleep.mock.calls.map(c => c.arguments[3]), expected);
+      assert.ok(lock.owns(marker));
+    } finally {
+      lock.releaseLock(marker);
+    }
+  });
+}
+
 test("快照并发：双进程各写 80 个键，独立读者只见完整快照", async t => {
   const root = tempDir();
   t.after(() => cleanup(root));
@@ -311,6 +361,7 @@ test("快照并发：双进程各写 80 个键，独立读者只见完整快照"
   const store = new FileConversationStore({ dir });
   const workers = [];
   const exits = [];
+  const diagnostics = [];
   try {
     for (const name of ["a", "b"]) {
       const home = path.join(root, name);
@@ -320,14 +371,23 @@ test("快照并发：双进程各写 80 个键，独立读者只见完整快照"
         "MAGPIE_CAPY_STATE_DIR", "GIT_CEILING_DIRECTORIES", "npm_config_cache"]) env[key] = home;
       const child = fork(new URL("./fixtures/conversation-writer.mjs", import.meta.url), [dir, name], {
         env, cwd: home, windowsHide: true, timeout: 20_000, execArgv: [],
+        stdio: ["ignore", "ignore", "pipe", "ipc"],
       });
       workers.push(child);
-      exits.push(once(child, "close").then(([code]) => code));
+      let stderr = "";
+      child.stderr.setEncoding("utf8").on("data", chunk => { stderr = (stderr + chunk).slice(-4096); });
+      exits.push(once(child, "close").then(([code, signal]) => {
+        // 仅提取固定操作名和错误码，避免将子进程堆栈中的本机路径写入门禁摘要。
+        const io = /\b(renameSync|readFileSync|openSync|writeFileSync|closeSync|unlinkSync) 失败（(E[A-Z0-9_]+)）/u.exec(stderr);
+        const reason = io ? io[1] + "/" + io[2] : stderr ? "stderr" : "clean";
+        diagnostics.push(name + "=" + code + "/" + (signal ?? "-") + "/" + reason);
+        return code;
+      }));
     }
     // 各自先提交一个键，在屏障处等待读者。异常退出不能让父进程一直等待。
     await Promise.all(workers.map(async (child, i) => {
       const ready = once(child, "message").then(([value]) => value);
-      assert.equal(await Promise.race([ready, exits[i]]), "ready");
+      assert.equal(await Promise.race([ready, exits[i]]), "ready", diagnostics.join(" "));
     }));
     let last = 0;
     function observe() {
@@ -335,6 +395,7 @@ test("快照并发：双进程各写 80 个键，独立读者只见完整快照"
       const keys = entries.map(row => row.key);
       assert.ok(keys.length >= last);
       assert.equal(new Set(keys).size, keys.length);
+      assert.ok(entries.every(row => row.jamId === row.key && row.pad === "汉".repeat(128)));
       assert.deepEqual(responses.map(row => row.entryKey), keys);
       assert.deepEqual(responses.map(row => row.responseId), keys);
       last = keys.length;
@@ -344,14 +405,18 @@ test("快照并发：双进程各写 80 个键，独立读者只见完整快照"
     for (const child of workers) child.send("start");
     let done = false;
     const finished = Promise.all(exits).then(codes => { done = true; return codes; });
+    let reads = 0;
     while (!done) {
       observe();
+      reads++;
       await wait(1);
     }
-    assert.deepEqual(await finished, [0, 0]);
+    assert.deepEqual(await finished, [0, 0], diagnostics.join(" "));
+    assert.ok(reads > 0);
     const expected = ["a", "b"].flatMap(name => Array.from({ length: 80 }, (_, i) => name + i));
     assert.deepEqual(observe().sort(), expected.sort());
     assert.deepEqual(fs.readdirSync(dir), [path.basename(store.fileOf("shared"))]);
+    t.diagnostic("160/160，写入期间读取 " + reads + " 次，" + diagnostics.join(" "));
   } finally {
     for (const child of workers) if (child.exitCode === null && !child.signalCode) child.kill();
     await Promise.allSettled(exits);

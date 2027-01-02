@@ -19,6 +19,8 @@ import { NativeToolGuard } from "../src/capy/application/native-tool-guard.mjs"
 import { ClerkClient } from "../src/capy/adapters/capy/clerk-client.mjs"
 import { combineCookieInputs, cookieCredentialOf } from "../src/capy/adapters/capy/cookie-login.mjs"
 import { ModelSnapshotStore } from "../src/capy/adapters/capy/model-snapshot-store.mjs"
+import { CapyPublicClient } from "../src/capy/adapters/capy/public-client.mjs"
+import { MemoryCache } from "../src/capy/adapters/platform/memory-cache.mjs"
 import { CAPY_APP_ORIGIN } from "../src/capy/adapters/capy/endpoints.mjs"
 import { UA } from "../src/capy/adapters/capy/client-version.mjs"
 import {
@@ -138,6 +140,62 @@ test("free model discovery tolerates malformed routing and cache responses", asy
   assert.deepEqual(mergeFreeModelSources(null, { credentials: [] }, null), [])
   const cache = new AppFreeModelCache({ ttlMs: 0, now: () => 1 })
   assert.deepEqual(await cache.load("malformed", async () => null), [])
+})
+
+test("AppFreeModelCache 冷启动失败或返回空数组时不写入 5 分钟正缓存，下次请求立即自愈", async () => {
+  let now = 1000
+  const cache = new AppFreeModelCache({ ttlMs: 5 * 60_000, now: () => now })
+  let calls = 0
+  await assert.rejects(cache.load("k", async () => { calls++; throw new Error("ECONNRESET") }), /ECONNRESET/)
+  assert.deepEqual(await cache.load("k", async () => { calls++; return [] }), [])
+  now += 1000
+  const recovered = await cache.load("k", async () => { calls++; return [{ id: "deepseek/demo-ads", free: true, ads: true }] })
+  assert.equal(calls, 3)
+  assert.equal(recovered.length, 1)
+  assert.equal(recovered[0].id, "deepseek/demo-ads")
+  // 命中有效结果后才进入 TTL 缓存
+  const cached = await cache.load("k", async () => { calls++; return [] })
+  assert.equal(calls, 3)
+  assert.equal(cached[0].id, "deepseek/demo-ads")
+})
+
+test("AppFreeModelCache 过期后失败、空表、部分结果保留旧条目，单飞结束即可重试", async () => {
+  let now = 10
+  const cache = new AppFreeModelCache({ ttlMs: 15, now: () => now })
+  const before = [{ id: "demo/old" }]
+  await cache.load("a", async () => before)
+  now += 15
+  assert.deepEqual(await cache.load("a", () => { throw new Error("offline") }), before)
+  assert.deepEqual(await cache.load("a", async () => []), before)
+  let calls = 0
+  const partial = () => cache.loadResult("a", async () => {
+    calls++
+    return { complete: false, models: [{ id: "demo/new" }] }
+  })
+  const [a, b] = await Promise.all([partial(), partial()])
+  assert.equal(calls, 1)
+  assert.equal(a.complete, false)
+  assert.deepEqual(a.models.map(m => m.id), ["demo/old", "demo/new"])
+  assert.deepEqual(b, a)
+  assert.deepEqual(await cache.load("other", async () => []), [])
+  assert.deepEqual(await cache.load("a", async () => [{ id: "demo/only" }]), [{ id: "demo/only" }])
+  assert.deepEqual(await cache.load("a", async () => []), [{ id: "demo/only" }])
+})
+
+test("公共目录经真实适配器过滤坏项后仍标为部分结果，空表和部分结果均可立即重试", async () => {
+  const replies = [[], [null, { id: "only" }], [{ id: "new" }]]
+  let calls = 0
+  const publicPort = new CapyPublicClient(async () => responseJson({ items: replies[calls++] }))
+  const catalog = new CatalogUseCase({ publicPort, cache: new MemoryCache(() => 10) })
+  assert.equal((await catalog.load("sample")).complete, false)
+  const partial = await catalog.load("sample")
+  assert.equal(partial.complete, false)
+  assert.deepEqual(partial.models.map(m => m.id), ["only"])
+  const recovered = await catalog.load("sample")
+  assert.equal(recovered.complete, true)
+  assert.deepEqual(recovered.models.map(m => m.id), ["new"])
+  assert.deepEqual(await catalog.load("sample"), recovered)
+  assert.equal(calls, 3)
 })
 
 test("routing 父级关闭时，ticked:true 的子项不能单独补入免费目录", () => {
@@ -352,7 +410,8 @@ test("cookie parsing rejects malformed JWTs without echoing their value", () => 
 test("snapshot loading degrades corrupt JSON and removes failed atomic temp files", () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "capy-services-audit-"))
   try {
-    const store = new ModelSnapshotStore({ dir })
+    const warnings = []
+    const store = new ModelSnapshotStore({ dir, onWarn: message => warnings.push(message) })
     writeFileSync(path.join(dir, "model-catalog.json"), "{broken", "utf8")
     assert.deepEqual(store.load(), [])
     const originalRename = fs.renameSync
@@ -363,6 +422,7 @@ test("snapshot loading degrades corrupt JSON and removes failed atomic temp file
       fs.renameSync = originalRename
     }
     assert.deepEqual(readdirSync(dir).filter((name) => name.endsWith(".tmp")), [])
+    assert.deepEqual(warnings, ["model_catalog_save_failed"])
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

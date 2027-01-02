@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { join, resolve } from "node:path";
 import { ToolBridgeHub } from "../src/capy/application/tool-bridge.mjs";
 import {
-  PROXY_TOOL_DEFINITION, PROXY_TOOL_NAME, buildClientCall, buildProxyCall, isExtraClientTool,
-  matchClientTool, matchImageTool, parseClientTools,
+  PROXY_TOOL_DEFINITION, PROXY_TOOL_NAME, buildClientCall, buildProxyCall, coAuthorGuardPolicy,
+  isExtraClientTool, matchClientTool, matchImageTool, parseClientTools, readMediaDeclaration,
 } from "../src/capy/application/tool-mapping.mjs";
 
 const root = resolve("client");
@@ -168,4 +168,132 @@ test("原生读取按客户端目录或工作树解析路径，代理不凭纯�
       assert.deepEqual(argsOf(buildProxyCall(tool("read_file", { path: str }), params, { clientRoot }, worktreeRoot)), expected);
     }
   }
+});
+
+test("Read 能力优先使用显式输出声明，纯文本声明直接拒绝", () => {
+  const media = tool("generic_reader", { path: str }, ["path"]);
+  media.outputSchema = { type: "object", properties: { content: { type: "image" } } };
+  assert.equal(readMediaDeclaration(media), "media");
+  assert.equal(matchClientTool("read", { path: "photo.png" }, [media], { allowProbe: true }).kind, "image");
+  const text = { ...media, outputSchema: { type: "string" } };
+  assert.equal(readMediaDeclaration(text), "text");
+  assert.equal(matchClientTool("read", { path: "photo.png" }, [text], { allowProbe: true }), null);
+});
+
+test("图片工具别名和严格图片签名不因安装、缩略图或查看建议失去图片能力", () => {
+  const params = { path: "photo.png" };
+  for (const reader of [
+    ...["read_image", "readimage", "view_image", "image_read"].map(name => tool(name, { path: str })),
+    tool("preview", { image_path: str }),
+  ]) {
+    for (const description of [
+      "", "Do not install image libraries.", "No thumbnails are needed to inspect an image.",
+      "Read images without installing image libraries.", "Images are not downscaled.",
+      "No image libraries are required.", "Do not pass relative image paths.",
+      "Do not use a separate tool to inspect an image.", "查看图片时请勿安装图片库或生成缩略图。",
+    ]) {
+      const target = { ...reader, description };
+      assert.equal(readMediaDeclaration(target), "media", reader.name + " " + description);
+      assert.deepEqual(matchImageTool(params, [target]), { tool: target, kind: "image" });
+    }
+  }
+});
+
+test("专用和通用读取均拒绝明确否定、转介、文本化和图片元数据，不能改为探测", () => {
+  for (const name of ["read_image", "Read"]) {
+    for (const description of [
+      "Only reads text.", "Reads plain text only.", "Returns only text.", "Does not support images.",
+      "Cannot read images.", "Cannot read or display images.", "Does not support viewing images.",
+      "Cannot return images.", "Doesn't process image files.", "Never display images.",
+      "Reads images. Image files are not supported.", "Supports text files, but not images.",
+      "Reads images as text.", "Returns image metadata.", "Returns image paths.", "Returns image filenames.",
+      "Returns only metadata for images.", "Displays image descriptions.", "Supports reading image paths.",
+      "Reads text files and image metadata.", "Supports text files, image paths, and PDFs.",
+      "Reads images and returns only file names.", "Reads images. Returns metadata only.", "No images supported.",
+      "For images use read_image.", "Use a separate viewer to read images.", "不支持读取图片。", "读取图片文件名。",
+    ]) {
+      const reader = { ...tool(name, { path: str }), description };
+      assert.equal(readMediaDeclaration(reader), "text", name + " " + description);
+      assert.equal(matchImageTool({ path: "photo.png" }, [reader], { allowProbe: true }), null, description);
+    }
+  }
+});
+
+test("专用工具不能覆盖结构化输出和本次请求的否定，通用 Read 不凭操作建议授权", () => {
+  const image = tool("read_image", { path: str });
+  const params = { path: "photo.png" };
+  const denied = { tools: { read_image: { supportsImages: false } } };
+  assert.equal(readMediaDeclaration(image, denied), "text");
+  assert.equal(matchImageTool(params, [image], { clientCapabilities: denied, allowProbe: true }), null);
+  assert.equal(matchImageTool(params, [{ ...image, outputSchema: { type: "string" } }]), null);
+
+  const advice = "Do not install image libraries to inspect an image.";
+  const reader = { ...tool("Read", { path: str }), description: advice };
+  assert.equal(readMediaDeclaration(reader), "");
+  assert.equal(matchImageTool(params, [reader]), null);
+  assert.equal(matchImageTool(params, [reader], { allowProbe: true })?.mediaMode, "probe");
+  for (const claim of ["Reads images.", "Reads text files and images."]) {
+    const declared = { ...reader, description: claim + " " + advice };
+    assert.equal(matchImageTool(params, [declared])?.kind, "image");
+  }
+});
+
+test("没有声明时只允许结构唯一的 Read 探测，不能按顺序猜测或复用任意工具", () => {
+  const reader = tool("read", { path: str, offset: int }, ["path"]);
+  const match = matchClientTool("read", { path: "photo.png" }, [reader], { allowProbe: true });
+  assert.deepEqual(match, { tool: reader, kind: "read", mediaMode: "probe" });
+  assert.equal(matchClientTool("read", { path: "photo.png" }, [reader, tool("read_file", { path: str })], { allowProbe: true }), null);
+  assert.equal(matchClientTool("read", { path: "photo.png" }, [tool("upload", { path: str })], { allowProbe: true }), null);
+  assert.equal(matchClientTool("read", { path: "photo.png" }, [reader]), null, "探测必须由当前 jam 显式开启");
+});
+
+test("co-author guard 请求能力优先于全局兜底，缺少声明时保留宿主默认", () => {
+  assert.equal(coAuthorGuardPolicy({ coAuthorGuard: { supported: false } }, false), true);
+  assert.equal(coAuthorGuardPolicy({ co_author_guard: { parseable: true } }, true), false);
+  assert.equal(coAuthorGuardPolicy({}, true), true);
+  assert.equal(coAuthorGuardPolicy({}, false), false);
+});
+
+test("通用 Read 输出字段优先于旧文案，显式否定不能绕回描述或结构探测", () => {
+  const params = { path: "photo.png" };
+  const read = tool("Read", { file_path: str, pages: str }, ["file_path"]);
+  const choose = (entry, clientCapabilities) => matchClientTool("file_read", params,
+    parseClientTools([{ type: "function", function: { ...read, ...entry } }]), { allowProbe: true, clientCapabilities });
+  for (const declaration of [
+    { supports_images: false }, { output: ["text/plain"] }, { capabilities: { imageOutput: false } },
+    { supportsImages: "false" }, { outputSchema: { type: "object", properties: { text: { type: "string" } } } },
+    { outputSchema: { type: "object", properties: { content: { type: "string" } } } },
+    { outputTypes: ["text", "image"], supportsImages: false },
+  ]) assert.equal(choose({ description: "Reads images.", ...declaration }), null);
+  for (const declaration of [
+    { output: ["text", "image/png"] }, { supportsImages: true }, { capabilities: { outputMedia: true } },
+    { outputSchema: { type: "string", contentMediaType: "image/jpeg" } },
+    { result_schema: { anyOf: [{ type: "string" }, { properties: { type: { const: "image" } } }] } },
+  ]) assert.equal(choose({ description: "Read a file.", ...declaration })?.kind, "image");
+  assert.equal(choose({ description: "Reads images." }, { tools: { Read: { output: "text" } } }), null);
+  assert.equal(choose({}, { tools: { Read: { output: ["text", "image"] } } })?.kind, "image");
+  assert.equal(choose({}, { tools: { Read: { outputSchema: { type: "string" } } } }), null);
+  assert.equal(choose({ outputSchema: true, capabilities: { acceptsImages: true } })?.mediaMode, "probe");
+  assert.equal(choose({}, { tools: { Other: { output: "image" } } })?.mediaMode, "probe");
+});
+
+test("结构探测拒绝路径歧义、必填分页、非读取工具、远端引用与明确文本能力", () => {
+  const options = { allowProbe: true, attachmentTypes: new Map([["remote", "image/png"]]) };
+  const read = tool("fileReader", { filePath: str, offset: int, pages: str }, ["filePath"]);
+  const match = (reader, params = { path: "local.jpg", offset: 3 }) => matchClientTool("read", params, [reader], options);
+  assert.equal(match(read)?.mediaMode, "probe");
+  for (const reader of [
+    tool("read", { path: str, offset: int }), tool("read", { path: str, mode: str }),
+    tool("read", { path: str, filename: str }, ["path"]), tool("read", { path: str, filePath: str }, ["path"]),
+    tool("read", { path: int }), tool("read", { path: false }), tool("read", { path: {} }),
+    ...["upload", "removeFile", "mcp__other__read", "repo.read", "read_text_file", "execute", "mkdir"]
+      .map(name => tool(name, { path: str })),
+    ...["Only reads text.", "Reads plain text only.", "Does not support images.", "Reads image metadata.",
+      "For images use read_image.", "不支持读取图片。"].map(description => ({ ...read, description })),
+  ]) assert.equal(match(reader), null, reader.name + " " + reader.description);
+  for (const params of [
+    { filePath: "capy://files/photo.png" }, { path: "remote/photo.png" }, { path: "photo.png", file_id: "unknown" },
+    { path: "photo.png", filePath: "danger.png" }, { path: "photo.png", file_path: "capy://files/demo" },
+    { filename: "image.png" }, { filePath: "photo.png", image_path: "capy://files/demo" },
+  ]) assert.equal(match(read, params), null);
 });

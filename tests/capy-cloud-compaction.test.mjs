@@ -202,6 +202,34 @@ function assertContinued({ calls, entry, ctx, conversations }, source) {
   assert.doesNotMatch(JSON.stringify(calls.logs), /PRIVATE_SUMMARY_MARKER/u);
 }
 
+test("附件失败不遮蔽压缩空边界，原订阅续流时迟到成功不能抢占新答复", async t => {
+  const call = { id: "pending", name: "message_user" };
+  const { realtime, sockets } = socketClient(ws => ws.push(
+    frame(llm({ ...call, type: "tool-call", input: { state: "final", text: "不可见", files: ["file"] } })),
+    frame(llm({ ...call, type: "tool-error", message: "failed" })),
+    frame(compact), frame(end), frame({ type: "run-start" }),
+    frame(llm({ ...call, type: "tool-result", result: { success: true } })), frame(reply), frame(end),
+  ));
+  const fx = fixture(t, { realtime, bridge: true });
+  assert.deepEqual(await Array.fromAsync(fx.stream), [answer, done]);
+  assert.equal(sockets.length, 1);
+  assert.equal(fx.ctx.replyText, answer.text);
+  assert.equal(fx.calls.probes.length, 0);
+  assertContinued(fx, "realtime");
+});
+
+test("唯一附件候选在正常 run-end 保留文字，不误报空答复或触发压缩核验", async t => {
+  const { realtime } = socketClient(ws => ws.push(
+    frame(llm({ ...reply.event, id: "only", input: { ...reply.event.input, files: ["file"] } })), frame(end),
+  ));
+  const fx = fixture(t, { realtime, bridge: true });
+  assert.deepEqual(await Array.fromAsync(fx.stream), [answer, done]);
+  assert.equal(fx.ctx.replyText, answer.text);
+  assert.equal(fx.ctx.emittedText, true);
+  assert.equal(fx.calls.probes.length, 0);
+  assert.equal(fx.calls.logs.find(l => l.data.action === "fallback").data.reason, "unconfirmed_text");
+});
+
 test("A 原订阅跨越空 run-end，紧接的 message_user 正文完整交付，回执和用量保留", async t => {
   const { realtime, sockets } = socketClient(ws => ws.push(
     frame(compact), frame(end), frame({ type: "run-start" }),

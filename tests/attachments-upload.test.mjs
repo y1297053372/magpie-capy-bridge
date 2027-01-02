@@ -178,7 +178,10 @@ test("附件续聊：拒绝历史改写不上传，恢复前缀后仍可使用�
   const f = await attachmentTurns(t);
   assert.equal((await f.send([picture(1)])).status, 200);
   f.expire();
-  assert.equal((await f.send([picture(3, "changed.png"), reply, picture(2, "new.png")])).status, 400);
+  const conflict = await f.send([picture(3, "changed.png"), reply, picture(2, "new.png")]);
+  assert.equal(conflict.status, 409);
+  assert.equal(conflict.headers.get("x-should-retry"), "false");
+  assert.equal((await conflict.json()).error.retryable, false);
   assert.deepEqual(f.counts(), [1, 1, 0, 0, 0]);
   assert.equal((await f.send([picture(1), reply, nextQuestion])).status, 200);
   assert.deepEqual(f.puts(), [1]);

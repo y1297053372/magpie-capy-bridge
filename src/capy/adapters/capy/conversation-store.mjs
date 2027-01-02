@@ -8,8 +8,8 @@ import { VERSION, matchesSnapshot, reconcileSnapshot, validSnapshot } from "./sn
 
 const PREFIX = "threads-";
 const SUFFIX = ".json";
-const REPLACE_DELAYS_MS = [1, 2, 4, 8, 16];
-const REPLACE_MAX_MS = 64;
+const RETRY_DELAYS_MS = [1, 2, 4, 8, 16];
+const RETRY_MAX_MS = 64;
 const REPLACE_BUSY = new Set(["EPERM", "EBUSY", "EACCES"]);
 
 // 不携带系统异常的 message、path、dest 或 cause，告警只暴露固定操作名和错误码。
@@ -30,6 +30,22 @@ function snapshotIO(operation, ...args) {
   }
 }
 
+// Windows 上打开目标文件的读句柄会阻止 renameSync 覆盖。连续轮询不能在写者
+// 每次退避时重新占用目标。只在打开前让行，不拿锁、不回收锁，也不缓存旧读数。
+function yieldToWriter(file) {
+  if (os.platform() !== "win32") return;
+  const { lockFile } = new StateFileLock(file);
+  if (!fs.existsSync(lockFile)) return;
+  const deadline = performance.now() + RETRY_MAX_MS;
+  const sleeper = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+  for (const delay of RETRY_DELAYS_MS) {
+    if (performance.now() + delay > deadline) break;
+    Atomics.wait(sleeper, 0, 0, delay);
+    if (!fs.existsSync(lockFile)) break;
+  }
+  // 连续写入或遗留锁也不能阻塞读取。检查后新来的写者仍由原子替换和锁内重试保护。
+}
+
 // 临时文件已关闭。始终持有同一代锁，退避后连其他进程新增的独立行也不能覆盖。
 function replaceSnapshot(tmp, file, lock, owner, unchanged) {
   let deadline, sleeper;
@@ -39,10 +55,10 @@ function replaceSnapshot(tmp, file, lock, owner, unchanged) {
       snapshotIO("renameSync", tmp, file);
       return;
     } catch (error) {
-      const delay = REPLACE_DELAYS_MS[attempt];
+      const delay = RETRY_DELAYS_MS[attempt];
       if (os.platform() !== "win32" || !REPLACE_BUSY.has(error.code) || !delay) throw error;
       if (!lock.owns(owner)) throw new Error("lost lock");
-      deadline ??= performance.now() + REPLACE_MAX_MS;
+      deadline ??= performance.now() + RETRY_MAX_MS;
       if (performance.now() + delay > deadline) throw error;
       sleeper ??= new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
       Atomics.wait(sleeper, 0, 0, delay);
@@ -106,6 +122,7 @@ export class FileConversationStore {
         continue;
       const file = path.join(this.dir, name);
       try {
+        yieldToWriter(file);
         const doc = JSON.parse(fs.readFileSync(file, "utf8"));
         if (!validSnapshot(doc) || file !== this.fileOf(doc.accountKey))
           continue;
@@ -118,9 +135,15 @@ export class FileConversationStore {
   }
 
   readAccount(accountKey) {
+    const file = this.fileOf(accountKey);
+    yieldToWriter(file);
+    return this.#readSnapshot(accountKey, file);
+  }
+
+  #readSnapshot(accountKey, file) {
     let doc;
     try {
-      doc = JSON.parse(fs.readFileSync(this.fileOf(accountKey), "utf8"));
+      doc = JSON.parse(fs.readFileSync(file, "utf8"));
     } catch (error) {
       if (error?.code === "ENOENT") return { entries: [], responses: [] };
       if (error?.code) throw new SnapshotIOError("readFileSync", error);
@@ -151,7 +174,8 @@ export class FileConversationStore {
     const tmp = `${file}.${owner}.tmp`;
     let staged = false;
     try {
-      const disk = this.readAccount(accountKey);
+      // 已持有写锁，首次读取与替换重试均不能等待自己的锁。
+      const disk = this.#readSnapshot(accountKey, file);
       const { snapshot: merged } = reconcileSnapshot(base, next, disk, guard, max);
       if (!merged.entries.length && !merged.responses.length) {
         if (!lock.owns(owner)) throw new Error("lost lock");
@@ -166,7 +190,7 @@ export class FileConversationStore {
       } finally {
         snapshotIO("closeSync", fd);
       }
-      replaceSnapshot(tmp, file, lock, owner, () => same(disk, this.readAccount(accountKey)));
+      replaceSnapshot(tmp, file, lock, owner, () => same(disk, this.#readSnapshot(accountKey, file)));
       staged = false;
     } catch (error) {
       if (error instanceof SnapshotIOError) throw error;

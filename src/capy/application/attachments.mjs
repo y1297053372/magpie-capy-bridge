@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { CapyError } from "../domain/errors.mjs";
 import { isBlockedHostname } from "../domain/net.mjs";
 import { UA } from "../adapters/capy/client-version.mjs";
-import { isToolImageEchoText, toolImageEchoCallId } from "../adapters/compat/client-messages.mjs";
+import { TOOL_MEDIA_ECHO, imageReadReceipt, isToolImageEchoText, toolImageEchoCallId } from "../adapters/compat/client-messages.mjs";
 export const ATTACHMENT_LIMITS = {
   maxFiles: 32,
   maxTotalBytes: 128 * 1024 * 1024,
@@ -195,16 +195,18 @@ async function resolvePart(fetchImpl, part, index, signal, limits) {
   }
   throw new CapyError("invalid_request", "附件内容不是 data URL / http(s) URL / base64");
 }
-// DSH 的 read_image 工具结果会在 role:tool 文本之后追加一条合成的 user 消息，
-// 内容为 "Attached image(s) from tool result:" + image_url(data:...)。这张图属于
-// 工具结果回传，应交给工具桥 settle 成 Capy 的 media 结果，而不是当成用户上传附件。
-export function isToolImageEcho(message) {
+// 固定标记可单条识别。文件名回声则必须先核对紧邻的工具结果。
+function markedImageEcho(message) {
   if (message?.role !== "user" || !Array.isArray(message.content))
     return false;
   const [marker, ...images] = message.content;
   return ["text", "input_text"].includes(marker?.type)
     && isToolImageEchoText(marker.text)
     && images.length > 0 && images.every(part => ["image_url", "input_image", "image"].includes(part?.type) && /^data:image\//iu.test(imageUrlOf(part)));
+}
+
+export function isToolImageEcho(message) {
+  return (message?.role === "user" && message.source?.kind === "tool-image-echo") || markedImageEcho(message);
 }
 
 const IMAGE_PART_TYPES = new Set(["image_url", "input_image", "image"]);
@@ -235,6 +237,37 @@ function imageDataOf(part) {
   return match ? { mediaType: match[1], data: match[2] } : null;
 }
 
+// 连续工具结果可共用一条含多对文件名和图片的 user 消息。整条核对成功才是回声，
+// 含额外正文、重名、编号重复或类型冲突时保留普通用户输入。此处不下载或解码图片。
+function namedToolImages(messages, index) {
+  const message = messages[index];
+  if (message?.role !== "user" || message.name || message.toolCallId || message.toolCalls?.length
+      || (message.source && message.source.kind !== "tool-image-echo")
+      || messages[index - 1]?.role !== "tool") return;
+  const parts = message.content;
+  if (!Array.isArray(parts) || !parts.length || parts.length % 2 || !imagePartOf(parts[1])) return;
+  const receipts = new Map();
+  const ids = new Set();
+  for (let i = index - 1; messages[i]?.role === "tool"; i--) {
+    const receipt = imageReadReceipt(messages[i]);
+    if (!receipt) continue;
+    if (receipts.has(receipt.name) || ids.has(receipt.callId)) return;
+    receipts.set(receipt.name, receipt);
+    ids.add(receipt.callId);
+  }
+  const matches = new Map();
+  for (let i = 0; i < parts.length; i += 2) {
+    const label = parts[i], part = parts[i + 1];
+    if (!["text", "input_text"].includes(label?.type) || !imagePartOf(part)) return;
+    const receipt = receipts.get(label.text);
+    if (!receipt || matches.has(receipt.callId)) return;
+    const image = imageDataOf(part);
+    if (!image || image.mediaType !== receipt.mediaType) return;
+    matches.set(receipt.callId, image);
+  }
+  return matches;
+}
+
 export function toolImagesByCall(messages) {
   const result = new Map();
   const list = Array.isArray(messages) ? messages : [];
@@ -249,14 +282,20 @@ export function toolImagesByCall(messages) {
     toolIds.add(message.toolCallId);
     append(message.toolCallId, imagePartsOf(message).map(imageDataOf).filter(Boolean));
     const echo = list[i + 1];
-    if (isToolImageEcho(echo) && !toolImageEchoCallId(echo.content[0]?.text)) {
+    if (markedImageEcho(echo) && !toolImageEchoCallId(echo.content[0]?.text)) {
+      // 客户端可能把连续多条工具结果的媒体合在最后一条无编号回声里，不能全给最后一个调用。
+      if (echo.content[0].text.trim() === TOOL_MEDIA_ECHO && list[i - 1]?.role === "tool") continue;
       append(message.toolCallId, echo.content.slice(1).map(imageDataOf).filter(Boolean));
     } else if (pureToolImageUser(list, i + 1)) {
       append(message.toolCallId, echo.content.map(imageDataOf).filter(Boolean));
+    } else {
+      // 在实际回填范围内重新核对归属，不凭预处理标记认领其他批次的图片。
+      const named = namedToolImages(list, i + 1);
+      if (named) for (const [id, image] of named) append(id, [image]);
     }
   }
   for (const message of list) {
-    if (!isToolImageEcho(message)) continue;
+    if (!markedImageEcho(message)) continue;
     const explicitId = toolImageEchoCallId(message.content[0]?.text);
     if (!explicitId || !toolIds.has(explicitId)) continue;
     append(explicitId, message.content.slice(1).map(imageDataOf).filter(Boolean));
@@ -299,8 +338,13 @@ export async function collectAttachments(messages, options = {}) {
     const message = messages[messageIndex];
     if (!message || typeof message !== "object" || Array.isArray(message))
       throw new CapyError("invalid_request", "附件消息格式无效");
-    if (typeof message.content === "string" || isToolImageEcho(message) || pureToolImageUser(messages, messageIndex)) {
+    if (typeof message.content === "string" || markedImageEcho(message) || pureToolImageUser(messages, messageIndex)) {
       cleaned.push(message);
+      continue;
+    }
+    if (namedToolImages(messages, messageIndex)) {
+      // 内部分类仅供消息投影使用。保留原始下标、文件名和图块，客户端不能透传该 source。
+      cleaned.push({ ...message, source: { kind: "tool-image-echo" } });
       continue;
     }
     if (!Array.isArray(message.content))

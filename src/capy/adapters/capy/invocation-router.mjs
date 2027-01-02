@@ -1,7 +1,9 @@
 import { CAPY_WORKTREE_INSTRUCTION_NOTICE, isCapyWorktreeFrameworkPath } from "../../application/framework-reads.mjs";
 import { matchCapyBootstrapProbe, runCapyBootstrapProbe } from "../../application/bootstrap-probes.mjs";
-import { isExtraClientTool, mcpToolsOf, PROXY_TOOL_DEFINITION } from "../../application/tool-bridge.mjs";
+import { isBridgeableHandler, isExtraClientTool, mcpToolsOf, PROXY_TOOL_DEFINITION } from "../../application/tool-bridge.mjs";
+import { nativeToolClientStatus } from "../../application/tool-session.mjs";
 import { contextOf, fail, machineRefusal, ok, runMachineTool } from "./device-machine-tools.mjs";
+import { fileDeliveryRefusal, isFileDeliveryHandler } from "./machine-capability.mjs";
 import { jamIdOf, resolveMachineRoot } from "./machine-path.mjs";
 import { ConsoleLogger } from "../platform/console-logger.mjs";
 
@@ -38,7 +40,7 @@ export const INVOCATION_MAX_WAIT_MS = 30_000;
 function observeInvocation(deps, target, event, fields) {
   try {
     const host = deps.toolBridge?.host;
-    const connectionId = target.connectionId ?? deps.connectionId;
+    const connectionId = target?.connectionId ?? deps.connectionId;
     (deps.logger ?? deps.toolBridge?.logger)?.event?.(event, {
       .../^[a-f0-9]{8}$/u.test(host) ? { host } : {},
       ...Number.isSafeInteger(connectionId) ? { connectionId } : {},
@@ -104,7 +106,7 @@ function responseEmitter(deps, req, target, window) {
     if (closed || !detach || waitMs === undefined) return dispatch;
     const running = () => {
       if (closed) return;
-      detach();
+      detach({ pollExpired: true });
       // written 仅追踪最终信封。后续 GET 会从调用记录重新取得同一编号。
       target.deliveryId = undefined;
       target.pollExpired = true;
@@ -148,6 +150,15 @@ function isResponseOpen(deps, target) {
   return deps.responseIsOpen(target);
 }
 
+function activePresent(deps, jamId, context, params) {
+  if (!jamId || !Array.isArray(context?.clientTools) || deps.outputOwnerKnown === false
+    || (params?.jamId != null && params.jamId !== jamId)
+    || (context.jamId !== undefined && context.jamId !== jamId)
+    || (context.invocationScope !== undefined && context.invocationScope !== deps.invocationScope)
+    || deps.toolBridge?.isActiveContext?.(context) === false) return false;
+  return nativeToolClientStatus(context, "present") === "declared";
+}
+
 function routerContext(deps, jamId, root) {
   return contextOf({
     base: deps.worktreeBase,
@@ -163,9 +174,27 @@ function routerContext(deps, jamId, root) {
 export async function dispatchInvocation(deps, invocation, claim, target, emit) {
   const { handler, params, root, jamId } = invocation;
   const complete = (envelope) => deps.invocations.complete(claim.entry, envelope);
+  const refuse = (phase, envelope) => {
+    // handler 与调用编号均来自外部。只记录已知枚举和隧道数字流号。
+    const known = typeof handler === "string"
+      && (isFileDeliveryHandler(handler) || isBridgeableHandler(handler) || ["message_user", "execute"].includes(handler));
+    observeInvocation(deps, target, "machine_invocation_refused", {
+      handler: known ? handler : "unknown", phase,
+      ...envelope.error ? { code: envelope.error.code } : {},
+      ...Number.isSafeInteger(target?.streamId) ? { streamId: target.streamId } : {},
+    });
+    return complete(envelope);
+  };
   const recovery = recoveryDecision(deps, jamId, handler);
   if (recovery)
-    return complete(recovery);
+    return refuse("recovery", recovery);
+
+  // 已通过 begin 查重和恢复守卫。原生附件交付从不进入客户端映射或本地文件路径。
+  const context = recoveryTextOnlyOf(deps, jamId).context;
+  if (isFileDeliveryHandler(handler)) {
+    const present = activePresent(deps, jamId, context, params);
+    return refuse("file_delivery", fail("MachineServer.Unavailable", fileDeliveryRefusal(present)));
+  }
 
   if (handler === "read" && isCapyWorktreeFrameworkPath(params?.path ?? params?.file_path)) {
     new ConsoleLogger("capy").event("framework_read_short_circuited", {
@@ -182,7 +211,6 @@ export async function dispatchInvocation(deps, invocation, claim, target, emit) 
     return;
   }
 
-  const context = recoveryTextOnlyOf(deps, jamId).context;
   const probeClientRoot = context?.clientRoot || "";
   const probe = (handler === "bash" || handler === "shell")
     ? matchCapyBootstrapProbe(params?.command, root, probeClientRoot)
@@ -219,13 +247,15 @@ export async function dispatchInvocation(deps, invocation, claim, target, emit) 
       return;
     }
     if (outcome?.refusal) {
-      complete(ok(outcome.refusal));
+      refuse("bridge", ok(outcome.refusal));
       return;
     }
   }
 
   const ctx = routerContext(deps, jamId, root);
-  const immediate = machineRefusal(handler, ctx) ?? deps.invocations.toolOutput(claim.entry, handler, params, ctx.root);
+  const refusal = machineRefusal(handler, ctx);
+  if (refusal) return refuse("machine", refusal);
+  const immediate = deps.invocations.toolOutput(claim.entry, handler, params, ctx.root);
   // 拒绝和已认领的内部转存都是终态，只有 null 允许执行机器工具。
   if (immediate !== null) return complete(immediate);
   const result = await runMachineTool(handler, params, ctx);

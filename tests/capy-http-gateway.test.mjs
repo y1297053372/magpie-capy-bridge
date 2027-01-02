@@ -5,10 +5,12 @@ import path from "node:path"
 import test from "node:test"
 import {
   cleanHeaderWorkDir, clientWorkDirOf, collectOutput, conversationOf, createGatewayFetch, createUsageEnricher,
-  decodeHeaderPath, existingMessageRoot, extractDshWorkDir, isExistingDirectory, passthroughStream,
+  decodeHeaderPath, existingMessageRoot, extractClientCapabilities, extractDshWorkDir, isExistingDirectory, passthroughStream,
   readBodyText, readJsonBody, requestHeader,
 } from "../src/capy/adapters/host/http-gateway.mjs"
 import { CapyError } from "../src/capy/domain/errors.mjs"
+import { HISTORY_TRUNCATION_PREFIX } from "../src/capy/application/tool-sniff.mjs"
+import { parseClientTools, readMediaDeclaration } from "../src/capy/application/tool-mapping.mjs"
 
 const url = "https://example.test/v1/chat/completions"
 const responseUrl = "https://example.test/v1/responses"
@@ -408,6 +410,29 @@ function gateway(overrides = {}) {
   })
 }
 
+for (const [name, endpoint, body] of [
+  ["Chat", url, chatBody], ["Responses", responseUrl, { model: model.id, input: "hello" }],
+]) {
+  test(name + " 已结算结果未送达时返回不可重试的 409，流内错误保留相同标志", async () => {
+    const error = new CapyError("upstream_unavailable", "工具结果暂未能送达 Capy 云端",
+      { status: 409, retryable: false, hint: "" })
+    const fetch = gateway({ chat: { stream: () => eventsOf({ type: "error", error }) } })
+    const response = await fetch(endpoint, post(body))
+    assert.equal(response.status, 409)
+    assert.equal(response.headers.get("x-should-retry"), "false")
+    assert.equal(response.headers.has("retry-after"), false)
+    const payload = (await response.json()).error
+    assert.deepEqual(payload, { code: error.kind, type: "upstream_error", message: error.message, status: 409, retryable: false })
+    const stream = await fetch(endpoint, post({ ...body, stream: true }))
+    assert.equal(stream.status, 200)
+    assert.equal(stream.headers.get("x-should-retry"), "false")
+    const raw = await stream.text()
+    assert.equal(raw.match(/"status":409/g)?.length, name === "Chat" ? 1 : 2)
+    assert.equal(raw.match(/"retryable":false/g)?.length, name === "Chat" ? 1 : 2)
+    assert.doesNotMatch(raw, /"status":503|response\.completed/u)
+  })
+}
+
 test("网关 POST 体读取取消保留 AbortError 语义并返回 499，而不是普通 400", async () => {
   const controller = new AbortController()
   let cancelled = 0
@@ -471,8 +496,10 @@ test("Responses 过期引用的工具回填流前拒绝，避免重复交付", a
     model: model.id, stream: true, previous_response_id: "absent",
     input: [{ type: "function_call_output", call_id: "old", output: "fixture-output" }],
   }))
-  assert.equal(response.status, 400)
+  assert.equal(response.status, 409)
+  assert.equal(response.headers.get("x-should-retry"), "false")
   const { error } = await response.json()
+  assert.equal(error.retryable, false)
   assert.match(error.message, /previous_response_id.*工具可能已执行/)
   assert.doesNotMatch(error.message, /fixture-output/)
 })
@@ -492,7 +519,8 @@ test("Responses 非流式失效引用只在末尾有工具结果时提示核实�
     { type: "function_call_output", call_id: "old", output: "fixture-output" },
   )
   const returned = await send()
-  assert.equal(returned.status, 400)
+  assert.equal(returned.status, 409)
+  assert.equal(returned.headers.get("x-should-retry"), "false")
   const { error } = await returned.json()
   assert.equal(error.code, "invalid_request")
   assert.match(error.message, /previous_response_id 不存在或已过期.*工具可能已执行.*不要重发旧结果/)
@@ -545,6 +573,143 @@ test("Chat JSON 保留工具编号补齐、请求选项和唯一工具终态", a
   assert.equal(captured.run.conversation.conversationId, "declared")
   assert.equal(captured.run.conversation.clientFingerprint, url + "||")
   assert.match(captured.request.responseDirective, /JSON 对象/)
+})
+
+test("网关只把请求显式提供的客户端能力传入桥接请求", async () => {
+  let captured
+  const fetch = gateway({
+    chat: {
+      stream(session, request) {
+        captured = request
+        return eventsOf(delta("ok"), done)
+      },
+    },
+  })
+  const response = await fetch(url, post({
+    ...chatBody,
+    capabilities: { coAuthorGuard: { parseable: false }, tools: { Read: { output: ["image"] } } },
+  }))
+  assert.equal(response.status, 200)
+  assert.deepEqual(captured.clientCapabilities, {
+    coAuthorGuard: { parseable: false }, tools: { Read: { output: ["image"] } },
+  })
+  assert.equal(extractClientCapabilities({ metadata: { coAuthorGuard: false } }, url, {}), undefined)
+})
+
+for (const [name, endpoint, body] of [
+  ["Chat", url, chatBody], ["Responses", responseUrl, { model: model.id, input: "hello" }],
+]) {
+  test(name + " 按原名保留工具输出声明，能力头只作用于当前请求", async () => {
+    const requests = []
+    const fetch = gateway({ chat: { stream(_, request) {
+      requests.push(request)
+      return eventsOf(delta("ok"), done)
+    } } })
+    const functions = [
+      { name: "read", description: "Reads images.", output_schema: { type: "string" } },
+      { name: "viewer", outputTypes: ["text", "image"] },
+    ]
+    const tools = name === "Chat" ? functions.map(fn => ({ type: "function", function: fn }))
+      : [{ type: "web_search" }, ...functions.map(fn => ({ type: "function", ...fn }))]
+    const headers = { "x-magpie-client-capabilities": "co-author-guard=unparseable" }
+    assert.equal((await fetch(endpoint, { ...post({ ...body, tools }), headers })).status, 200)
+    assert.equal((await fetch(endpoint, post(body))).status, 200)
+    const [first, second] = requests
+    assert.deepEqual(first.clientCapabilities, { coAuthorGuard: "unparseable" })
+    assert.equal(second.clientCapabilities, undefined)
+    const parsed = parseClientTools(first.tools)
+    assert.deepEqual(parsed.map(tool => readMediaDeclaration(tool)), ["text", "media"])
+    for (const list of [first.tools, parsed]) assert.doesNotMatch(JSON.stringify(list), /output_schema|outputTypes/)
+  })
+}
+
+test("能力头不从无关字段、损坏 JSON 或不完整值中推断剥离授权", () => {
+  for (const value of ["no_co_author_guard=false", '{"x":"coauthor_guard=false"', "coauthor_guard=nope!"]) {
+    assert.equal(extractClientCapabilities({}, url, { headers: { "x-client-capabilities": value } }), undefined)
+  }
+  assert.deepEqual(extractClientCapabilities({}, url, { headers: {
+    "x-capy-client-capabilities": '{"co_author_guard":{"can_parse":false}}',
+  } }), { co_author_guard: { can_parse: false } })
+})
+
+for (const responses of [false, true]) {
+  const route = responses ? responseUrl : url
+  const protocol = responses ? "Responses" : "Chat"
+  const body = responses ? { model: model.id, input: "hello" } : chatBody
+  function truncated(events, realUsage) {
+    return gateway({ chat: { async *stream(_, request, run) {
+      run.historyTruncated = true
+      run.realUsage = realUsage
+      yield* events
+    } } })
+  }
+
+  function readOutput(raw, stream) {
+    const frames = stream ? raw.split("\n").filter(l => l.startsWith("data: {")).map(l => JSON.parse(l.slice(6))) : []
+    const result = stream ? responses ? frames.at(-1).response : frames.at(-1) : JSON.parse(raw)
+    const content = responses ? result.output.find(item => item.type === "message").content[0].text
+      : stream ? frames.map(frame => frame.choices?.[0]?.delta?.content).join("") : result.choices[0].message.content
+    return { content, usage: result.usage }
+  }
+
+  for (const stream of [false, true]) {
+    test(`${protocol} ${stream ? "SSE" : "JSON"} 裁剪后空流、快速失败和无效工具都不先发提示`, async () => {
+      const error = { type: "error", error: new CapyError("upstream_unavailable", "fixture") }
+      for (const events of [[], [done], [error], [{ type: "reasoning", text: "r" }, { type: "keepalive" }, delta("  "), done],
+        [delta("The free version of this model, supported by ads, is available only in these countries"), done],
+        [{ type: "tool", calls: [{ name: "" }] }]]) {
+        const reply = await truncated(events)(route, post({ ...body, stream }))
+        const raw = await reply.text()
+        assert.ok(!raw.includes(HISTORY_TRUNCATION_PREFIX.trimEnd()))
+        if (!stream) assert.ok(JSON.parse(raw).error)
+        else if (responses) assert.match(raw, /event: response\.failed/u)
+        else assert.match(raw, /"error":/u)
+      }
+      const reply = await truncated([delta("半"), delta("句"), error])(route, post({ ...body, stream }))
+      const raw = await reply.text()
+      assert.equal(raw.split(HISTORY_TRUNCATION_PREFIX.trimEnd()).length - 1, stream ? 1 : 0)
+      assert.match(raw, /upstream_unavailable/u)
+    })
+
+    test(`${protocol} ${stream ? "SSE" : "JSON"} 结构化 JSON 不拼接提示，普通文本保留输出预算和真实用量`, async () => {
+      const format = { type: "json_object" }
+      const option = responses ? { text: { format } } : { response_format: format }
+      const json = await truncated([delta('{"ok":true}'), done])(route, post({ ...body, ...option, stream }))
+      const jsonRaw = await json.text()
+      assert.ok(!jsonRaw.includes(HISTORY_TRUNCATION_PREFIX.trimEnd()))
+      assert.deepEqual(JSON.parse(readOutput(jsonRaw, stream).content), { ok: true })
+      const events = [{ type: "reasoning", text: "r" }, { type: "keepalive" }, delta(" "), delta("正文省略"), done]
+      const limited = await truncated(events, { completionTokens: 17 })(route, post({
+        ...body, stream, [responses ? "max_output_tokens" : "max_tokens"]: 3,
+      }))
+      const raw = await limited.text()
+      const { content, usage } = readOutput(raw, stream)
+      assert.equal(content, HISTORY_TRUNCATION_PREFIX + " 正文")
+      assert.equal(responses ? usage.output_tokens : usage.completion_tokens, 17)
+      assert.match(raw, responses ? /max_output_tokens/u : /"finish_reason":"length"/u)
+    })
+  }
+}
+
+test("裁剪提示在旧信封识别后输出，工具参数不变，正文后接工具不重复提示", async () => {
+  for (const intro of [false, true]) {
+    const fetch = gateway({ chat: { async *stream(_, request, run) {
+      run.historyTruncated = true
+      if (intro) {
+        yield delta("开始")
+        yield tool
+      } else {
+        run.toolTrackStrategy = { mode: "legacy", acceptTextEnvelope: true, allowNewCalls: true, allowedNames: ["read"] }
+        yield delta(JSON.stringify({ tool_calls: [{ name: "read", arguments: {} }] }))
+      }
+      yield done
+    } } })
+    const reply = await fetch(url, post(chatBody))
+    const { choices } = await reply.json()
+    assert.equal(choices[0].message.content, HISTORY_TRUNCATION_PREFIX + (intro ? "开始" : ""))
+    assert.equal(choices[0].finish_reason, "tool_calls")
+    assert.deepEqual(choices[0].message.tool_calls.map(c => c.function), [call])
+  }
 })
 
 test("Responses SSE 恢复首轮拦住正文后的工具，只交付失败终态并关闭底层流", async () => {

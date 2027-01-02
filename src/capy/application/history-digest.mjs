@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
 import { textOfContent } from "../domain/chat.mjs";
-import { isImagePlaceholderText, isRuntimeMemoryMessage } from "../adapters/compat/client-messages.mjs";
+import { classifyContextMessage, isImagePlaceholderText, isRuntimeMemoryMessage, toolImageEchoCallId } from "../adapters/compat/client-messages.mjs";
+import { classifyMessage, isSystemRole, isToolImageEcho, isUserPrompt } from "./turn-projection.mjs";
+
+export { isSystemRole } from "./turn-projection.mjs";
 
 export function clean(value) {
   return typeof value === "string" ? value.trim() : "";
@@ -14,7 +17,7 @@ export function digest(value) {
 // "[image omitted to fit request image limits; ...]" / "Image ...; request preview WxHpx." 文本），
 // 导致同一段对话的原始 JSON 每次都变。图片载荷已由工具桥的 media 结果交给 Capy 线程，
 // 历史里的图片与占位文本不参与前缀哈希，只保留角色、工具调用/结果与普通文本。
-function stableHashContent(content) {
+function stableHashContent(content, role) {
   if (typeof content === "string")
     return content;
   if (!Array.isArray(content))
@@ -26,35 +29,117 @@ function stableHashContent(content) {
     if (part.type !== "text" && part.type !== "input_text" && part.type !== "output_text")
       continue;
     const text = typeof part.text === "string" ? part.text : "";
-    if (isImagePlaceholderText(text))
+    if (role === "user" && !part.attachmentDigest && isImagePlaceholderText(text))
       continue;
     parts.push({ type: "text", text, ...part.attachmentDigest ? { attachmentDigest: part.attachmentDigest } : {} });
   }
   return parts;
 }
-// system/developer 消息只在建线程时作为初始提示词发送一次，续轮走 delta 不再重发；
-// 而 DSH 的 system/上下文提醒常带 Timeline 计划、记忆快照等每轮变动的段落，
-// 把它们算进前缀哈希会让正常多轮复用反复误判失效。sentCount 仍是原始消息下标。
-export function isSystemRole(role) {
-  return role === "system" || role === "developer";
-}
-
 function messageDigest(message) {
   if (!message || isSystemRole(message.role))
     return "system";
+  const context = message.source && classifyContextMessage(message);
+  const echoId = message.role === "user" && Array.isArray(message.content) && toolImageEchoCallId(message.content[0]?.text);
   return digest(JSON.stringify({
     role: message.role,
+    ...context ? { context } : {},
+    ...echoId ? { echoId } : {},
     ...message.toolCallId ? { toolCallId: message.toolCallId } : {},
     ...message.name ? { name: message.name } : {},
     ...Array.isArray(message.toolCalls) && message.toolCalls.length > 0
       ? { toolCalls: message.toolCalls.map((call) => ({ id: call.id, name: call.name, arguments: call.arguments })) }
       : {},
-    content: stableHashContent(message.content),
+    ...message.role === "tool" && typeof message.isError === "boolean" ? { isError: message.isError } : {},
+    ...message.role === "tool" && message.error && typeof message.error === "object"
+      ? { error: { code: message.error.code, name: message.error.name } } : {},
+    content: stableHashContent(message.content, message.role),
   }));
 }
 
 export function messageDigestsOf(messages) {
   return (messages ?? []).map(messageDigest);
+}
+
+// 请求级选择不属于消息正文。只在本次请求的摘要数组上携带非默认选择的指纹，
+// 不改变逐条摘要、工具核对点或旧版压缩票据的序列化格式。
+export function withToolChoice(digests, choice) {
+  if (choice == null || choice === "auto") return digests;
+  const copy = digests.slice();
+  Object.defineProperty(copy, "toolChoiceHash", { value: digest(JSON.stringify(choice)) });
+  return copy;
+}
+
+function bounded(value, limit = 256) {
+  return typeof value === "string" && value.length > 0 && value.length <= limit ? value : undefined;
+}
+
+function mediaPartsOf(message, index) {
+  const media = [];
+  if (isToolImageEcho(message)) media.push({ index, role: message.role, kind: "tool_image_echo" });
+  if (!Array.isArray(message?.content)) return media;
+  for (const [partIndex, part] of message.content.entries()) {
+    if (!part || typeof part !== "object") continue;
+    const type = typeof part.type === "string" ? part.type : "";
+    if (!["image_url", "input_image", "image", "file", "input_file"].includes(type)) continue;
+    const url = typeof part.image_url === "string" ? part.image_url : part.image_url?.url ?? part.url;
+    const file = type === "file" || type === "input_file";
+    const source = file ? url ?? part.file_data ?? part.data : url;
+    const sourceKind = typeof source === "string" ? (source.startsWith("data:") ? "data" : "url") : undefined;
+    media.push({
+      index, partIndex, role: message.role, type,
+      ...bounded(message.toolCallId) ? { callId: message.toolCallId } : {},
+      ...bounded(part.mediaType ?? part.media_type) ? { mediaType: part.mediaType ?? part.media_type } : {},
+      ...bounded(part.name ?? part.filename) ? { name: part.name ?? part.filename } : {},
+      ...bounded(part.attachmentDigest, 128) ? { attachmentDigest: part.attachmentDigest } : {},
+      ...sourceKind ? { sourceKind } : {},
+      ...sourceKind && (file || sourceKind === "url") ? { sourceHash: digest(source) } : {},
+    });
+  }
+  return media;
+}
+
+function contextSourceOf(message) {
+  const source = message?.source;
+  if (!source || typeof source !== "object") return {};
+  const version = bounded(source.version, 64)
+    ?? (Number.isSafeInteger(source.version) ? String(source.version) : undefined);
+  return {
+    ...bounded(source.kind, 128) ? { sourceKind: source.kind } : {},
+    ...version ? { version } : {},
+    ...typeof source.replaces === "boolean" ? { replaces: source.replaces } : {},
+    ...typeof source.replaced === "boolean" ? { replaced: source.replaced } : {},
+  };
+}
+
+// 核心投影保留真实用户内容、助手调用和工具结果。上下文投影只保留可核对的结构元数据，
+// 媒体投影保留原始下标和归属，但不把图片或文件载荷写入摘要。
+export function historyProjectionOf(messages, digests = messageDigestsOf(messages)) {
+  const core = [];
+  const context = [];
+  const media = [];
+  let previous;
+  for (let index = 0; index < digests.length; index += 1) {
+    const message = messages[index] ?? {};
+    const view = classifyMessage(message, previous);
+    const parts = mediaPartsOf(message, index);
+    for (const part of parts) media.push(part);
+    const source = contextSourceOf(message);
+    const echoId = view === "tool_image_echo" && toolImageEchoCallId(message.content?.[0]?.text);
+    if (view !== "core" && !echoId) {
+      const signature = { index, role: typeof message.role === "string" ? message.role : "", kind: view, ...source };
+      context.push({ ...signature, digest: digest(JSON.stringify(signature)) });
+    } else {
+      // 内联图片与预算占位可互换。文件、远程来源和显式调用编号仍须逐项核对。
+      const mediaSignature = parts.filter(part => part.attachmentDigest || part.sourceKind === "url"
+        || part.type === "file" || part.type === "input_file").map(({ index: _index, ...part }) => part);
+      const value = mediaSignature.length
+        ? digest(JSON.stringify({ message: digests[index], media: mediaSignature }))
+        : digests[index];
+      core.push({ index, digest: value });
+    }
+    previous = message;
+  }
+  return { version: 1, core, context, media };
 }
 
 export function hashMessages(messages) {
@@ -110,21 +195,45 @@ export function sentHistoryOf(messages, digests, clientRoot, verifiedMemory) {
   const history = [];
   let turnStart = -1;
   let memoryIndex = -1;
+  let memoryCount = 0;
+  let canRemoveMemory = false;
+  const openingPrompts = [];
+  let inOpening = true;
   let previousRole;
   for (let i = 0; i < digests.length; i++) {
     if (digests[i] === "system") continue;
     const role = messages[i].role;
-    if (isRuntimeMemory(messages[i]))
-      memoryIndex = memoryIndex === -1 && (previousRole === "user" || i === verifiedMemory) ? i : -2;
+    if (role !== "user") inOpening = false;
+    else if (inOpening && isUserPrompt(messages[i], i, messages)) openingPrompts.push(digests[i]);
+    if (isRuntimeMemory(messages[i])) {
+      memoryCount++;
+      memoryIndex = memoryCount === 1 ? i : -1;
+      canRemoveMemory = memoryCount === 1 && (previousRole === "user" || i === verifiedMemory);
+    }
     if (role === "user" && previousRole !== "user") turnStart = history.length;
     history.push(digests[i]);
     previousRole = role;
   }
   if (!history.length) return undefined;
+  const projection = historyProjectionOf(messages, digests);
+  const core = projection.core.map(item => item.digest);
+  const context = projection.context.map(item => item.digest);
+  const memoryCoreOffset = memoryIndex >= 0
+    ? projection.core.filter(item => item.index < memoryIndex).length : undefined;
+  const media = projection.media;
+  const promptDigest = openingPrompts.length === 1 ? openingPrompts[0]
+    : openingPrompts.length > 1 ? hashDigests(openingPrompts) : undefined;
   return {
     count: history.length, hash: hashDigests(history), first: history[0],
-    ...memoryIndex >= 0 ? { withoutMemory: memoryPrefix(messages, digests, digests.length, memoryIndex) } : {},
-    ...memoryIndex >= 0 && clientRoot !== undefined ? { rootHash: hashDigests([clientRoot]) } : {},
+    ...promptDigest ? { firstPrompt: promptDigest } : {},
+    coreCount: core.length, coreHash: hashDigests(core), ...core[0] ? { coreFirst: core[0] } : {},
+    contextCount: context.length, contextHash: hashDigests(context),
+    mediaCount: media.length, mediaHash: hashDigests(media.map(item => JSON.stringify(item))),
+    ...digests.toolChoiceHash ? { toolChoiceHash: digests.toolChoiceHash } : {},
+    ...memoryCount ? { memoryCount } : {},
+    ...memoryCoreOffset !== undefined ? { memoryCoreOffset } : {},
+    ...canRemoveMemory ? { withoutMemory: memoryPrefix(messages, digests, digests.length, memoryIndex) } : {},
+    ...clientRoot !== undefined ? { rootHash: hashDigests([clientRoot]) } : {},
     ...turnStart > 0 ? { tailHash: hashDigests(history.slice(turnStart)) } : {},
   };
 }
@@ -133,8 +242,22 @@ export function normalizedSentHistory(raw, sentCount) {
   if (validDigest(raw?.hash) && validDigest(raw.first) && Number.isSafeInteger(raw.count)
     && raw.count > 0 && raw.count <= sentCount) {
     const shiftPoint = validDigest(raw.withoutMemory) && raw.shiftPoint && normalizedPoints([raw.shiftPoint], raw.count)?.[0];
+    const hasCore = validDigest(raw.coreHash) && validDigest(raw.coreFirst)
+      && Number.isSafeInteger(raw.coreCount) && raw.coreCount > 0 && raw.coreCount <= raw.count;
+    const hasContext = hasCore && validDigest(raw.contextHash) && raw.contextCount === sentCount - raw.coreCount;
+    const hasMedia = validDigest(raw.mediaHash) && Number.isSafeInteger(raw.mediaCount) && raw.mediaCount >= 0;
+    const hasMemoryPlacement = hasCore && raw.memoryCount === 1
+      && Number.isSafeInteger(raw.memoryCoreOffset) && raw.memoryCoreOffset >= 0 && raw.memoryCoreOffset <= raw.coreCount;
     return {
       count: raw.count, hash: raw.hash, first: raw.first,
+      ...validDigest(raw.firstPrompt) ? { firstPrompt: raw.firstPrompt } : {},
+      ...hasCore ? { coreCount: raw.coreCount, coreHash: raw.coreHash, coreFirst: raw.coreFirst } : {},
+      ...hasContext ? { contextCount: raw.contextCount, contextHash: raw.contextHash } : {},
+      ...hasMedia ? { mediaCount: raw.mediaCount, mediaHash: raw.mediaHash } : {},
+      ...raw.toolChoiceHash !== undefined ? { toolChoiceHash: validDigest(raw.toolChoiceHash) ? raw.toolChoiceHash : "invalid" } : {},
+      ...hasMemoryPlacement ? { memoryCoreOffset: raw.memoryCoreOffset, memoryCount: 1 } : {},
+      ...Number.isSafeInteger(raw.memoryCount) && raw.memoryCount > 1 && raw.memoryCount <= raw.count
+        ? { memoryCount: raw.memoryCount } : {},
       ...validDigest(raw.withoutMemory) ? { withoutMemory: raw.withoutMemory } : {},
       ...shiftPoint ? { shiftPoint } : {},
       ...raw.rootHash !== undefined ? { rootHash: validDigest(raw.rootHash) ? raw.rootHash : "invalid" } : {},
@@ -230,18 +353,25 @@ export function verifiedPoints(entry) {
 export function shiftedRewindPoints(entry, messages, digests, turn) {
   const prior = entry.sentHistory;
   const echo = turn?.echo;
-  if (!prior?.withoutMemory || !Number.isSafeInteger(echo) || !entry.replyHash
-    || messages[echo]?.toolCalls?.length || replyDigest(messages[echo]) !== entry.replyHash
-    || memoryPrefix(messages, digests, echo) !== prior.withoutMemory) return { points: [] };
+  if (!prior || !Number.isSafeInteger(echo) || !entry.replyHash
+    || messages[echo]?.toolCalls?.length || replyDigest(messages[echo]) !== entry.replyHash) return { points: [] };
+  const legacy = prior.withoutMemory && memoryPrefix(messages, digests, echo) === prior.withoutMemory;
+  if (!legacy) {
+    if (!turn.projected || !entry.rewindPoints || !prior.coreHash) return { points: [] };
+    const { core } = historyProjectionOf(messages, digests);
+    if (core[prior.coreCount]?.index !== echo || core[prior.coreCount + 1]?.index !== turn.question
+      || hashDigests(core.slice(0, prior.coreCount).map(item => item.digest)) !== prior.coreHash)
+      return { points: [] };
+  }
   const history = digests.slice(0, echo + 1).filter(d => d !== "system");
   // 旧记忆可能位于任意早期回合，逐点复核前缀及其后的问题，不按固定偏移猜测。
   const original = verifiedPoints(entry) ?? [];
   const points = original.filter(p => p.count < history.length
     && history[p.count] === p.question && hashDigests(history.slice(0, p.count)) === p.hash);
-  if (history.length !== prior.count || history.length < 2 || turn.question <= echo
-    || messages[turn.question]?.role !== "user" || !isRuntimeMemory(messages[turn.memory])) return { points };
+  if (history.length < 2 || turn.question <= echo || !isUserPrompt(messages[turn.question])
+    || (legacy && (history.length !== prior.count || !isRuntimeMemory(messages[turn.memory])))) return { points };
   const shiftPoint = { count: history.length, hash: hashDigests(history), question: digests[turn.question] };
-  return points.length === original.length ? { points: [...points, shiftPoint].slice(-MAX_REWIND_POINTS) }
+  return !legacy || points.length === original.length ? { points: [...points, shiftPoint].slice(-MAX_REWIND_POINTS) }
     : { points, shiftPoint };
 }
 

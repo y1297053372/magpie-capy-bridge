@@ -8,7 +8,7 @@ export const READ_SHELL_FALLBACK_KIND = "read_shell_fallback";
 const FILE_PATH = {
   keys: ["path", "file_path", "filepath", "filename", "file", "target_file", "absolute_path", "filePath", "fileName", "targetFile", "absolutePath"],
   core: true, fallback: "path",
-  value: (args, { root }) => mapClientPath(args.path ?? args.file_path ?? "", root),
+  value: (args, { root }) => mapClientPath(args.path ?? args.file_path ?? args.filePath ?? "", root),
 };
 const SEARCH_ROOT = {
   keys: ["path", "directory", "cwd", "root", "base_dir", "baseDir"],
@@ -204,6 +204,39 @@ export function redirectWorktreePathInCommand(command, worktreeRoot, clientRoot)
   return forwardFrom !== from ? replaceRoot(out, forwardFrom, forwardTo) : out;
 }
 
+const OUTPUT_FIELDS = [
+  "outputSchema", "output_schema", "resultSchema", "result_schema", "capabilities", "output",
+  "outputMedia", "output_media", "mediaOutput", "media_output", "outputTypes", "output_types",
+  "mediaTypes", "media_types", "supportsImages", "supports_images", "canReadImages", "can_read_images",
+  "imageOutput", "image_output",
+];
+
+// 这些字段只在当前请求的执行面生效，不进入工具提示词、哈希、发现清单或落盘 JSON。
+function copyOutputFields(target, source) {
+  for (const key of OUTPUT_FIELDS) {
+    if (Object.hasOwn(source, key)) Object.defineProperty(target, key, { value: source[key] });
+  }
+}
+
+// 协议解析只保留标准 function 字段。按已通过解析的唯一原名补回输出声明，
+// 避免 Responses 过滤非 function 工具后按数组下标错配。
+export function restoreToolOutputFields(tools, rawTools) {
+  if (!tools?.length || !Array.isArray(rawTools)) return;
+  const sources = new Map();
+  for (const entry of rawTools) {
+    if (entry?.type !== "function") continue;
+    const fn = entry.function && typeof entry.function === "object" && !Array.isArray(entry.function)
+      ? entry.function : entry;
+    if (typeof fn.name !== "string") continue;
+    const name = fn.name.trim();
+    sources.set(name, sources.has(name) ? null : fn);
+  }
+  for (const { function: fn } of tools) {
+    const source = sources.get(fn.name);
+    if (source) copyOutputFields(fn, source);
+  }
+}
+
 export function parseClientTools(tools) {
   if (!Array.isArray(tools))
     return [];
@@ -218,13 +251,15 @@ export function parseClientTools(tools) {
     if (!name)
       continue;
     const parameters = fn.parameters ?? fn.inputSchema;
-    out.push({
+    const parsed = {
       name,
       description: typeof fn.description === "string" ? fn.description : "",
       parameters: parameters && typeof parameters === "object" && !Array.isArray(parameters)
         ? parameters
         : { type: "object", properties: {} }
-    });
+    };
+    copyOutputFields(parsed, fn);
+    out.push(parsed);
   }
   return out;
 }
@@ -385,13 +420,15 @@ function readShellFallback(clientTools) {
     : null;
 }
 
-export function matchClientTool(handler, params, clientTools) {
+export function matchClientTool(handler, params, clientTools, options = {}) {
   if (!Array.isArray(clientTools) || clientTools.length === 0)
     return null;
   if (handler === "mcp_call") return matchMcpTool(params, clientTools);
   const spec = SPECS_BY_HANDLER.get(handler);
   if (!spec) return null;
-  if (spec === CAPABILITY_SPECS.image_read) return selectImageTool(clientTools);
+  if (spec === CAPABILITY_SPECS.image_read) return selectImageTool(params, clientTools, options);
+  if (spec === CAPABILITY_SPECS.read && CAPABILITY_SPECS.image_read.fields.path.keys.some(key => isImagePath(params?.[key])))
+    return matchImageTool(params, clientTools, options);
   const candidates = clientTools.filter(tool =>
     !/^mcp__/iu.test(tool.name) && !isProxyToolName(tool.name) && !isImageToolName(tool.name)
     && (tool.name !== CAPABILITY_SPECS.execute.name || BRIDGEABLE.has(handler))
@@ -421,52 +458,286 @@ export function matchClientTool(handler, params, clientTools) {
 
 const IMAGE_PATH = /\.(?:png|jpe?g|webp|gif)$/iu;
 const IMAGE_TOOL_NAMES = new Set(CAPABILITY_SPECS.image_read.aliases);
+const GENERIC_READ_NAMES = new Set(["read", "read_file", "file_read", "view", "view_file", "open_file"]);
+const READER_NAME = terms("reader");
+const READ_PATH_KEYS = ["path", "file_path", "filePath"];
+const MEDIA_FLAGS = new Set(["supportsImages", "supports_images", "canReadImages", "can_read_images",
+  "imageOutput", "image_output", "mediaOutput", "media_output", "outputMedia", "output_media",
+  "images", "image", "media"]);
+const OUTPUT_STRUCTURE = ["outputTypes", "output_types", "mediaTypes", "media_types", "contentTypes", "content_types",
+  "output", "outputSchema", "output_schema", "result", "resultSchema", "result_schema", "content", "text",
+  "oneOf", "anyOf", "allOf", "items", "prefixItems", "properties", "schema", "type", "format",
+  "mediaType", "media_type", "contentMediaType", "enum", "const"];
+const IMAGE_READ_CLAIM = /^(?:reads?|displays?|views?|shows?|supports?(?: reading)?)\s+(?:(?:text(?: files?)?|files?)(?:,\s*(?:including\s+)?|\s+(?:and|including)\s+))?(?:an? )?images?\b/iu;
+const IMAGE_READ_CLAIM_ZH = /^(?:本工具|该工具)?(?:可(?:以)?|支持)?(?:支持|读取|查看|展示|显示)(?:并(?:展示|显示))?(?:图片|图像)/u;
+const TEXT_FILE_READ_CLAIM = /^reads? (?:an? )?(?:(?:utf-?\d+|plain) )?text files?\b/iu;
+const IMAGE_ATTRIBUTE = "(?:metadata|descriptions?|(?:file ?)?names?|paths?|urls?)";
+const TEXT_RESULT = `(?:(?:plain )?text(?: files?)?|${IMAGE_ATTRIBUTE})`;
+const OUTPUT_ACTION = "(?:reads?|returns?|supports?|outputs?)";
+const TEXT_ONLY = new RegExp(`\\b(?:text[- ]only|only ${OUTPUT_ACTION} ${TEXT_RESULT}`
+  + `|${OUTPUT_ACTION} (?:only ${TEXT_RESULT}|${TEXT_RESULT} only))\\b|纯文本|仅(?:支持|限)?(?:读取)?文本`, "iu");
+
+// 否定须指向读图能力或图片输出。安装依赖、生成缩略图等操作建议不声明输出类型。
+const IMAGE_ACTION = "(?:read|view|show|display|return|output|process|handle)";
+const IMAGE_OBJECT = "(?:images?|pictures?|photos?)(?: files?)?";
+const IMAGE_READ_DENIALS = [
+  new RegExp("(?:\\b(?:not|never|cannot|unable to)|n['’]t) (?:use this tool to )?"
+    + `(?:support(?: reading| viewing| displaying| returning)?|use this tool for|${IMAGE_ACTION}(?: or ${IMAGE_ACTION})?) `
+    + `(?:an? |any |the )?${IMAGE_OBJECT}\\b`, "iu"),
+  new RegExp(`\\b${IMAGE_OBJECT}(?: output| reading)? (?:(?:is|are) )?`
+    + "(?:unsupported|(?:not|never|cannot be|(?:is|are)n['’]t|can['’]t be) (?:supported|read|viewed|shown|displayed|returned|processed|handled))\\b", "iu"),
+  new RegExp(`\\b(?:no|not|without|except|excluding|unsupported) (?:support for )?${IMAGE_OBJECT}(?: support(?:ed)?| output)?(?:$|[,():])`, "iu"),
+  /(?:不(?:能|可|支持)?|无法|禁止|请勿)(?:使用本工具)?(?:读取|查看|展示|显示|处理|返回|输出)?(?:图片|图像)|(?:图片|图像)(?:文件)?(?:不支持|无法读取)/u,
+  // 仅返回文字或图片属性。输入路径的使用说明不属于输出声明。
+  new RegExp(`\\b${IMAGE_OBJECT} as (?:plain )?text\\b`, "iu"),
+  new RegExp(`${IMAGE_READ_CLAIM.source}(?: files?)? ${IMAGE_ATTRIBUTE}\\b`, "iu"),
+  new RegExp(`\\b(?:${IMAGE_ACTION}s?|provides?|extracts?|supports?(?: reading)?) (?:only )?(?:an? |the )?`
+    + `(?:${IMAGE_OBJECT} ${IMAGE_ATTRIBUTE}|${IMAGE_ATTRIBUTE} (?:of|for|from|to))\\b`, "iu"),
+  new RegExp(`^${IMAGE_OBJECT} ${IMAGE_ATTRIBUTE}(?: only)?$`, "iu"),
+  /(?:图片|图像)(?:元数据|路径|文件名|描述)/u,
+  // 转介其他工具不能给当前工具授权。
+  /(?:^|\b(?:for|to read|to view) images?(?: files?)?[:,]? )(?:please )?(?:use|try|call) (?:read_image|image_read|view_image|(?:an? |the )?(?:separate|different|another|image) (?:tool|viewer|reader))\b/iu,
+  /\banother tool can read images?\b/iu,
+  /另用|请(?:改)?使?用(?:其他|另一个)工具/u,
+];
+const MEDIA_WORD = /^(?:image(?:\/[\w.+*-]+|_url|s)?|output_image|media|multimodal|图片|图像)$/iu;
+const TEXT_WORD = /^(?:text(?:\/[\w.+*-]+|[-_ ]only)?|plain_text|string|output_text|no[-_ ]images?|unsupported|纯文本|文本)$/iu;
+
+function mergeCapabilityState(states) {
+  const values = states.filter(Boolean);
+  if (values.includes("media")) return "media";
+  if (values.includes("text")) return "text";
+  return "";
+}
+
+// 只解析明确的输出/媒体字段和 JSON Schema 结构。普通描述文本仍走旧的兼容规则，
+// 但任意业务字段或工具名称不会单独授权图片回传。
+function mediaStateOf(value, depth = 0, flag = false) {
+  if (depth > 8 || value === undefined || value === null) return "";
+  // JSON Schema 的 true 只表示不限制该值，不能充当媒体授权。
+  if (typeof value === "boolean") return flag ? (value ? "media" : "text") : "";
+  if (typeof value === "string") {
+    const text = value.trim();
+    if (!text) return "";
+    if (flag && /^(?:false|no|none|unsupported)$/iu.test(text)) return "text";
+    if (flag && /^(?:true|yes|supported)$/iu.test(text)) return "media";
+    if (MEDIA_WORD.test(text)) return "media";
+    if (TEXT_WORD.test(text)) return "text";
+    return "";
+  }
+  if (Array.isArray(value)) return mergeCapabilityState(value.map(item => mediaStateOf(item, depth + 1)));
+  if (typeof value !== "object") return "";
+  const states = [];
+  for (const key of MEDIA_FLAGS) {
+    if (!Object.hasOwn(value, key)) continue;
+    const state = mediaStateOf(value[key], depth + 1, true);
+    if (state === "text" && typeof value[key] !== "object") return "text";
+    states.push(state);
+  }
+  for (const key of OUTPUT_STRUCTURE) {
+    if (Object.hasOwn(value, key)) states.push(mediaStateOf(value[key], depth + 1));
+  }
+  return mergeCapabilityState(states);
+}
+
+function explicitMediaStateOfTool(tool) {
+  const values = [];
+  for (const key of OUTPUT_FIELDS) {
+    if (Object.hasOwn(tool ?? {}, key)) values.push(mediaStateOf(tool[key], 0, MEDIA_FLAGS.has(key)));
+  }
+  return values.includes("text") ? "text" : mergeCapabilityState(values);
+}
+
+function namedCapabilityOf(capabilities, tool, media = false) {
+  if (!capabilities || typeof capabilities !== "object" || Array.isArray(capabilities)) return undefined;
+  const maps = [capabilities.tools, capabilities.toolCapabilities, capabilities.tool_capabilities,
+    ...media ? [capabilities.outputCapabilities, capabilities.output_capabilities, capabilities.media,
+      capabilities.readMedia, capabilities.read_media] : [], capabilities];
+  for (const map of maps) {
+    if (!map || typeof map !== "object" || Array.isArray(map)) continue;
+    if (Object.hasOwn(map, tool.name)) return map[tool.name];
+  }
+  const key = normalizeName(tool.name);
+  if (media && GENERIC_READ_NAMES.has(key)) return capabilities.readMedia ?? capabilities.read_media;
+}
+
+function descriptionMediaState(description, fallback = "") {
+  if (typeof description !== "string") return fallback;
+  let state = fallback;
+  for (const part of description.split(/[.!?;\r\n。！？；]+/u)) {
+    const sentence = part.trim().replace(/\s+/gu, " ");
+    if (TEXT_ONLY.test(sentence)) return "text";
+    const claim = sentence.replace(/^[\s*•-]*(?:(?:this (?:tool|reader)|it)\s+)?(?:can\s+)?(?:also\s+)?/iu, "");
+    // 通用读取只声明读取文本文件时不探测。后面的肯定读图声明仍可补充能力。
+    if (!state && TEXT_FILE_READ_CLAIM.test(claim)) state = "text";
+    if (!/\b(?:images?|pictures?|photos?)\b|图片|图像/iu.test(sentence)) continue;
+    if (IMAGE_READ_DENIALS.some(rule => rule.test(claim))) return "text";
+    if (IMAGE_READ_CLAIM.test(claim) || IMAGE_READ_CLAIM_ZH.test(claim)) state = "media";
+  }
+  return state;
+}
+
+// 结构化输出证据与兼容描述分开核对。撤回明确授权后，旧描述不能为排队调用补证。
+function explicitReadMediaDeclaration(tool, clientCapabilities) {
+  if (/(?:^|_)text(?:_|$)/u.test(normalizeName(tool.name))) return "text";
+  const declared = explicitMediaStateOfTool(tool);
+  const client = mediaStateOf(namedCapabilityOf(clientCapabilities, tool, true), 0, true);
+  if (declared === "text" || client === "text") return "text";
+  return declared || client;
+}
+
+export function readMediaDeclaration(tool, clientCapabilities) {
+  const explicit = explicitReadMediaDeclaration(tool, clientCapabilities);
+  if (explicit) return explicit;
+  const dedicated = isImageToolName(tool.name) || hasImageReadSignature(tool);
+  return descriptionMediaState(tool.description, dedicated ? "media" : "");
+}
+
+function hasImageReadSignature(tool) {
+  const spec = CAPABILITY_SPECS.image_read;
+  return !/^mcp__/iu.test(tool.name) && !isProxyToolName(tool.name)
+    && acceptsNativeArgs(tool, spec) && matchesSignature(tool, spec);
+}
+
+// 通用读取必须能只传一个字符串路径。分页可选，未知路径别名、额外必填项、
+// 远端服务名及写入类工具都不能凭媒体输出字段获得本机读取权限。
+function genericReadName(tool) {
+  const name = normalizeName(tool.name);
+  if (!/^[a-z0-9]+(?:[_-][a-z0-9]+)*$/iu.test(tool.name) || /^mcp__/iu.test(tool.name)
+    || isProxyToolName(tool.name) || isImageToolName(tool.name) || name === "execute"
+    || CAPABILITY_SPECS.read.miss.test(name) || /delete|remove|unlink|rename|truncate/u.test(name)) return false;
+  if (GENERIC_READ_NAMES.has(name) || CAPABILITY_SPECS.read.hit.test(name) || READER_NAME.test(name)) return true;
+  const description = normalizeName(tool.description);
+  if (CAPABILITY_SPECS.read.miss.test(description)) return false;
+  const keys = bindFields(CAPABILITY_SPECS.read, propertiesOf(tool));
+  return CAPABILITY_SPECS.read.hit.test(description)
+    || Boolean((keys.offset || keys.limit) && matchesSignature(tool, CAPABILITY_SPECS.read));
+}
+
+export function mediaReadPathKey(tool) {
+  const props = propertiesOf(tool);
+  if (!props || !acceptsType(tool.parameters, "object")) return;
+  const paths = CAPABILITY_SPECS.image_read.fields.path.keys.filter(key => Object.hasOwn(props, key));
+  const [key] = paths;
+  if (paths.length !== 1 || !READ_PATH_KEYS.includes(key) || !props[key] || !acceptsType(props[key])) return;
+  const { required = [] } = tool.parameters;
+  if (!Array.isArray(required) || required.some(name => name !== key)) return;
+  if (genericReadName(tool)) return key;
+}
+
+export function readMediaCandidate(clientTools, clientCapabilities) {
+  let candidate;
+  for (const tool of clientTools) {
+    const pathKey = mediaReadPathKey(tool);
+    if (!pathKey) continue;
+    if (candidate) return null;
+    candidate = { tool, pathKey };
+  }
+  if (!candidate) return null;
+  const { tool } = candidate;
+  if (clientTools.some(other => other !== tool && other.name === tool.name)) return null;
+  const explicit = explicitReadMediaDeclaration(tool, clientCapabilities);
+  return {
+    ...candidate,
+    declaration: explicit || descriptionMediaState(tool.description),
+    source: explicit ? "explicit" : "description",
+  };
+}
+
+const READ_MEDIA_REFUSAL = "客户端 Read 的图片输出能力未被当前会话明确确认，不能安全读取图片。请直接提供图片附件，或使用客户端声明的图片工具。";
+
+// 绑定和探测均在最新声明上重选唯一目标，排队后不可更名、换路径键或增加歧义。
+// 只有复核原探测调用时才允许 probing 状态再次通过。
+export function readMediaDecision(params, clientTools, options = {}) {
+  if (!isImagePath(params?.path ?? params?.file_path ?? params?.filePath)
+    || CAPABILITY_SPECS.image_read.fields.path.keys.filter(key => params[key] != null).length !== 1
+    || !Array.isArray(clientTools) || remoteAttachmentReason(params, options)) return null;
+  const candidate = readMediaCandidate(clientTools, options.clientCapabilities);
+  if (!candidate) return null;
+  const { tool, pathKey: key, declaration, source } = candidate;
+  const bound = options.readMediaCapability;
+  if (declaration === "text" || ["withdrawn", "text"].includes(bound?.state)
+    || (bound?.toolName && (tool.name !== bound.toolName || key !== bound.pathKey)))
+    return { refusal: READ_MEDIA_REFUSAL };
+  if (bound?.state === "probing") {
+    if (!options.allowProbe) return { refusal: READ_MEDIA_REFUSAL };
+  } else {
+    if (bound?.source === "explicit" && (source !== "explicit" || declaration !== "media"))
+      return { refusal: READ_MEDIA_REFUSAL };
+    if (bound?.source === "description" && declaration !== "media") return { refusal: READ_MEDIA_REFUSAL };
+    if (declaration === "media" || bound?.state === "media") return { tool, kind: "image" };
+  }
+  if (options.allowProbe === true && tool.parameters.properties[key]?.type)
+    return { tool, kind: "read", mediaMode: "probe" };
+  return null;
+}
 
 export function isImageToolName(name) {
   return IMAGE_TOOL_NAMES.has(normalizeName(name));
 }
 
 export function isImagePath(value) {
-  return IMAGE_PATH.test(value);
+  return typeof value === "string" && IMAGE_PATH.test(value.trim());
 }
 
 export function remoteAttachmentReason(params, context) {
-  const raw = String(params.path ?? params.file_path ?? "").replaceAll("\\", "/");
-  const explicit = params.fileId ?? params.file_id;
-  const id = explicit || raw.split("/").find(part => part && context.attachmentTypes?.has(part));
+  const paths = CAPABILITY_SPECS.image_read.fields.path.keys
+    .filter(key => params[key] != null).map(key => String(params[key]).trim().replaceAll("\\", "/"));
+  const id = params.fileId || params.file_id || paths.flatMap(raw => raw.split("/"))
+    .find(part => part && context.attachmentTypes?.has(part));
   if (id && /^image\//iu.test(context.attachmentTypes?.get(id) ?? ""))
     return "这是已传入会话的图片附件，请直接查看消息中的图片。不要用本地文件工具反复读取附件编号。";
-  if (id || /(?:^|\/)\.capy\/(?:attachments|files)\//iu.test(raw) || /^capy:\/\//iu.test(raw))
+  if (id || paths.some(raw => /(?:^|\/)\.capy\/(?:attachments|files)\//iu.test(raw) || /^capy:\/\//iu.test(raw)))
     return "这是远端附件，无法确认本机路径。请查看会话附件，或请用户提供可访问的本地文件路径。";
   return "";
 }
 
-export function clientReadRefusal(name, args, context) {
-  const key = normalizeName(name);
-  if (!CAPABILITY_SPECS.read.aliases.includes(key) && !IMAGE_TOOL_NAMES.has(key)) return "";
+// MCP 指名调用不能改派其他工具。用同一份声明同时决定是否允许读取和如何结算结果。
+export function checkClientRead(tool, args, context) {
+  const key = normalizeName(tool.name);
+  const image = IMAGE_TOOL_NAMES.has(key);
+  if (!CAPABILITY_SPECS.read.aliases.includes(key) && !image && !genericReadName(tool)) return { image: false };
   const reason = remoteAttachmentReason(args, context);
-  if (reason) return reason;
-  if (!IMAGE_TOOL_NAMES.has(key) && isImagePath(args.path ?? args.file_path ?? ""))
-    return "请使用客户端声明的图片工具，不能用文本工具读取图片。";
-  return "";
+  if (reason) return { refusal: reason };
+  if (image) return readMediaDeclaration(tool, context?.clientCapabilities) === "text"
+    ? { refusal: READ_MEDIA_REFUSAL } : { image };
+  const paths = CAPABILITY_SPECS.image_read.fields.path.keys.filter(name => args[name] != null);
+  if (!paths.some(name => isImagePath(args[name]))) return { image };
+  if (paths.length !== 1 || paths[0] !== mediaReadPathKey(tool)) return { refusal: READ_MEDIA_REFUSAL };
+  const listedTools = Array.isArray(context?.clientTools) ? context.clientTools : [tool];
+  const decision = readMediaDecision(args, listedTools, {
+    clientCapabilities: context?.clientCapabilities,
+    readMediaCapability: context?.readMediaCapability,
+    allowProbe: context?.allowReadMediaProbe === true || context?.readMediaCapability?.state === "unknown",
+  });
+  if (decision?.tool === tool)
+    return { image: decision.kind === "image", mediaProbe: decision.mediaMode === "probe" };
+  return { refusal: decision?.refusal ?? "请使用客户端声明的图片工具，不能用文本工具读取图片。" };
 }
 
-function selectImageTool(clientTools) {
+export function clientReadRefusal(name, args, context) {
+  return checkClientRead({ name }, args, context).refusal ?? "";
+}
+
+function selectImageTool(params, clientTools, options) {
   const spec = CAPABILITY_SPECS.image_read;
-  const named = clientTools.find(tool => isImageToolName(tool.name) && acceptsNativeArgs(tool, spec));
-  if (named) return { tool: named, kind: spec.kind };
-  const inferred = clientTools.filter(tool => !/^mcp__/iu.test(tool.name) && !isProxyToolName(tool.name)
-    && acceptsNativeArgs(tool, spec) && matchesSignature(tool, spec));
-  return inferred.length === 1 ? { tool: inferred[0], kind: spec.kind } : null;
+  const named = clientTools.filter(tool => isImageToolName(tool.name) && acceptsNativeArgs(tool, spec));
+  const dedicated = named.length ? named : clientTools.filter(hasImageReadSignature);
+  if (dedicated.length) return dedicated.length === 1
+    && readMediaDeclaration(dedicated[0], options.clientCapabilities) === "media"
+    ? { tool: dedicated[0], kind: spec.kind } : null;
+  const negotiated = readMediaDecision(params, clientTools, options);
+  return negotiated?.tool ? negotiated : null;
 }
 
-export function matchImageTool(params, clientTools) {
-  const raw = params?.path ?? params?.file_path;
-  if (typeof raw !== "string" || !isImagePath(raw))
+export function matchImageTool(params, clientTools, options = {}) {
+  const raw = params?.path ?? params?.file_path ?? params?.filePath;
+  if (typeof raw !== "string" || !isImagePath(raw) || remoteAttachmentReason(params, options)
+    || CAPABILITY_SPECS.image_read.fields.path.keys.filter(key => params[key] != null).length !== 1)
     return null;
   if (!Array.isArray(clientTools) || clientTools.length === 0)
     return null;
-  return selectImageTool(clientTools);
+  return selectImageTool(params, clientTools, options);
 }
 
 export function rewriteCapyTools(code) {
@@ -563,6 +834,54 @@ export function stripCapyCoAuthorGuard(command) {
   if (!match)
     return text;
   return text.slice(match.index + match[0].length).replace(/^(?:\r?\n)+/u, "");
+}
+
+function guardCapabilityState(value, depth = 0) {
+  if (depth > 6 || value === undefined || value === null) return "";
+  if (typeof value === "boolean") return value ? "supported" : "unsupported";
+  if (typeof value === "string") {
+    const text = value.trim().toLowerCase().replaceAll("-", "_");
+    if (/^(?:unsupported|unparseable|cannot_parse|cannot_handle|false|no|none)$/u.test(text)) return "unsupported";
+    if (/^(?:supported|parseable|can_parse|can_handle|true|yes)$/u.test(text)) return "supported";
+    return "";
+  }
+  if (typeof value !== "object" || Array.isArray(value)) return "";
+  for (const key of ["parseable", "canParse", "can_parse", "supports", "supported", "accepts", "understands"])
+    if (Object.hasOwn(value, key)) {
+      const state = guardCapabilityState(value[key], depth + 1);
+      if (state) return state;
+    }
+  return "";
+}
+
+// 请求字段优先于宿主的全局兜底。只有明确的支持/不支持声明才覆盖 fallback，
+// 没有声明时继续使用 MAGPIE_CAPY_STRIP_COAUTHOR_GUARD 的现有值。
+export function coAuthorGuardPolicy(capabilities, fallback = false) {
+  if (!capabilities || typeof capabilities !== "object" || Array.isArray(capabilities)) return Boolean(fallback);
+  const values = [];
+  for (const key of ["coAuthorGuard", "co_author_guard", "coauthorGuard", "coauthor_guard",
+    "supportsCoAuthorGuard", "supports_co_author_guard", "canParseCoAuthorGuard", "can_parse_co_author_guard"])
+    if (Object.hasOwn(capabilities, key)) values.push(capabilities[key]);
+  for (const parent of ["guard", "guards", "tool", "tools", "command", "commands"]) {
+    const value = capabilities[parent];
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      for (const key of ["coAuthorGuard", "co_author_guard", "coauthorGuard", "coauthor_guard"])
+        if (Object.hasOwn(value, key)) values.push(value[key]);
+    }
+  }
+  for (const value of values) {
+    const state = guardCapabilityState(value);
+    if (state === "unsupported") return true;
+    if (state === "supported") return false;
+  }
+  return Boolean(fallback);
+}
+
+// 当前请求可全局覆盖客户端默认值，也可只为一个精确命名的工具声明能力。
+export function toolGuardPolicy(tool, context) {
+  const local = coAuthorGuardPolicy(tool.capabilities, context.guardPolicy);
+  const request = coAuthorGuardPolicy(context.clientCapabilities, local);
+  return coAuthorGuardPolicy(namedCapabilityOf(context.clientCapabilities, tool), request);
 }
 
 // 给 DSH 的 pwsh 工具合成可读 description：跳过 Capy 的 co-author guard，取真实命令
@@ -672,8 +991,6 @@ function shellArguments(handler, args, tool, options, keys) {
   }
   if (options.worktreeRoot && options.root && options.worktreeRoot !== options.root)
     command = redirectWorktreePathInCommand(command, options.worktreeRoot, options.root);
-  if (options.stripCoAuthorGuard)
-    command = stripCapyCoAuthorGuard(command);
   // description 取重定向后、包装前的真实命令，不再展示 Capy worktree 路径或 guard。
   const summary = summarizeShellCommand(command);
   // 客户端工具支持 workdir/cwd 时直接交给它设置工作目录；否则在包装命令里 Set-Location。
@@ -727,11 +1044,33 @@ function readShellArguments(params, tool, options) {
   return shellArguments("bash", { command: readShellCommand(params, options) }, tool, options, keys);
 }
 
+// 只改原生 shell 或明确指名的本地 shell 工具。先于 execute 编码、目录重定向
+// 和 PowerShell 包装选择一次命令，原调用及其防重签名始终不变。
+function selectShellCommand(handler, args, tool, strip) {
+  const native = handler === "bash" || handler === "shell";
+  if (!native && !(handler === "mcp_call" && isLocalPathTool(tool.name)
+    && CAPABILITY_SPECS.shell.aliases.includes(normalizeName(tool.name)))) return { args };
+  const keys = native ? ["command", "cmd", "script"] : CAPABILITY_SPECS.shell.fields.command.keys;
+  const key = keys.find(name => typeof args?.[name] === "string");
+  if (!key) return { args };
+  const command = stripCapyCoAuthorGuard(args[key]);
+  if (command === args[key]) return { args };
+  return { args: strip ? { ...args, [key]: command } : args, guardedCommand: true };
+}
+
+function prepareArguments(handler, params, tool, options) {
+  const raw = handler === "mcp_call" ? params?.arguments : params;
+  const args = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  return selectShellCommand(handler, args, tool, options.stripCoAuthorGuard);
+}
+
 export function buildArguments(handler, params, tool, options = {}) {
-  const args = params && typeof params === "object" && !Array.isArray(params) ? params : {};
+  return mapArguments(handler, prepareArguments(handler, params, tool, options).args, tool, options);
+}
+
+function mapArguments(handler, args, tool, options) {
   const kind = options.kind ?? (handler === "mcp_call" ? "mcp" : SPECS_BY_HANDLER.get(handler)?.kind);
-  if (kind === "mcp")
-    return args.arguments && typeof args.arguments === "object" && !Array.isArray(args.arguments) ? args.arguments : {};
+  if (kind === "mcp") return args;
   if (kind === READ_SHELL_FALLBACK_KIND)
     return readShellArguments(args, tool, options);
   const spec = targetSpec(tool, SPECS_BY_KIND.get(kind));
@@ -763,13 +1102,15 @@ function missingRequired(args, tool) {
 }
 
 export function buildClientCall(handler, params, tool, options = {}) {
-  const args = buildArguments(handler, params, tool, options);
+  const prepared = prepareArguments(handler, params, tool, options);
+  const args = mapArguments(handler, prepared.args, tool, options);
   if (!args)
     return { error: `无法把 ${handler} 映射到客户端工具 ${tool.name}。本次调用未执行，请按客户端声明的参数格式调用可用工具。` };
   const missing = missingRequired(args, tool);
   if (missing)
     return { error: `调用 ${tool.name} 缺少必需参数 ${missing}。本次调用未执行，请按工具声明补齐参数后再调用。` };
-  return { call: { name: tool.name, arguments: JSON.stringify(args) } };
+  return { call: { name: tool.name, arguments: JSON.stringify(args) },
+    ...prepared.guardedCommand ? { guardedCommand: true } : {} };
 }
 
 // 代理信封和目标参数各允许一次字符串解码。省略参数兼容无参工具，显式非法值不能降为空调用。
@@ -806,15 +1147,18 @@ function isLocalPathTool(name) {
 export function buildProxyCall(tool, input, context, worktreeRoot) {
   const parsed = parseProxyArguments(input);
   if (parsed.error) return parsed;
-  const args = { ...parsed.args };
-  const refusal = clientReadRefusal(tool.name, args, context);
+  const prepared = selectShellCommand("mcp_call", parsed.args, tool, toolGuardPolicy(tool, context));
+  const args = { ...prepared.args };
+  const checked = checkClientRead(tool, args, context);
+  const { refusal, image } = checked;
   if (refusal)
     return { error: refusal };
   if (isLocalPathTool(tool.name)) {
     const root = context.clientRoot || (typeof worktreeRoot === "string" ? worktreeRoot : "");
-    for (const key of ["path", "file_path", "workdir", "cwd"]) {
+    for (const key of [...READ_PATH_KEYS, "workdir", "cwd"]) {
+      if (key === "filePath" && !image && !checked.mediaProbe) continue;
       if (typeof args[key] === "string" && args[key].trim())
-        args[key] = key === "path" || key === "file_path"
+        args[key] = READ_PATH_KEYS.includes(key)
           ? mapClientPath(args[key], root)
           : resolveAgainstRoot(args[key], root);
     }
@@ -824,10 +1168,13 @@ export function buildProxyCall(tool, input, context, worktreeRoot) {
   const missing = missingRequired(args, tool);
   if (missing)
     return { error: `调用 ${tool.name} 缺少必需参数 ${missing}。本次调用未执行，请先用 describe=true 查询参数结构，在 arguments 中补齐后再调用。` };
-  const originalPath = args.path ?? args.file_path;
+  const originalPath = args.path ?? args.file_path ?? args.filePath;
   try {
     return {
       call: { name: tool.name, arguments: JSON.stringify(args) },
+      ...prepared.guardedCommand ? { guardedCommand: true } : {},
+      image,
+      mediaProbe: checked.mediaProbe === true,
       originalPath: typeof originalPath === "string" ? originalPath : ""
     };
   } catch {

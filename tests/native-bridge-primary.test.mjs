@@ -2,6 +2,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { ChatUseCase } from "../src/capy/application/chat.mjs";
+import { RealtimeClient } from "../src/capy/adapters/capy/realtime-client.mjs";
+import { routeInvocation } from "../src/capy/adapters/capy/invocation-router.mjs";
+import { invocationScopeOf } from "../src/capy/application/invocations.mjs";
+import { accountKey } from "../src/capy/domain/account.mjs";
 import { JamSession } from "../src/capy/application/jam-session.mjs";
 import { CapyError, publicErrorMessage } from "../src/capy/domain/errors.mjs";
 import { NativeToolGuard } from "../src/capy/application/native-tool-guard.mjs";
@@ -16,6 +20,9 @@ import { ToolBridgeHub, buildClientCall, matchClientTool, parseClientTools, wrap
 import { PromptToolBridge } from "../src/capy/application/tools.mjs";
 import { parseChatRequest } from "../src/capy/protocol/openai.mjs";
 import { _internal } from "../index.mjs";
+import { claudeRead, openCodeRead } from "./fixtures/multimodal-read.mjs";
+
+const toolConflict = { status: 409, retryable: false, message: /工具可能已执行.*检查文件或进程状态/u };
 
 const session = {
   accountId: "tester",
@@ -83,6 +90,99 @@ function idleRealtime(calls = []) {
       await new Promise(() => {});
     },
   };
+}
+
+for (const mode of ["失败", "未确认", "带进度"]) {
+  test("原生附件" + mode + " → present 回填 → 只交付一次最终答复并保留独立进度", async t => {
+    const calls = { create: [], send: [], interrupt: [] };
+    const hub = new ToolBridgeHub({ batchMs: 1000 });
+    const subscriptions = [], settled = Promise.withResolvers(), ready = Promise.withResolvers();
+    const receipts = [];
+    class Socket extends EventTarget {
+      readyState = 1;
+      constructor() {
+        super();
+        queueMicrotask(() => this.dispatchEvent(new Event("open")));
+      }
+      send(raw) {
+        const frame = JSON.parse(raw);
+        if (frame.type !== "subscribe") return;
+        this.jamId = frame.scopes[0].slice(4);
+        subscriptions.push(this);
+        this.frame({ type: "subscribed", scopes: frame.scopes });
+        ready.resolve(this);
+      }
+      frame(data) { this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(data) })); }
+      push(delta) { this.frame({ type: "delta", jamId: this.jamId, delta }); }
+      llm(event) { this.push({ type: "llm-event", event }); }
+      close() { this.readyState = 3; }
+    }
+    const chat = makeChat({
+      app: makeApp(calls), realtime: new RealtimeClient({ WebSocketImpl: Socket }),
+      toolBridge: hub, nativeBridgePrimary: true, conversations: new ConversationRegistry(),
+    });
+    const tools = [{ type: "function", function: { name: "present",
+      parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } } }];
+    const run = { conversationKey: "attachment-demo", modelId: "m" };
+    const messages = [{ role: "user", content: "交付报告" }];
+    const first = collect(chat.stream(session, { model: "m", messages, tools }, { ...run }));
+    const ws = await ready.promise;
+    const jamId = ws.jamId;
+    t.after(() => hub.unregister(jamId));
+    const progress = mode === "带进度" ? "正在准备报告。" : "";
+    if (progress) ws.llm({ type: "text-delta", text: progress });
+    const native = { name: "message_user", id: "attachment" };
+    ws.llm({ ...native, type: "tool-input-delta", text: '{"state":"final","text":"不可交付的初稿"' });
+    ws.llm({ ...native, type: "tool-input-delta", text: ',"files":["report"]}' });
+    ws.llm({ ...native, type: "tool-call", input: { state: "final", text: "不可交付的初稿", files: ["report"] } });
+    const invocationScope = invocationScopeOf(accountKey(session), session.orgId, "device_1");
+    assert.equal(hub.contextOf(jamId).invocationScope, invocationScope);
+    const refused = await routeInvocation({ toolBridge: hub, invocations: hub.invocations, invocationScope,
+      outputOwnerKnown: true, defaultRoot: tmpdir() }, {
+      jamId, invocationId: "stage", handler: "files_stage", params: { files: [{ path: "report" }] },
+    });
+    assert.equal(refused.response.payload.status, "failed");
+    assert.match(refused.response.payload.error.message, /present/u);
+    if (mode === "失败") ws.llm({ ...native, type: "tool-error", message: "failed" });
+    // 故意没有 execute 通知，run-end 可能早于工具合批计时器。
+    const held = hub.hold(jamId, {
+      handler: "mcp_call", invocationId: "delivery",
+      params: { name: "capy_bridge_call", arguments: { name: "present", arguments: { path: "report" } } },
+      respond(envelope) { receipts.push(envelope); settled.resolve(); return true; },
+    });
+    assert.equal(held.held, true);
+    ws.push({ type: "run-end", status: "done" });
+    const before = await first;
+    assert.deepEqual(before.map(e => e.type), progress ? ["delta", "tool"] : ["tool"]);
+    if (progress) assert.equal(before[0].text, progress);
+    const [call] = before.at(-1).calls;
+    assert.equal(call.name, "present");
+    assert.equal(ws.readyState, 3);
+    const next = [...messages, { role: "assistant", content: progress, toolCalls: [call] },
+      { role: "tool", toolCallId: call.id, content: "已交付" }];
+    const second = collect(chat.stream(session, { model: "m", messages: next, tools }, { ...run }));
+    await Promise.race([settled.promise, second]);
+    assert.equal(receipts.length, 1);
+    assert.equal(receipts[0].status, "succeeded");
+    assert.equal(receipts[0].result.isError, false);
+    assert.equal(subscriptions.length, 2);
+    const continuation = subscriptions[1];
+    assert.equal(continuation.jamId, jamId);
+    continuation.llm({ ...native, type: "tool-result", result: { ok: true } });
+    const text = "报告已交付。";
+    if (mode === "失败") {
+      continuation.llm({ type: "text-delta", text: "报告" });
+      continuation.llm({ type: "text-delta", text: "已交付。" });
+    } else {
+      continuation.llm({ ...native, id: "answer", type: "tool-call", input: { state: "final", text } });
+    }
+    continuation.push({ type: "run-end", status: "completed" });
+    const after = await second;
+    assert.equal(after.at(-1).type, "done");
+    assert.equal([...before, ...after].filter(e => e.type === "delta").map(e => e.text).join(""), progress + text);
+    assert.equal(hub.hasPending(jamId), false);
+    assert.deepEqual([calls.create.length, calls.send.length, calls.interrupt.length], [1, 0, 0]);
+  });
 }
 
 test("主轨：不再注入 JSON 信封工具表，提示模型可正常使用原生工具", async () => {
@@ -542,6 +642,55 @@ test("主轨：Capy 原生 read 图片映射为 DSH read_image，并回传 Capy 
   assert.equal(responses[0].result.isError, false);
 });
 
+for (const [client, reader, field, marker, probe = false, onReturn] of [
+  ["Claude Code", claudeRead, "file_path", id => `[From the result of Read (tool call ${id}):]`],
+  ["通用媒体标记", openCodeRead, "path", () => "Attached media from tool result:"],
+  ["OpenCode Chat 文件名回声", openCodeRead, "path", () => "sample.png"],
+  ["无声明探测与文件名回声", { ...openCodeRead, description: "" }, "path", () => "sample.png", true],
+  ["已交付探测回填时禁止新调用", { ...openCodeRead, description: "" }, "path", () => "sample.png", true,
+    { toolChoice: "none", parallelToolCalls: false }],
+  ["无声明探测与编号回声", { ...claudeRead, description: "Read a file." }, "file_path",
+    id => `[From the result of Read (tool call ${id}):]`, true],
+]) test(`主轨：${client} 通用读取工具回传 media，拆分图片不作为新用户附件`, async () => {
+  const calls = { create: [], send: [], interrupt: [] };
+  const hub = new ToolBridgeHub({ batchMs: 1, waitMs: 5000 });
+  const replies = [];
+  const app = makeApp(calls, jamId => {
+    hub.hold(jamId, { handler: "read", params: { path: "sample.png", offset: 1, limit: 10 },
+      invocationId: "photo", respond: value => replies.push(value.result) });
+  });
+  let turns = 0;
+  const realtime = { async* stream({ onSubscribed }) {
+    onSubscribed?.();
+    if (++turns > 1) yield { type: "delta", text: "ok" };
+    yield { type: "done" };
+  } };
+  const chat = makeChat({ app, realtime, toolBridge: hub, nativeBridgePrimary: true, conversations: new ConversationRegistry() });
+  const turn = async messages => {
+    const prepared = await collectAttachments(messages, {});
+    assert.equal(prepared.attachments.length, 0);
+    return collect(chat.stream(session, { model: "m", messages: prepared.messages,
+      ...messages.length > 1 ? onReturn : {},
+      tools: [{ type: "function", function: reader }] }, { conversationKey: "photo" }));
+  };
+  const first = { role: "user", content: "看图" };
+  const [event] = await turn([first]);
+  const [call] = event.calls;
+  assert.equal(call.name, reader.name);
+  assert.equal(hub.findByCallId(call.id).mediaProbe, probe);
+  assert.deepEqual(JSON.parse(call.arguments), { [field]: "sample.png" });
+  const events = await turn([first, { role: "assistant", content: "", toolCalls: event.calls },
+    { role: "tool", toolCallId: call.id, content: "Image read successfully: sample.png [image/png]" },
+    { role: "user", content: [
+      { type: "text", text: marker(call.id) },
+      { type: "image_url", url: "data:image/png;base64,Qg==" },
+    ] }]);
+  assert.deepEqual(replies, [{ kind: "media", mediaKind: "image", name: "sample.png",
+    mediaType: "image/png", bytes: "Qg==", isError: false }]);
+  assert.equal(events.at(-1).type, "done");
+  assert.deepEqual([calls.create.length, calls.send.length], [1, 0]);
+});
+
 test("读图：失败调用不占用其他工具的回传图片，也不把用户新图当作工具结果", async () => {
   const calls = { create: [], send: [], interrupt: [] };
   const hub = new ToolBridgeHub({ batchMs: 1, waitMs: 5000 });
@@ -579,7 +728,10 @@ test("读图：失败调用不占用其他工具的回传图片，也不把用�
   assert.equal(replies.get("a").isError, true);
   assert.equal(replies.get("c").bytes, "Qw==");
   assert.equal(replies.get("b").isError, true);
-  assert.equal(calls.send.length, 0);
+  assert.doesNotMatch(JSON.stringify([...replies.values()]), /用户补发|VQ==/);
+  assert.equal(calls.send.length, 1);
+  assert.equal(calls.send[0].jamId, calls.create[0].input.jamId);
+  assert.match(calls.send[0].input.text, /用户补发/);
 });
 
 test("读图：当前线程的附件编号在续轮仍可识别，远端路径不转为本机读取", async () => {
@@ -609,7 +761,8 @@ test("读图：当前线程的附件编号在续轮仍可识别，远端路径�
 
 test("读图：未知 Capy 附件路径与无图片工具的本地图片不派给文本 read", () => {
   const hub = new ToolBridgeHub();
-  hub.register("no-image", { clientTools: parseClientTools(CLIENT_TOOLS.filter(t => t.function.name === "read")) });
+  const reader = CLIENT_TOOLS.find(t => t.function.name === "read").function;
+  hub.register("no-image", { clientTools: parseClientTools([{ ...reader, outputSchema: { type: "string" } }]) });
   for (const path of ["~/.capy/attachments/unknown", "D:/pics/photo.png"]) {
     const outcome = hub.hold("no-image", { handler: "file_read", params: { path }, invocationId: path, respond() {} });
     if (outcome.held) hub.fail("no-image", outcome.callId, "结束测试");
@@ -641,7 +794,7 @@ for (const proxy of [false, true]) {
   });
 }
 
-test("主轨：匹配回填时不上传历史和同批用户图片，合成图片仅结算给对应调用", async () => {
+test("主轨：匹配回填只上传追问图片，合成图片仅结算给对应调用", async () => {
   const calls = { create: [], send: [], interrupt: [] };
   const hub = new ToolBridgeHub({ batchMs: 1, waitMs: 5000 });
   const replies = [];
@@ -665,8 +818,13 @@ test("主轨：匹配回填时不上传历史和同批用户图片，合成图�
     const prepared = await collectAttachments(messages, {});
     return collect(chat.stream(session, { model: "m", messages: prepared.messages, tools: CLIENT_TOOLS }, {
       conversationKey: "with-images",
-      uploadFiles: async start => {
-        uploaded.push(prepared.attachments.filter(a => a.messageIndex >= start).map(a => a.messageIndex));
+      uploadFiles: async (start, end, indexes) => {
+        const chosen = prepared.attachments.filter(a => a.messageIndex >= start && (!indexes || indexes.has(a.messageIndex)));
+        uploaded.push(chosen.map(a => a.messageIndex));
+        if (start > 0) {
+          assert.deepEqual([start, end, [...indexes]], [4, undefined, [4]]);
+          return [{ fileId: "follow-image", mediaType: "image/png" }];
+        }
         return [{ fileId: "first-image", mediaType: "image/png" }];
       },
     }));
@@ -676,10 +834,15 @@ test("主轨：匹配回填时不上传历史和同批用户图片，合成图�
   const events = await turn([first, { role: "assistant", content: "", toolCalls: tool.calls },
     { role: "tool", toolCallId: tool.calls[0].id, content: "Read image photo.png" },
     image("Attached image(s) from tool result:", "Qg=="), image("用户补图", "Qw==")]);
-  assert.deepEqual(uploaded, [[0]]);
+  assert.deepEqual(uploaded, [[0], [4]]);
   assert.deepEqual(replies.map(r => [r.kind, r.bytes]), [["media", "Qg=="]]);
   assert.equal(events.at(-1).type, "done");
-  assert.deepEqual([calls.create.length, calls.send.length, calls.interrupt.length], [1, 0, 0]);
+  assert.deepEqual([calls.create.length, calls.send.length, calls.interrupt.length], [1, 1, 0]);
+  assert.doesNotMatch(JSON.stringify(replies), /用户补图|Qw==/);
+  assert.equal(calls.send[0].jamId, calls.create[0].input.jamId);
+  assert.match(calls.send[0].input.text, /用户补图/);
+  assert.doesNotMatch(calls.send[0].input.text, /用户原图|Read image|Attached image/);
+  assert.deepEqual(calls.send[0].input.files, [{ fileId: "follow-image", mediaType: "image/png" }]);
 });
 
 test("主轨：DSH read_image 回传的合成图片消息随工具结果 settle 成 media", async () => {
@@ -793,7 +956,7 @@ async function heldReplay(t, { size = 2, conversation = { sessionId: "reload" },
         await turn(input, { responseId: "unexpected", uploadFiles: async () => { counters.uploads++; return []; }, ...run });
         return "accepted";
       } catch (error) {
-        return error.status === 400 && error.kind === "invalid_request" && !error.retryable
+        return error.status === 409 && error.kind === "invalid_request" && error.retryable === false
           && /工具可能已执行.*检查文件或进程状态.*避免重复操作/u.test(error.message)
           ? "unconfirmed" : error.status;
       }
@@ -944,7 +1107,7 @@ for (const restart of [false, true]) {
       const next = reload();
       const prior = next.registry.getResponse("batch");
       assert.ok(next.registry.isHostRestartedHeld(prior));
-      await assert.rejects(next.turn(returned, "bare"), { status: 400 });
+      await assert.rejects(next.turn(returned, "bare"), toolConflict);
       const result = await next.turn([...returned, guardQuestion], "fresh");
       assert.equal(result.at(-1).type, "done");
       assert.equal(next.textOnly, true);
@@ -965,7 +1128,7 @@ for (const restart of [false, true]) {
         assert.equal(row.rewindPoints, undefined);
         assert.equal(row.toolRecovery.interrupted.attempted, false);
       }
-      await assert.rejects(next.turn(fork, "fork"), { status: 400 });
+      await assert.rejects(next.turn(fork, "fork"), toolConflict);
       assert.equal(next.calls.create.length + next.calls.send.length, 0);
     }
   });
@@ -1056,7 +1219,8 @@ for (const restart of [false, true]) {
       assert.equal(conversations.getResponse("first"), entry);
       assert.doesNotMatch(JSON.stringify(f.snapshot()), /private-result|sample-|请核实当前进度|msgDigests/);
       const replay = f.host({ status: "idle" });
-      for (let i = 0; i < 6; i++) await assert.rejects(replay.turn(next), { status: 400 });
+      for (let i = 0; i < 6; i++) await assert.rejects(replay.turn(next),
+        mode === "239/237" ? { status: 400, message: /相同输入/ } : toolConflict);
       assert.equal(replay.calls.send.length + replay.calls.create.length + replay.counters.reads, 0);
       const follow = [...next, { role: "assistant", content: answer.map(e => e.text).join("") }, { role: "user", content: "读取示例" }];
       let reads = 0;
@@ -1110,7 +1274,7 @@ for (const restart of [true, false]) {
       [[guardQuestion], "history_mismatch", { reuseEntry: entry, deltaInput: true }],
     ];
     for (const [messages, reason, run, index] of attempts) {
-      await assert.rejects(active.turn(messages, { ...run, responseId: "unexpected" }), { status: 400 });
+      await assert.rejects(active.turn(messages, { ...run, responseId: "unexpected" }), toolConflict);
       const [event, data] = log.mock.calls.at(-1).arguments;
       assert.equal(event, "history_resume_blocked");
       assert.equal(data.reason, reason);
@@ -1169,7 +1333,7 @@ for (const state of ["running", "waiting", "unknown", "missing", "pending", "res
 test("熔断后续聊：并行只回一项时没有整批证据，不略过结果或重发", async t => {
   const f = await interruptedReplay(t, { count: 2, partial: true });
   assert.equal(f.entry.toolRecovery.interrupted, undefined);
-  await assert.rejects(f.active.turn([...f.input, guardQuestion]), { status: 400 });
+  await assert.rejects(f.active.turn([...f.input, guardQuestion]), toolConflict);
   assert.equal(f.log.mock.calls.at(-1).arguments[1].reason, "missing_checkpoint");
   assert.equal(f.active.calls.send.length + f.active.counters.reads, 0);
 });
@@ -1184,7 +1348,7 @@ test("熔断后续聊：缺少结算摘要的旧记录和损坏记录均不根�
     t.mock.method(store, "loadAll", () => [old]);
     const fresh = f.host({ status: "idle" });
     const log = t.mock.method(fresh.chat.options.logger, "event");
-    await assert.rejects(fresh.turn([...f.input, guardQuestion]), { status: 400 });
+    await assert.rejects(fresh.turn([...f.input, guardQuestion]), toolConflict);
     assert.equal(log.mock.calls.at(-1).arguments[1].reason, "missing_checkpoint");
     assert.deepEqual(fresh.calls, { create: [], send: [], interrupt: [] });
     assert.equal(fresh.counters.reads, 0);
@@ -1205,7 +1369,7 @@ test("熔断后续聊：首次投递前占位，另一实例和发送不明后�
   });
   await assert.rejects(f.active.turn(next), error => error === failure);
   const fresh = f.host({ status: "idle" });
-  for (let i = 0; i < 6; i++) await assert.rejects(fresh.turn(next), { status: 400 });
+  for (let i = 0; i < 6; i++) await assert.rejects(fresh.turn(next), toolConflict);
   assert.equal(send.mock.callCount(), 1);
   assert.equal(fresh.calls.send.length + fresh.calls.create.length + fresh.counters.reads + rival.calls.send.length, 0);
   assert.equal(f.entry.busy, false);
@@ -1219,7 +1383,7 @@ test("熔断后续聊：快照占位失败时未发送，修复写入后原引�
   const write = t.mock.method(store, "commit", () => { throw new Error("snapshot conflict"); });
   const run = { reuseEntry: entry, deltaInput: true, responseId: "follow" };
   const next = [...f.input, guardQuestion];
-  await assert.rejects(active.turn(next, run), { status: 400 });
+  await assert.rejects(active.turn(next, run), toolConflict);
   assert.equal(active.calls.send.length, 0);
   assert.equal(entry.toolRecovery.interrupted.attempted, false);
   assert.equal(entry.busy, false);
@@ -1249,9 +1413,9 @@ test("熔断后续聊：已投递但答复快照提交失败时只报失败，�
   assert.equal(entry.sentCount, f.messages.length);
   assert.equal(entry.toolRecovery.interrupted.attempted, true);
   assert.equal(entry.busy, false);
-  await assert.rejects(active.turn(next), { status: 400 });
+  await assert.rejects(active.turn(next), toolConflict);
   const fresh = f.host({ status: "idle" });
-  await assert.rejects(fresh.turn(next), { status: 400 });
+  await assert.rejects(fresh.turn(next), toolConflict);
   assert.equal(active.calls.send.length + fresh.calls.send.length, 1);
   assert.equal(active.calls.interrupt.length, 0);
 });
@@ -1260,9 +1424,9 @@ test("熔断后续聊：无交付摘要的旧记录按 239/237 回放只报告�
   const f = await interruptedReplay(t, { checkpoint: false });
   const next = [...f.input.slice(2), { role: "assistant", content: "" }, guardQuestion];
   assert.equal(next.length, 239);
-  await assert.rejects(f.active.turn(next), { status: 400 });
+  await assert.rejects(f.active.turn(next), toolConflict);
   assert.deepEqual(f.log.mock.calls.at(-1).arguments, ["history_resume_blocked", {
-    reason: "no_rewind_points", messages: 239, sentCount: 237, rewindPoints: 0, checkpoint: false,
+    reason: "memory_reply", messages: 239, sentCount: 237, rewindPoints: 0, checkpoint: false,
   }]);
   assert.equal(f.active.counters.reads + f.active.calls.send.length + f.active.calls.create.length, 0);
 });
@@ -1270,7 +1434,7 @@ test("熔断后续聊：无交付摘要的旧记录按 239/237 回放只报告�
 test("熔断后续聊：无结算证据时不能把空答复前的旧工具结果当普通增量", async t => {
   const f = await interruptedReplay(t, { checkpoint: false });
   const next = [...f.input, { role: "assistant", content: "" }, guardQuestion];
-  await assert.rejects(f.active.turn(next), { status: 400 });
+  await assert.rejects(f.active.turn(next), toolConflict);
   assert.equal(f.active.counters.reads + f.active.calls.send.length + f.active.calls.create.length, 0);
 });
 
@@ -1280,7 +1444,7 @@ test("熔断后续聊：恢复成功后，引用及会话增量重复携带空�
   const b = f.active;
   assert.equal((await b.turn(next, { responseId: "answer" })).at(-1).type, "done");
   for (const reuseEntry of [f.entry, undefined]) {
-    await assert.rejects(b.turn(next, { reuseEntry, deltaInput: true }), { status: 400 });
+    await assert.rejects(b.turn(next, { reuseEntry, deltaInput: true }), { status: 400, message: /相同的恢复输入/ });
     assert.equal(b.calls.send.length, 1);
   }
   assert.equal(b.conversations.getResponse("answer"), f.entry);
@@ -1332,7 +1496,7 @@ test("交付下一批后重试上一批回填，提示仍在等待新结果且�
   const before = structuredClone(counters);
   for (const input of [history, [{ role: "system", content: "context" }, ...history]]) {
     await assert.rejects(turn(input), error => {
-      assert.equal(error.status, 400);
+      assert.equal(error.status, 409);
       assert.equal(error.retryable, false);
       assert.match(error.message, /重复提交.*仍在等待下一批工具结果/);
       assert.doesNotMatch(error.message, /超时|重载|call_/);
@@ -1487,7 +1651,7 @@ test("原桥区分缺少工具调用、编号重复和编号不匹配，不回�
     [[card, { ...result, toolCallId: "other-id" }], /编号.*不匹配/],
   ]) {
     await assert.rejects(f.a.turn([...f.messages, ...delta]), error => {
-      assert.equal(error.status, 400);
+      assert.equal(error.status, 409);
       assert.equal(error.retryable, false);
       assert.match(error.message, reason);
       assert.doesNotMatch(error.message, /private-output|other-id|已超时|重载/u);
@@ -1524,7 +1688,7 @@ test("同批包含超时和仍挂起的工具时拒绝整批，只报告能确�
   hub.now = () => early.createdAt + hub.waitMs + 1;
   hub.sweepToolTimeouts(f.jam);
   await assert.rejects(f.a.turn([...f.messages, card, second, first]),
-    { status: 400, retryable: false, message: /超时.*600 秒.*避免重复操作/u });
+    { status: 409, retryable: false, message: /超时.*600 秒.*避免重复操作/u });
   assert.equal(hub.findByCallId(second.toolCallId), later);
   assert.equal(f.replies.length, 1);
   assert.equal(f.a.calls.send.length + f.a.calls.interrupt.length, 0);
@@ -1560,7 +1724,7 @@ for (const point of ["ensure", "subscribed", "preflight"]) {
       cancel();
       return collect(events);
     };
-    await assert.rejects(invoke(), { status: 400, message: /工具可能已执行/ });
+    await assert.rejects(invoke(), { status: 409, retryable: false, message: /工具可能已执行.*检查文件或进程状态/ });
     assert.deepEqual(f.snapshot(), before);
     assert.equal(f.a.conversations.getResponse("first"), entry);
     assert.equal(entry.busy, false);
@@ -1599,7 +1763,7 @@ test("独立进程读取旧快照和同一防重表，不接管在途调用", as
         await Array.fromAsync(chat.stream({ uid: "user_1", orgId: "org_1" }, { model: "m", messages },
           { conversation: { sessionId: "reload" } }));
       } catch (error) {
-        if (error.status === 400 && !error.retryable && /工具可能已执行/u.test(error.message)) counts.rejected++;
+        if (error.status === 409 && error.retryable === false && /工具可能已执行/u.test(error.message)) counts.rejected++;
       }
     }
     const lease = await conversations.acquire(entry.key);
@@ -1941,7 +2105,7 @@ test("同一桥实例确认超时后，98→100→101 只在原线程发送新�
   assert.equal(entry.sentCount, 101);
   assert.equal(entry.heldTool, false);
   assert.equal(f.a.conversations.getResponse("after-timeout"), entry);
-  for (let i = 0; i < 6; i++) await assert.rejects(f.a.turn(input), { status: 400 });
+  for (let i = 0; i < 6; i++) await assert.rejects(f.a.turn(input), toolConflict);
   assert.equal(f.a.calls.send.length, 1);
   assert.equal(f.a.counters.reads, 1);
   assert.equal(f.a.calls.interrupt.length, 1);
@@ -1958,7 +2122,7 @@ test("超时回填带有歧义历史改写时仍拒绝，不跳过未核对的�
   const input = [...f.late, ...Array(3).fill({ role: "developer", content: "context" }), f.question];
   input[1] = { ...input[1], content: "changed-history" };
   assert.equal(input.length, 104);
-  await assert.rejects(f.a.turn(input), { status: 400, message: /工具可能已执行/ });
+  await assert.rejects(f.a.turn(input), { status: 409, retryable: false, message: /工具可能已执行.*检查文件或进程状态/ });
   assert.equal(f.a.counters.probes, 0);
   assert.equal(f.a.calls.send.length, 0);
   assert.equal(f.a.calls.create.length, 1);
@@ -1984,7 +2148,7 @@ test("工具历史失配：重载后 98→104→106 连续追问保留映射，�
       uploadFiles: async () => { b.counters.uploads++; return []; },
     }), error => {
       assert.equal(error.kind, "invalid_request");
-      assert.equal(error.status, 400);
+      assert.equal(error.status, 409);
       assert.equal(error.retryable, false);
       assert.match(error.message, /前文.*原会话.*不符.*工具结果/u);
       assert.match(error.message, /重复.*继续.*无法/u);
@@ -2063,13 +2227,13 @@ for (const size of [104, 106]) {
     assert.equal(entry.sentCount, size);
     assert.equal(entry.rotationHistoryComplete, false);
     assert.equal(fresh.conversations.getResponse("first").jamId, f.jam);
-    for (let i = 0; i < 6; i++) await assert.rejects(fresh.turn(input), { status: 400 });
-    await assert.rejects(fresh.turn(conflictingInput(f, true)), { status: 400 });
+    for (let i = 0; i < 6; i++) await assert.rejects(fresh.turn(input), toolConflict);
+    await assert.rejects(fresh.turn(conflictingInput(f, true)), toolConflict);
     assert.equal(b.calls.create.length, 1);
     assert.equal(b.counters.probes, 1);
     assert.equal(fresh.calls.create.length + fresh.calls.send.length + fresh.counters.probes, 0);
     const again = [...input, { role: "assistant", content: first.map(e => e.text).join("") }, { role: "user", content: "继续" }];
-    await assert.rejects(fresh.turn(again, { clientWorkDir: "F:/project/other" }), { status: 400 });
+    await assert.rejects(fresh.turn(again, { clientWorkDir: "F:/project/other" }), { status: 400, message: /当前工作目录与恢复时不符/ });
     const results = [];
     const send = fresh.chat.options.app.sendMessage;
     fresh.chat.options.app.sendMessage = async (...args) => {
@@ -2144,7 +2308,7 @@ test("工具历史失配：98→105 不跳过新增问题、夹带正文的提�
     if (mode === "embedded") input[77].content = input[77].content.replace("step 1", "step 1: private-question");
     if (mode === "other") input[3] = { role: "user", content: "private-change" };
     if (mode === "attachment") input[77].content = [{ type: "text", text: input[77].content }, { type: "image_url" }];
-    await assert.rejects(b.turn(input), { status: 400 });
+    await assert.rejects(b.turn(input), toolConflict);
     await assertUntouched(b, original);
   }
   const blocked = log.mock.calls.filter(c => c.arguments[0] === "bridge_recovery_blocked");
@@ -2166,7 +2330,7 @@ test("工具历史失配：旧快照拒绝点按类别记录，不含调用、�
     if (reason === "legacy_first") input[1].content = "private-first";
     if (reason === "legacy_tail") input[97].content = "private-tail";
     if (reason === "already_attempted") original.recoveryAttempt = true;
-    await assert.rejects(b.turn(input, reason === "legacy_root" ? { clientWorkDir: "F:/project/other" } : {}), { status: 400 });
+    await assert.rejects(b.turn(input, reason === "legacy_root" ? { clientWorkDir: "F:/project/other" } : {}), toolConflict);
     await assertUntouched(b, original);
     assert.deepEqual(log.mock.calls.at(-1).arguments, ["bridge_recovery_blocked", {
       reason, legacy: true, messages: 104, sentCount: 98,
@@ -2184,7 +2348,7 @@ test("工具历史失配：多出时间提醒仍须核实原桥超时、目录�
     original.toolRecovery.timedOut = reason !== "timeout_unconfirmed";
     if (reason === "batch_mismatch") input[99].toolCalls[0].id = input[100].toolCallId = "other";
     const run = reason === "root_mismatch" ? { clientWorkDir: "F:/project/other" } : {};
-    await assert.rejects(b.turn(input, run), { status: 400 });
+    await assert.rejects(b.turn(input, run), toolConflict);
     await assertUntouched(b, original);
     assert.deepEqual(log.mock.calls.at(-1).arguments, ["bridge_recovery_blocked", {
       reason, legacy: false, messages: 105, sentCount: 98,
@@ -2205,7 +2369,7 @@ test("宿主换代失联：未超时 held 工具带具体新问题走隔离文�
     // 旧宿主仍存活且未 dispose 时，新实例绝不抢走未完成的调用。
     const bOverlap = recoveryHost(f, "idle");
     assert.equal(bOverlap.conversations.isHostRestartedHeld(bOverlap.conversations.getResponse("first")), false);
-    await assert.rejects(bOverlap.turn(recoveredInput), { status: 400 });
+    await assert.rejects(bOverlap.turn(recoveredInput), toolConflict);
     await assertUntouched(bOverlap, bOverlap.conversations.getResponse("first"));
 
     // 模拟前代宿主退出：优雅重载走 dispose 标记，强杀/崩溃则原 ownerPid 已退出（ESRCH）。
@@ -2255,7 +2419,7 @@ test("宿主换代失联：未超时 held 工具带具体新问题走隔离文�
 
     // 再次换代后重复提交同一恢复输入会被持久化 recoveryAttempt 拦截，不二次创建。
     const c = loadRestarted("idle");
-    await assert.rejects(c.turn(recoveredInput), { status: 400 });
+    await assert.rejects(c.turn(recoveredInput), toolConflict);
     assert.equal(c.calls.create.length + c.calls.send.length + c.counters.reads, 0);
 
     // 第 N+2 轮正常追问与新工具回填在新分支上完全恢复正常。
@@ -2291,11 +2455,11 @@ test("工具历史失配：旧快照核实完整助手回声、首条和末轮�
   const input = conflictingInput(f);
   const original = b.conversations.getResponse("first");
   b.conversations.now = () => original.lastUsed + 3_600_000;
-  await assert.rejects(b.turn(input, { clientWorkDir: "F:/project/other" }), { status: 400 });
-  await assert.rejects(b.turn(input.slice(2)), { status: 400 });
+  await assert.rejects(b.turn(input, { clientWorkDir: "F:/project/other" }), toolConflict);
+  await assert.rejects(b.turn(input.slice(2)), toolConflict);
   const changed = structuredClone(input);
   changed[98].toolCalls[0].arguments = "{}";
-  await assert.rejects(b.turn(changed), { status: 400 });
+  await assert.rejects(b.turn(changed), toolConflict);
   assert.equal(b.counters.probes, 0);
   assert.equal((await b.turn(input)).at(-1).type, "done");
   assert.equal(b.calls.create.length, 1);
@@ -2314,7 +2478,7 @@ test("工具历史失配：旧快照只能从可验证的用户内容中核实�
     assert.deepEqual(messages.map(m => m.content), [firstQuestion, "sample-97"]);
     return "F:/project/demo";
   } };
-  await assert.rejects(b.turn(input, { ...run, clientWorkDir: "F:/project/other" }), { status: 400 });
+  await assert.rejects(b.turn(input, { ...run, clientWorkDir: "F:/project/other" }), toolConflict);
   assert.equal(b.counters.probes, 0);
   assert.equal((await b.turn(input, run)).at(-1).type, "done");
   assert.equal(b.calls.create.length, 1);
@@ -2327,7 +2491,7 @@ test("工具历史失配：旧快照遇到防重表在途记录，即使等待�
   const b = recoveryHost(f);
   const entry = b.conversations.getResponse("first");
   b.conversations.now = () => entry.lastUsed + 600_001;
-  await assert.rejects(b.turn(input), { status: 400 });
+  await assert.rejects(b.turn(input), toolConflict);
   await assertUntouched(b, entry);
   assert.equal(f.a.hub.hasPending(f.jam), true);
 });
@@ -2337,16 +2501,16 @@ test("工具历史失配：核对目录、批次及旧桥超时终态，禁止�
   const input = [...f.messages, ...f.batch(f.first.calls), { role: "user", content: "新问题" }];
   input[3] = { role: "user", content: "changed" };
   const b = recoveryHost(f);
-  await assert.rejects(b.turn(input), { status: 400 });
+  await assert.rejects(b.turn(input), toolConflict);
   assert.equal(b.counters.probes, 0);
   assert.equal(f.a.hub.pendingFor(f.jam).length, 2);
   f.a.hub.handleTimeout(f.jam);
   await new Promise(resolve => setImmediate(resolve));
   const c = recoveryHost(f);
-  await assert.rejects(c.turn(input, { clientWorkDir: "F:/project/other" }), { status: 400 });
-  await assert.rejects(c.turn(input.slice(0, -1)), { status: 400 });
-  await assert.rejects(c.turn([...input.slice(0, -2), input.at(-1)]), { status: 400 });
-  await assert.rejects(c.turn([...input.slice(0, -1), { role: "user", content: "<system-reminder>Time sampled while preparing turn 3, step 1" }]), { status: 400 });
+  await assert.rejects(c.turn(input, { clientWorkDir: "F:/project/other" }), toolConflict);
+  await assert.rejects(c.turn(input.slice(0, -1)), toolConflict);
+  await assert.rejects(c.turn([...input.slice(0, -2), input.at(-1)]), toolConflict);
+  await assert.rejects(c.turn([...input.slice(0, -1), { role: "user", content: "<system-reminder>Time sampled while preparing turn 3, step 1" }]), toolConflict);
   assert.equal(c.counters.probes, 0);
   assert.equal((await c.turn(input)).at(-1).type, "done");
   assert.equal(c.calls.create.length, 1);
@@ -2424,14 +2588,14 @@ test("工具历史失配：响应引用带增量不补猜历史，新引用能�
   const f = await timeoutReplay(t, { size: 98, disk: true });
   const b = recoveryHost(f);
   const old = b.conversations.getResponse("first");
-  await assert.rejects(b.turn([f.late.at(-1), f.question], { deltaInput: true, reuseEntry: old }), { status: 400 });
+  await assert.rejects(b.turn([f.late.at(-1), f.question], { deltaInput: true, reuseEntry: old }), toolConflict);
   const input = conflictingInput(f);
   const answer = await b.turn(input, { responseId: "new-response" });
   assert.equal(answer.at(-1).type, "done");
   const fresh = recoveryHost(f);
   const entry = fresh.conversations.getResponse("new-response");
   assert.ok(entry && entry.jamId !== old.jamId);
-  await assert.rejects(fresh.turn(input, { deltaInput: true, reuseEntry: entry }), { status: 400 });
+  await assert.rejects(fresh.turn(input, { deltaInput: true, reuseEntry: entry }), { status: 400, message: /相同的恢复输入/ });
   fresh.chat.options.app.getJam = async () => ({ id: entry.jamId, status: "idle" });
   assert.equal((await fresh.turn([f.question], { deltaInput: true, reuseEntry: entry })).at(-1).type, "done");
   assert.equal(fresh.calls.send.length, 1);
@@ -2454,7 +2618,7 @@ test("工具历史失配：同一快照两个实例同时恢复，创建期间�
   await entered.promise;
   try {
     await assert.rejects(b.turn(input), { status: 400 });
-    await assert.rejects(recoveryHost(f).turn(conflictingInput(f, true)), { status: 400 });
+    await assert.rejects(recoveryHost(f).turn(conflictingInput(f, true)), toolConflict);
   } finally {
     finish.resolve();
     await pending;
@@ -2499,7 +2663,7 @@ for (const mode of ["create", "before", "after", "abort", "commit"]) {
     assert.equal(fresh.conversations.getResponse("first").jamId, f.jam);
     assert.equal(fresh.conversations.getResponse("failed"), undefined);
     assert.ok(fresh.conversations.isRecoveryJam(b.calls.create[0].input.jamId));
-    await assert.rejects(fresh.turn(input), { status: 400 });
+    await assert.rejects(fresh.turn(input), toolConflict);
     assert.equal(fresh.calls.create.length + fresh.calls.send.length, 0);
     assert.ok(!b.calls.interrupt.includes(f.jam));
   });
@@ -2528,7 +2692,7 @@ test("线程切换：恢复候选创建期间出现同号引用，保留原引�
   assert.equal(fresh.conversations.getResponse("late").jamId, f.jam);
   assert.equal(fresh.conversations.isRecoveryJam(candidate), true);
   assert.equal(fresh.conversations.hasJam(candidate), false);
-  await assert.rejects(fresh.turn(input), { status: 400 });
+  await assert.rejects(fresh.turn(input), toolConflict);
   assert.equal(fresh.calls.create.length + fresh.calls.send.length, 0);
   assert.ok(!b.calls.interrupt.includes(f.jam));
 });
@@ -2545,7 +2709,7 @@ test("工具历史失配：系统消息移位、增量或归属不符不误报�
     [[{ role: "user", content: "changed" }, ...batch, question], { conversationKey: entry.key, modelId: "other" }],
   ]) {
     await assert.rejects(b.turn(input, run), error => {
-      assert.equal(error.status, 400);
+      assert.equal(error.status, 409);
       assert.match(error.message, /工具可能已执行/u);
       assert.doesNotMatch(error.message, /前文.*不符|在新对话中分支/u);
       return true;
@@ -2585,7 +2749,7 @@ for (const mode of ["subset", "reference", "wrong-id", "directory", "scope", "mo
     if (mode === "model") run.modelId = "other";
     if (mode === "expired") target.hub.invocations.now = () => Date.now() + target.hub.invocations.ttl + 1;
     if (mode === "snapshot") input = [...f.late, { role: "user", content: "<system-reminder>Time sampled while preparing turn 2, step 1" }];
-    await assert.rejects(target.turn(input, run), { status: 400 });
+    await assert.rejects(target.turn(input, run), toolConflict);
     assert.equal(target.counters.probes + target.calls.send.length, 0);
     assert.equal(target.calls.create.length, target === f.a ? 1 : 0);
     assert.equal(f.replies.length, 2);
@@ -2622,7 +2786,7 @@ for (const mode of ["waiting", "busy", "running", "unknown", "missing", "referen
       return [];
     };
     await assert.rejects(f.a.turn(f.input, run), mode === "cancel" ? { name: "AbortError" }
-      : { status: ["waiting", "busy", "running", "unknown"].includes(mode) ? 503 : 400 });
+      : ["waiting", "busy", "running", "unknown"].includes(mode) ? { status: 503 } : toolConflict);
     assert.equal(attempts, mode === "send-missing" ? 1 : 0);
     assert.equal(counters.uploads, ["send-missing", "expired-on-upload"].includes(mode) ? 1 : 0);
     assert.equal(calls.create.length, 1);
@@ -2651,9 +2815,9 @@ test("超时续聊后新工具照常交付和结算，旧批次不可借用新�
   assert.equal(next.calls[0].id, f.held[2].callId);
   assert.equal(f.entry.sentCount, f.input.length);
   assert.equal(f.entry.heldTool, true);
-  await assert.rejects(f.a.turn(f.input), { status: 400 });
+  await assert.rejects(f.a.turn(f.input), toolConflict);
   const again = [...f.input, ...f.batch(f.first.calls), f.question];
-  await assert.rejects(f.a.turn(again), { status: 400 });
+  await assert.rejects(f.a.turn(again), toolConflict);
   assert.equal(hub.pendingFor(f.jam).length, 1);
   const output = await f.a.turn([...f.input, ...f.batch(next.calls)]);
   assert.deepEqual(output.map(event => event.type), ["delta", "done"]);
@@ -2732,7 +2896,7 @@ test("超时续聊不跳过已取消的并行调用，即使没有其他待办",
     a.hub.fail(jam, held[0].callId, "cancelled");
   });
   assert.equal(f.replies.length, 2);
-  await assert.rejects(f.a.turn(f.input), { status: 400 });
+  await assert.rejects(f.a.turn(f.input), toolConflict);
   assert.equal(f.a.counters.probes + f.a.calls.send.length, 0);
   assert.equal(f.entry.busy, false);
   assert.equal(f.replies.length, 2);
@@ -2743,12 +2907,12 @@ test("超时续聊拒绝跨账号、陈旧引用和旧快照，拒绝后仍可�
   const { chat, conversations, calls, counters } = f.a;
   const request = { model: "m", messages: f.input, tools: CLIENT_TOOLS };
   const run = { conversation: { sessionId: "reload" } };
-  await assert.rejects(collect(chat.stream({ ...session, uid: "other" }, request, run)), { status: 400 });
+  await assert.rejects(collect(chat.stream({ ...session, uid: "other" }, request, run)), toolConflict);
   conversations.bindResponse("older", f.entry);
   await assert.rejects(collect(chat.stream(session, { ...request, previousResponseId: "older" },
-    { reuseEntry: f.entry, deltaInput: true })), { status: 400 });
+    { reuseEntry: f.entry, deltaInput: true })), toolConflict);
   const match = t.mock.method(conversations, "matchesDisk", () => false);
-  await assert.rejects(f.a.turn(f.input), { status: 400 });
+  await assert.rejects(f.a.turn(f.input), { status: 400, message: /本机快照不一致/ });
   match.mock.restore();
   assert.equal(counters.probes + calls.send.length, 0);
   assert.equal(calls.create.length, 1);
@@ -2763,7 +2927,7 @@ test("超时续聊在投递前检查隧道预留调用，未发送时允许稍�
   await assert.rejects(f.a.turn(f.input, { uploadFiles: async () => {
     reservation = hub.invocations.begin(f.jam, { invocationId: "reserved", handler: "read", params: {} }).entry;
     return [];
-  } }), { status: 400 });
+  } }), toolConflict);
   assert.equal(f.entry.busy, false);
   assert.equal(calls.send.length, 0);
   assert.equal(hub.invocations.pending.get(reservation.key), reservation);
@@ -2778,7 +2942,7 @@ test("超时续聊发送结果不明时六次重试不再投递，保留引用",
   const failure = new CapyError("upstream_timeout", "timeout");
   const send = t.mock.method(chat.options.app, "sendMessage", async () => { throw failure; });
   await assert.rejects(f.a.turn(f.input), error => error === failure);
-  for (let i = 0; i < 6; i++) await assert.rejects(f.a.turn(f.input), { status: 400 });
+  for (let i = 0; i < 6; i++) await assert.rejects(f.a.turn(f.input), toolConflict);
   assert.equal(send.mock.callCount(), 1);
   assert.equal(counters.probes, 1);
   assert.equal(calls.create.length, 1);
@@ -2869,7 +3033,7 @@ test("主轨：重载后失联回填不能触发自愈，普通问题仍保留�
     { role: "tool", toolCallId: toolEvent.calls[0].id, content: "2026-12-26 19:00:00" },
   ];
   const turn = input => collect(chat2.stream(session, { model: "m", messages: input, tools: CLIENT_TOOLS }, { modelId: "m", conversation }));
-  await assert.rejects(turn(messages), { status: 400, message: /工具可能已执行/ });
+  await assert.rejects(turn(messages), { status: 409, retryable: false, message: /工具可能已执行.*检查文件或进程状态/ });
   assert.deepEqual(calls2, { create: [], send: [], interrupt: [] });
   assert.equal(hub1.hasPending(oldJam), true);
   const second = await turn([messages[0], { role: "user", content: "继续" }]);
@@ -2893,7 +3057,7 @@ test("宿主切换组合：旧回填先拒绝，显式增量追问才自愈且�
   const b = f.host({ status: "running" });
   b.chat.threadState = async () => "busy";
   const oldReturn = f.batch(f.first.calls);
-  await assert.rejects(b.turn([...f.messages, ...oldReturn]), { status: 400, message: /工具可能已执行/ });
+  await assert.rejects(b.turn([...f.messages, ...oldReturn]), { status: 409, retryable: false, message: /工具可能已执行.*检查文件或进程状态/ });
   assert.deepEqual(b.calls, { create: [], send: [], interrupt: [] });
   assert.equal(f.a.hub.pendingFor(f.jam).length, 1);
 
@@ -2933,6 +3097,161 @@ test("前缀哈希忽略图片载荷与 DSH 图片卸载占位文本，但保留
   const changed = structuredClone(base);
   changed[2].content = "Read image another.jpg";
   assert.notEqual(hashMessages(base), hashMessages(changed), "工具结果文本变化必须让前缀失效");
+});
+
+for (const imageLast of [true, false]) {
+  test("并行回填末项为" + (imageLast ? "图片" : "非零退出码") + "，追问和附件作为原线程独立消息送达", { timeout: 5000 }, async t => {
+    const calls = { create: [], send: [], interrupt: [] };
+    const hub = new ToolBridgeHub({ batchMs: 1 });
+    const conversations = new ConversationRegistry();
+    const conversation = { sessionId: "parallel-follow-up" };
+    const replies = [];
+    const app = makeApp(calls, jamId => {
+      t.after(() => hub.cancel(jamId));
+      for (const [handler, params] of [["bash", { command: "test" }], ["read", { path: "sample.png" }]]) {
+        hub.hold(jamId, { handler, params, invocationId: handler, respond: value => replies.push(value.result) });
+      }
+    });
+    const sent = Promise.withResolvers();
+    const send = app.sendMessage;
+    app.sendMessage = async (...args) => {
+      assert.equal(replies.length, 2);
+      assert.equal(args[6].retry, false);
+      const receipt = await send(...args);
+      sent.resolve();
+      return receipt;
+    };
+    let subscriptions = 0;
+    const realtime = { async *stream({ onSubscribed, signal }) {
+      onSubscribed();
+      if (++subscriptions === 1) {
+        await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+        return;
+      }
+      await sent.promise;
+      yield { type: "delta", text: "answer to both questions" };
+      yield { type: "done" };
+    } };
+    const chat = makeChat({ app, realtime, toolBridge: hub, nativeBridgePrimary: true, conversations });
+    const start = [{ role: "user", content: "initial task" }];
+    const [offer] = await collect(chat.stream(session, { model: "m", messages: start, tools: CLIENT_TOOLS },
+      { conversation, responseId: "before" }));
+    const entry = conversations.getResponse("before");
+    const revision = entry.revision;
+    const bash = { role: "tool", toolCallId: offer.calls[0].id, content: "failed\n[exit code: 2]" };
+    const image = { role: "tool", toolCallId: offer.calls[1].id, content: [
+      { type: "image_url", url: "data:image/png;base64,QUJD" },
+    ] };
+    const messages = [
+      ...start, { role: "assistant", content: "", toolCalls: offer.calls }, ...imageLast ? [bash, image] : [image, bash],
+      { role: "user", source: { kind: "tool-jobs" }, content: "background" },
+      { role: "user", content: "first question" },
+      { role: "user", content: "<environment_context><cwd>demo</cwd></environment_context>" },
+      { role: "user", content: [{ type: "text", text: "second question" }, { type: "text", text: "[附件: notes.txt]" }] },
+    ];
+    const file = { fileId: "question-file", mediaType: "text/plain" };
+    const uploads = [];
+    const run = { conversation, responseId: "after", uploadFiles: async (start, end, indexes) => {
+      uploads.push([start, end, [...indexes]]);
+      return [file];
+    } };
+    const events = await collect(chat.stream(session, { model: "m", messages, responseDirective: "reply briefly" }, run));
+    assert.deepEqual(events, [{ type: "delta", text: "answer to both questions" }, { type: "done" }]);
+    assert.deepEqual(uploads, [[5, undefined, [5, 7]]]);
+    assert.equal(calls.create.length, 1);
+    assert.equal(calls.send.length, 1);
+    const { jamId, input } = calls.send[0];
+    assert.equal(jamId, entry.jamId);
+    assert.equal(input.text, "first question\n\nsecond question\n[附件: notes.txt]\n\nreply briefly");
+    assert.equal(input.delivery, "steer");
+    assert.deepEqual(input.files, [file]);
+    assert.deepEqual(replies.map(r => r.kind), imageLast ? ["bash", "media"] : ["media", "bash"]);
+    const failed = replies.find(r => r.kind === "bash");
+    assert.equal(failed.exitCode, 2);
+    assert.equal(failed.isError, true);
+    assert.equal(failed.stdout, bash.content);
+    assert.equal(replies.find(r => r.kind === "media").bytes, "QUJD");
+    assert.doesNotMatch(JSON.stringify(replies), /question|background|environment_context/);
+    assert.equal(entry.revision, revision + 1);
+    assert.equal(entry.sentCount, messages.length);
+    assert.equal(entry.prefixHash, hashMessages(messages));
+    assert.equal(conversations.isCurrentResponse("before", entry, conversation), false);
+    assert.equal(conversations.isCurrentResponse("after", entry, conversation), true);
+    assert.equal(entry.heldTool, false);
+    assert.equal(hub.hasPending(jamId), false);
+    assert.deepEqual(calls.interrupt, []);
+  });
+}
+
+test("带追问的回填完成后原线程缺失，不重建或重放工具结果", async t => {
+  const f = await heldReplay(t);
+  const failure = new CapyError("upstream_error", "missing", { status: 404 });
+  let sends = 0;
+  f.a.chat.options.app.sendMessage = async () => { sends++; throw failure; };
+  const messages = [...f.messages, ...f.batch(f.first.calls), { role: "user", content: "next question" }];
+  await assert.rejects(f.a.turn(messages, { responseId: "failed" }), error => error === failure);
+  assert.equal(sends, 1);
+  assert.equal(f.a.calls.create.length, 1);
+  assert.equal(f.a.conversations.getResponse("failed"), undefined);
+  assert.deepEqual(f.replies, [[0, "ok"]]);
+  assert.equal(f.a.hub.hasPending(f.jam), false);
+});
+
+test("结果异步写回期间旧流已经 done，追问重新订阅同一线程且不接收旧答复", async t => {
+  const f = await heldReplay(t);
+  const { hub, chat, calls } = f.a;
+  const pending = hub.findByCallId(f.first.calls[0].id);
+  const respond = pending.respond;
+  pending.respond = async value => {
+    await new Promise(setImmediate);
+    return respond(value);
+  };
+  const subscribed = [];
+  chat.options.realtime.stream = async function* ({ jamId, onSubscribed }) {
+    subscribed.push(jamId);
+    onSubscribed();
+    yield { type: "delta", text: calls.send.length ? "new reply" : "old reply" };
+    yield { type: "done" };
+  };
+  const messages = [...f.messages, ...f.batch(f.first.calls), { role: "user", content: "new question" }];
+  const events = await f.a.turn(messages, { responseId: "answer" });
+  assert.deepEqual(events, [{ type: "delta", text: "new reply" }, { type: "done" }]);
+  assert.deepEqual(subscribed, [f.jam, f.jam]);
+  assert.deepEqual(f.replies, [[0, "ok"]]);
+  assert.equal(calls.send.length, 1);
+  assert.equal(calls.send[0].input.delivery, "queue");
+  assert.equal(calls.send[0].input.text, "new question");
+  assert.equal(calls.create.length, 1);
+  assert.equal(hub.sessionOf(f.jam), null);
+});
+
+test("增量工具回填的追问沿用原引用，附件准备失败保留待办，成功后不吞迟到调用", async t => {
+  const conversation = { sessionId: "incremental-follow-up" };
+  const f = await heldReplay(t, { conversation });
+  const { hub, chat, conversations, calls } = f.a;
+  const entry = conversations.getResponse("first");
+  const result = f.batch(f.first.calls)[1];
+  const request = { model: "m", previousResponseId: "first", messages: [result, { role: "user", content: "explain" }] };
+  const run = { conversation, reuseEntry: entry, responseId: "next", deltaInput: true };
+  const failed = new Error("upload failed");
+  await assert.rejects(collect(chat.stream(session, request, { ...run, uploadFiles: async () => { throw failed; } })),
+    error => error === failed);
+  assert.deepEqual(f.replies, []);
+  assert.equal(calls.send.length, 0);
+  assert.equal(entry.toolRecovery.state, "offered");
+  assert.ok(hub.findByCallId(result.toolCallId));
+
+  f.a.hold();
+  const events = await collect(chat.stream(session, request, { ...run }));
+  assert.deepEqual(f.replies, [[0, "ok"]]);
+  assert.equal(calls.send.length, 1);
+  assert.equal(calls.send[0].input.text, "explain");
+  assert.equal(events.at(-1).type, "tool");
+  assert.equal(events.at(-1).calls[0].id, f.held[1].callId);
+  assert.equal(conversations.isCurrentResponse("next", entry, conversation), true);
+  assert.equal(conversations.isCurrentResponse("first", entry, conversation), false);
+  assert.equal(hub.settle(f.jam, f.held[1].callId, { content: "late" }), true);
+  assert.deepEqual(f.replies, [[0, "ok"], [1, "late"]]);
 });
 
 test("续轮只清理已交付却未执行的 pending，后到的并行调用继续交付而不是被 fail", async () => {
@@ -3083,7 +3402,7 @@ test("回退分支：新线程首条工具只交付给分支，原响应引用�
   assert.equal(original.heldTool, false);
   const returned = [...edited, { role: "assistant", content: "", toolCalls: [call] },
     { role: "tool", toolCallId: call.id, content: "done-once" }];
-  await assert.rejects(turn(returned, "wrong", { reuseEntry: original, deltaInput: true }), { status: 400 });
+  await assert.rejects(turn(returned, "wrong", { reuseEntry: original, deltaInput: true }), toolConflict);
   assert.equal(replies.length, 0);
   assert.equal((await turn(returned, "accepted")).at(-1).type, "done");
   assert.equal(conversations.getResponse("accepted"), branch);

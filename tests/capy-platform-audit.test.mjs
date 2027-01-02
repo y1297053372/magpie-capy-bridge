@@ -1226,7 +1226,7 @@ for (const mode of ["simultaneous", "delayed"]) {
     const { randomUUID } = await import("node:crypto");
     const fs = await import("node:fs/promises");
     const { join } = await import("node:path");
-    const dir = join(process.cwd(), randomUUID());
+    const dir = join(os.tmpdir(), randomUUID());
     const file = join(dir, "sample");
     const source = new URL("../src/capy/adapters/platform/state-file-lock.mjs", import.meta.url).href;
     const { StateFileLock } = await import(source);

@@ -9,7 +9,9 @@ import {
   generationUsage,
   jwtExpMs,
   mapProviderError,
+  messageCallId,
   messageUserInput,
+  messageUserResult,
   parseRealtimeFrame,
   partialStringField,
   partialStringFields,
@@ -160,6 +162,88 @@ test("messageUserInput：对象原样返回，只接受能解出对象的字符�
   assert.deepEqual(messageUserInput("  " + JSON.stringify(input) + "\n"), input)
   for (const value of [undefined, null, false, 123, [], "", " \t", "{", "[]", "null", '"ok"', "1", "false"])
     assert.equal(messageUserInput(value), null)
+})
+
+const delivery = { type: "tool-result", id: "call-one", name: "message_user" }
+
+test("官方 ToolResult 按联合类型确认成功，空 output 不改变结果", () => {
+  for (const result of [
+    { type: "text", value: "Message delivered." },
+    { type: "json", value: { messageId: "one" } },
+    { type: "content", value: [{ type: "text", text: "Message delivered." }] },
+    { type: "content", value: [] },
+  ]) {
+    for (const output of [undefined, { structured: null, content: [] }, { structured: {}, content: [] }]) {
+      assert.deepEqual(messageUserResult({ ...delivery, result, output }),
+        { id: delivery.id, success: true })
+    }
+  }
+})
+
+test("官方 error 结果与 ToolResult、output 内的显式失败均覆盖成功", () => {
+  const success = { type: "text", value: "Message delivered." }
+  for (const fields of [
+    { result: { type: "error", value: "blocked" }, output: { structured: { ok: true }, content: [] } },
+    { result: { type: "json", value: { ok: false } } },
+    { result: { type: "text", value: '{"success":false}' } },
+    { result: { type: "content", value: [success, { type: "error", value: "blocked" }] } },
+    { isError: true },
+    { output: { structured: { error: { message: "blocked" } }, content: [] } },
+    { output: { structured: { result: { delivered: false } }, content: [success] } },
+    { output: { structured: { success: true }, content: [{ isError: true }] } },
+    { output: { structured: null, content: [{ type: "json", value: { error: "blocked" } }] } },
+  ]) {
+    assert.deepEqual(messageUserResult({ ...delivery, result: success, ...fields }),
+      { id: delivery.id, success: false })
+  }
+})
+
+test("缺值、类型不匹配、未知类型、裸文本和空 output 不能确认附件", () => {
+  for (const result of [
+    undefined, "", "Message delivered.", { type: "text" }, { type: "text", value: true },
+    { type: "json" }, { type: "content", value: "ok" }, { type: "future", value: "ok" },
+  ]) {
+    const output = { structured: {}, content: [] }
+    assert.deepEqual(messageUserResult({ ...delivery, result, output }), { id: delivery.id, success: undefined })
+  }
+})
+
+test("message_user 结果只关联同一调用，兼容工具名称和编号别名", () => {
+  for (const envelope of [
+    { ...delivery, result: { success: true }, providerExecuted: true },
+    { ...delivery, result: "ok" },
+    { ...delivery, result: true },
+    { ...delivery, output: { type: "json", value: { status: "delivered" } } },
+    { ...delivery, result: '{"isError":false}' },
+    { type: "tool-result", toolCallId: delivery.id, toolName: delivery.name, result: { ok: true } },
+    { ...delivery, callId: delivery.id, result: { state: "sent" } },
+  ]) {
+    assert.equal(messageCallId(envelope), delivery.id)
+    assert.deepEqual(messageUserResult(envelope), { id: delivery.id, success: true })
+  }
+})
+
+test("message_user 的 tool-error 和各层显式失败都优先于成功信号", () => {
+  for (const fields of [
+    { type: "tool-error", message: "blocked" }, { type: "tool-error", error: {} },
+    { result: false }, { result: "failed" }, { isError: true }, { result: { isError: true } },
+    { result: { ok: false } }, { result: { success: false } }, { result: { status: "failed" } },
+    { result: { error: { message: "no" } } }, { result: '{"state":"refused"}' },
+    { output: { type: "error-text", value: "no" } },
+    { output: { type: "json", value: { delivered: false } } },
+  ]) assert.deepEqual(messageUserResult({ ...delivery, result: "ok", ...fields }), { id: delivery.id, success: false })
+})
+
+test("message_user 畸形、异名、编号缺失或冲突的结果不能确认，未知结果保持待定", () => {
+  for (const event of [
+    null, [], "invalid", {}, { ...delivery, type: "tool-call" }, { ...delivery, name: "other" },
+    { ...delivery, toolName: "other" }, { ...delivery, callId: "other" }, { ...delivery, id: undefined },
+    { ...delivery, id: " " }, { ...delivery, id: {} }, { ...delivery, id: 2 },
+  ]) assert.equal(messageUserResult(event), null)
+  for (const result of [null, undefined, [], {}, "arbitrary", "{}", { status: "pending" }, { ok: "false" }]) {
+    assert.deepEqual(messageUserResult({ ...delivery, result, providerExecuted: true }),
+      { id: delivery.id, success: undefined })
+  }
 })
 
 test("finalMessageText：仅接收 final 字符串，完整输入和流式输入都保留空白", () => {

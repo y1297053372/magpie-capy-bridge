@@ -48,6 +48,302 @@ function delta(jamId, value) {
   return JSON.stringify({ type: "delta", jamId, delta: value })
 }
 
+const messageCall = (id, text, files = ["private-path"]) => ({
+  type: "tool-call", id, name: "message_user", input: { state: "final", text, files },
+})
+const delivered = id => ({ type: "tool-result", id, name: "message_user", result: { ok: true } })
+const flush = () => new Promise(resolve => setImmediate(resolve))
+
+function deliveryStream(options = {}) {
+  const logs = [], events = []
+  const logger = { event(name, fields) { logs.push({ name, fields }) } }
+  const client = new RealtimeClient({ WebSocketImpl: FakeWebSocket, logger, settleMs: 10, nativeToolSettleMs: 50 })
+  const stream = client.stream({ jamId: "private-jam", ...options })
+  const end = (async () => { for await (const event of stream) events.push(event) })()
+  const ws = FakeWebSocket.instances.at(-1)
+  ws.open()
+  const send = value => ws.message(delta("private-jam", value))
+  const llm = event => send({ type: "llm-event", event })
+  const done = () => { send({ type: "run-end", status: "done" }); return end }
+  return { ws, logs, events, send, llm, done, end }
+}
+
+test("官方 text 结果在 run-end 前立即确认附件正文，重复回声与后续工具不重交", async () => {
+  const { events, logs, llm, done } = deliveryStream()
+  const call = messageCall("upload", "报告已发出。")
+  const result = {
+    type: "tool-result", name: call.name, id: call.id,
+    result: { type: "text", value: "Message delivered." },
+    output: { structured: null, content: [] },
+  }
+  llm(call)
+  await flush()
+  assert.deepEqual(events, [])
+  llm(result)
+  await flush()
+  assert.deepEqual(events, [{ type: "delta", text: call.input.text }])
+  assert.deepEqual(logs.map(l => [l.fields.action, l.fields.reason]), [["pending", "files"], ["commit", "confirmed"]])
+  llm(result)
+  llm({ type: "text-delta", text: call.input.text })
+  llm({ type: "tool-call", id: "next", name: "execute", input: {} })
+  await done()
+  assert.deepEqual(events.map(e => e.type), ["delta", "native_tool", "done"])
+  assert.equal(logs.length, 2)
+})
+
+test("官方 json 结果确认时保留调用前进度，只补调用后已流出正文的后缀", async () => {
+  const { events, logs, llm, done } = deliveryStream()
+  llm({ type: "text-delta", text: "正在准备。" })
+  llm(messageCall("files", "报告已发出。"))
+  llm({ type: "text-delta", text: "报告" })
+  llm({ ...delivered("files"), result: { type: "json", value: { messageId: "one" } } })
+  await flush()
+  assert.deepEqual(events.map(e => e.text), ["正在准备。", "报告", "已发出。"])
+  assert.equal(logs.at(-1).fields.reason, "confirmed")
+  await done()
+  assert.equal(events.at(-1).type, "done")
+  assert.equal(events.length, 4)
+})
+
+for (const filesFirst of [false, true]) {
+  test("附件在 text " + (filesFirst ? "前" : "后") + "，闭合参数和匹配成功前不交付，结果只生效一次", async () => {
+    const { ws, logs, events, llm, done } = deliveryStream()
+    const id = "private-call"
+    const input = filesFirst
+      ? { files: [{ path: "private-path" }], state: "final", text: "private-answer" }
+      : { state: "final", text: "private-answer", files: [{ path: "private-path" }] }
+    llm({ type: "tool-input-start", id, name: "message_user" })
+    const raw = JSON.stringify(input)
+    const piece = text => llm({ type: "tool-input-delta", id, text })
+    for (const ch of raw.slice(0, -1)) piece(ch)
+    await flush()
+    assert.deepEqual(events, [])
+    assert.deepEqual(logs, [])
+    piece("} ")
+    llm({ ...messageCall(id), input: raw })
+    llm(delivered("different"))
+    llm({ ...delivered(id), name: "another_tool" })
+    llm({ ...delivered(id), result: {} })
+    ws.message(delta("another-jam", { type: "llm-event", event: delivered(id) }))
+    await flush()
+    assert.deepEqual(events, [])
+    llm(delivered(id))
+    await flush()
+    assert.deepEqual(events, [{ type: "delta", text: input.text }])
+    llm(delivered(id))
+    llm({ ...delivered(id), type: "tool-error" })
+    llm({ type: "text-delta", text: input.text })
+    await done()
+    assert.deepEqual(events, [{ type: "delta", text: input.text }, { type: "done" }])
+    assert.deepEqual(logs.map(l => l.fields.action), ["pending", "commit"])
+    assert.equal(logs[1].name, "message_user_delivery")
+    assert.deepEqual(logs[1].fields, {
+      action: "commit", reason: "confirmed", fileCount: 1, textLength: input.text.length, resultType: "tool-result",
+    })
+    assert.doesNotMatch(JSON.stringify(logs), /private-/)
+  })
+}
+
+for (const files of [undefined, []]) {
+  test("无附件快速路径在完整参数闭合时交付，无需等待 tool-call " + JSON.stringify(files), async () => {
+    const { events, llm, done } = deliveryStream()
+    const id = "plain"
+    const input = { state: "final", text: "提前显示", files }
+    const raw = JSON.stringify(input)
+    llm({ type: "tool-input-delta", name: "message_user", id, text: raw.slice(0, -1) })
+    await flush()
+    assert.deepEqual(events, [])
+    llm({ type: "tool-input-delta", id, text: "}" })
+    await flush()
+    assert.deepEqual(events, [{ type: "delta", text: input.text }])
+    llm({ ...messageCall(id), input })
+    llm({ type: "text-delta", text: input.text })
+    await done()
+    assert.equal(events.length, 2)
+  })
+}
+
+for (const failure of [{ type: "tool-error", message: "private-error" }, { result: { isError: true } }]) {
+  test("附件交付" + (failure.type ?? "失败结果") + "后可在同流改答，失败和重复帧不泄露正文", async () => {
+    const { events, logs, llm, done } = deliveryStream()
+    const failed = messageCall("secret", "private-first")
+    llm({ type: "tool-input-delta", id: failed.id, name: failed.name, text: JSON.stringify(failed.input) })
+    llm({ ...delivered(failed.id), ...failure })
+    llm(failed)
+    llm(delivered(failed.id))
+    llm({ type: "reasoning-delta", text: "private-reasoning" })
+    if (failure.type) llm(messageCall("retry", "修正版", []))
+    else llm({ type: "text-delta", text: "修正版" })
+    await done()
+    assert.deepEqual(events, [
+      { type: "reasoning", text: "private-reasoning" }, { type: "delta", text: "修正版" }, { type: "done" },
+    ])
+    assert.equal(logs[1].fields.reason, "failed")
+    assert.doesNotMatch(JSON.stringify(logs), /private-|secret/)
+  })
+}
+
+test("并行候选按调用编号结算，普通分片即时交付，成功只补齐同段后缀", async () => {
+  const { events, llm, done } = deliveryStream()
+  llm(messageCall("a", "第一份"))
+  llm(messageCall("b", "最终答复"))
+  llm({ ...delivered("a"), result: { success: false } })
+  llm({ type: "text-delta", text: "最终" })
+  await flush()
+  assert.deepEqual(events, [{ type: "delta", text: "最终" }])
+  llm(delivered("b"))
+  llm(delivered("a"))
+  llm({ type: "text-delta", text: "答复" })
+  await done()
+  assert.deepEqual(events, [{ type: "delta", text: "最终" }, { type: "delta", text: "答复" }, { type: "done" }])
+})
+
+test("完整调用撤销候选时不回显工作消息，省略 files 的回声也不能提前确认", async () => {
+  const { events, llm, done } = deliveryStream()
+  for (const id of ["working", "echo"]) {
+    const call = messageCall(id, "待核实")
+    llm({ type: "tool-input-delta", id, name: call.name, text: JSON.stringify(call.input) })
+    llm({ ...call, input: { state: id === "working" ? "working" : "final", text: call.input.text } })
+    if (id === "working") llm(delivered(id))
+    else llm({ ...delivered(id), type: "tool-error" })
+  }
+  llm(messageCall("plain", "最终稿", []))
+  await done()
+  assert.deepEqual(events, [{ type: "delta", text: "最终稿" }, { type: "done" }])
+})
+
+test("失败前有进度，失败后的流式正文与无附件修正只交付一份", async () => {
+  const { events, llm, done } = deliveryStream()
+  llm({ type: "text-delta", text: "正在处理。" })
+  llm(messageCall("file", "早期文字"))
+  llm({ type: "text-delta", text: "新" })
+  llm({ ...delivered("file"), result: { status: "failed" } })
+  llm(messageCall("plain", "新稿", []))
+  await done()
+  assert.deepEqual(events, [
+    { type: "delta", text: "正在处理。" }, { type: "delta", text: "新" }, { type: "delta", text: "稿" }, { type: "done" },
+  ])
+})
+
+test("同 jam 的直接结果帧按编号核对，附件失败前已流出的相同正文不重复", async () => {
+  const { events, send, llm, done } = deliveryStream()
+  llm({ type: "text-delta", text: "相同内容" })
+  llm(messageCall("first", "相同内容"))
+  send({ ...delivered("first"), type: "tool-error" })
+  llm(messageCall("second", "相同内容"))
+  send(delivered("second"))
+  llm({ type: "text-delta", text: "相同内容" })
+  await done()
+  assert.deepEqual(events, [{ type: "delta", text: "相同内容" }, { type: "done" }])
+})
+
+test("settled 后窗口内确认附件，按正常计时收尾且重复结果不延长等待", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] })
+  const { events, send, llm, end, ws } = deliveryStream()
+  llm(messageCall("file", "已确认"))
+  send({ type: "turn-end", outcome: "settled" })
+  t.mock.timers.tick(12)
+  llm(delivered("file"))
+  t.mock.timers.tick(9)
+  assert.equal(ws.readyState, 1)
+  llm(delivered("file"))
+  t.mock.timers.tick(1)
+  assert.equal(ws.readyState, 3)
+  await end
+  assert.deepEqual(events, [{ type: "delta", text: "已确认" }, { type: "done" }])
+})
+
+test("已流出的完整正文不与成功的附件消息重复，working、残缺调用及畸形 files 均不占用最终答复", async () => {
+  const { events, llm, done } = deliveryStream()
+  for (const input of [
+    { state: "working", text: "工作中", files: ["file"] },
+    '{"state":"final","text":"不可见"', { state: "final", text: "不可见", files: {} },
+  ]) {
+    llm({ ...messageCall("invalid"), input })
+    llm(delivered("invalid"))
+  }
+  llm({ type: "text-delta", text: "答案" })
+  llm(messageCall("ok", "答案"))
+  llm(delivered("ok"))
+  await done()
+  assert.deepEqual(events, [{ type: "delta", text: "答案" }, { type: "done" }])
+})
+
+test("settled 不确认附件，随后失败仍允许修正，迟到结果不能改变结算时限", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] })
+  const { events, send, llm, end, ws } = deliveryStream()
+  llm(messageCall("file", "不可见"))
+  send({ type: "turn-end", outcome: "settled" })
+  t.mock.timers.tick(12)
+  assert.equal(ws.readyState, 1)
+  llm({ ...delivered("file"), type: "tool-error" })
+  llm(messageCall("replacement", "修正", []))
+  send({ type: "turn-end", outcome: "settled" })
+  t.mock.timers.tick(8)
+  llm(delivered("file"))
+  t.mock.timers.tick(2)
+  assert.equal(ws.readyState, 3)
+  await end
+  assert.deepEqual(events, [{ type: "delta", text: "修正" }, { type: "done" }])
+})
+
+test("正常终态仅兜底唯一未确认文字，有替代文字、工具或多个候选时不猜测", async () => {
+  for (const variant of ["only", "text", "tool", "held", "multiple"]) {
+    const { events, logs, llm, done } = deliveryStream({ holdEmptyRunEnd: variant === "only", hasPendingTool: () => variant === "held" })
+    llm(messageCall("candidate", "未确认文字"))
+    if (variant === "text") llm({ type: "text-delta", text: "其他正文" })
+    if (variant === "tool") llm({ type: "tool-call", name: "execute", id: "tool" })
+    if (variant === "multiple") llm(messageCall("other", "另一份"))
+    await done()
+    assert.deepEqual(events.filter(e => e.type === "delta").map(e => e.text),
+      variant === "only" ? ["未确认文字"] : variant === "text" ? ["其他正文"] : [])
+    assert.deepEqual(events.at(-1), { type: "done" })
+    assert.equal(logs.some(l => l.fields.reason === "unconfirmed_text"), variant === "only")
+    assert.equal(logs.some(l => l.fields.reason === "confirmed"), false)
+  }
+})
+
+test("失败、取消、提供商错误都不提交候选，旧连接结果不能修改新订阅", async () => {
+  for (const variant of ["failed", "aborted", "provider-error", "cancel"]) {
+    const controller = new AbortController()
+    const old = deliveryStream({ signal: controller.signal })
+    old.llm(messageCall("old", "旧答复"))
+    if (variant === "cancel") controller.abort()
+    else if (variant === "provider-error") old.llm({ type: variant, message: "结束" })
+    else old.send({ type: "run-end", status: variant })
+    if (variant === "cancel") await assert.rejects(old.end, { name: "AbortError" })
+    else {
+      await old.end
+      assert.equal(old.events[0].type, variant === "provider-error" ? "error" : "failed")
+    }
+    assert.equal(old.events.some(e => e.type === "delta"), false)
+    const current = deliveryStream()
+    current.llm(messageCall("new", "新答复"))
+    old.llm(delivered("new"))
+    current.llm(delivered("old"))
+    await flush()
+    assert.deepEqual(current.events, [])
+    current.llm(delivered("new"))
+    await current.done()
+    assert.deepEqual(current.events, [{ type: "delta", text: "新答复" }, { type: "done" }])
+  }
+})
+
+test("新生成、回合及再次订阅均释放旧附件候选，迟到结果不能吞掉新正文", async () => {
+  for (const boundary of ["start", "turn-start", "run-start", "subscribed"]) {
+    const { events, send, ws, llm, done } = deliveryStream()
+    ws.message(JSON.stringify({ type: "subscribed" }))
+    llm(messageCall("old", "旧答复"))
+    if (boundary === "start") llm({ type: boundary })
+    else if (boundary === "subscribed") ws.message(JSON.stringify({ type: boundary }))
+    else send({ type: boundary })
+    llm(delivered("old"))
+    llm({ type: "text-delta", text: "新答复" })
+    await done()
+    assert.deepEqual(events, [{ type: "delta", text: "新答复" }, { type: "done" }])
+  }
+})
+
 for (const mode of ["slow-open", "no-ack", "late-open", "no-open", "cancel"]) {
   test("订阅交接：真实适配器区分握手和订阅确认 " + mode, async t => {
     t.mock.timers.enable({ apis: ["setTimeout"] })

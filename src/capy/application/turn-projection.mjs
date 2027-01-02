@@ -1,16 +1,19 @@
 import { textOfContent } from "../domain/chat.mjs";
 import { isToolImageEcho } from "./attachments.mjs";
 import {
-  classifyReminder, classifySyntheticToolResult, isBackgroundNoticeMessage, isClientSnapshotText,
-  isCompactionSummaryHead, isImagePlaceholderText, isRuntimeMemoryMessage, isSnapshotText,
+  classifyContextMessage, classifySyntheticToolResult, isBackgroundNoticeMessage,
+  isImagePlaceholderText, isModelSwitchNotice, isRuntimeMemoryMessage,
   isStandaloneClockText, isToolImageEchoText,
 } from "../adapters/compat/client-messages.mjs";
-import { isSystemRole } from "./history-digest.mjs";
 
-export { isRuntimeMemoryMessage as isRuntimeMemory, isSystemRole, isToolImageEcho };
+export function isSystemRole(role) {
+  return role === "system" || role === "developer";
+}
 
-function plainUser({ role, toolCalls, toolCallId, name }) {
-  return role === "user" && !toolCallId && !name
+export { isRuntimeMemoryMessage as isRuntimeMemory, isToolImageEcho };
+
+function plainUser({ role, toolCalls, toolCallId, tool_call_id, name }) {
+  return role === "user" && toolCallId == null && tool_call_id == null && !name
     && (toolCalls == null || (Array.isArray(toolCalls) && !toolCalls.length));
 }
 
@@ -26,7 +29,7 @@ export function standaloneClock(message) {
 }
 
 export function isSnapshotOnly(message) {
-  return isToolImageEcho(message) || isRuntimeMemoryMessage(message) || isSnapshotText(textOfContent(message.content ?? "").trim());
+  return inspectMessage(message).snapshotOnly || isModelSwitchNotice(message);
 }
 
 export function isBackgroundNotice(message) { return isBackgroundNoticeMessage(message); }
@@ -50,14 +53,24 @@ export function messageTextWithoutAttachments({ content }) {
 const imagePart = part => ["image_url", "input_image", "image"].includes(part?.type);
 
 function imageEcho(message, previous) {
+  if (!plainUser(message)) return false;
   if (isToolImageEcho(message)) return true;
   const { content } = message;
-  if (!plainUser(message) || !Array.isArray(content) || !content.length) return false;
+  if (!Array.isArray(content) || !content.length) return false;
   // 与附件收集一致，纯图片只有紧邻工具结果才作为回声，单独的用户图片仍是输入。
   if (previous?.role === "tool" && content.every(imagePart)) return true;
-  // 降采样或卸载后可能只保留原标记和占位文本。
-  return content.length > 1 && isToolImageEchoText(content[0]?.text)
-    && content.every(part => isImagePlaceholderText(part?.text));
+  // DSH 可能在标记和内联图片之间插入预览说明，或将图片全部换成占位。
+  const marker = content[0];
+  if (content.length < 2 || !["text", "input_text"].includes(marker?.type)
+    || marker.attachmentDigest || !isToolImageEchoText(marker.text)) return false;
+  const images = [];
+  for (const part of content.slice(1)) {
+    if (part?.attachmentDigest) return false;
+    if (imagePart(part)) images.push(part);
+    else if (!["text", "input_text"].includes(part?.type) || isToolImageEchoText(part.text)
+      || !isImagePlaceholderText(part.text)) return false;
+  }
+  return !images.length || isToolImageEcho({ ...message, content: [marker, ...images] });
 }
 
 function hasUserAttachment(content) {
@@ -71,31 +84,31 @@ function hasUserAttachment(content) {
 }
 
 export function inspectMessage(message, previous) {
-  if (isBackgroundNotice(message) || (message.role === "user" && !message.toolCalls?.length && !message.toolCallId
-    && ["ptc-mode", "memory-snapshot-retired"].includes(message.source?.kind))) {
-    return { kind: "turn_update", memory: false, reminder: message.source?.kind ?? "tool-jobs",
-      snapshotOnly: true, turnUpdate: true };
+  const core = { kind: isSystemRole(message.role) ? "system" : "core", memory: false, snapshotOnly: false, turnUpdate: false };
+  if (!plainUser(message)) return core;
+  if (imageEcho(message, previous))
+    return { kind: "tool_image_echo", memory: false, snapshotOnly: true, turnUpdate: true };
+  const reminder = classifyContextMessage(message);
+  if (reminder) {
+    const snapshot = ["memory", "snapshot", "environment", "compaction"].includes(reminder);
+    const clock = reminder === "clock";
+    return { kind: clock ? "clock_reminder" : snapshot ? "snapshot" : "turn_update",
+      memory: reminder === "memory", reminder,
+      snapshotOnly: clock || ["memory", "snapshot", "tool-jobs", "ptc-mode", "memory-snapshot-retired"].includes(reminder),
+      turnUpdate: reminder !== "environment" };
   }
-  const content = message.content;
-  const image = imageEcho(message, previous);
-  const memory = isRuntimeMemoryMessage(message);
-  if (image || memory) return { kind: image ? "tool_image_echo" : "snapshot", memory, snapshotOnly: true, turnUpdate: true };
-  const raw = textOfContent(content ?? "");
-  const text = raw.trim();
+  const raw = textOfContent(message.content ?? "");
   const single = isSingleUserText(message);
-  const reminder = single ? classifyReminder(raw) : undefined;
-  const snapshotOnly = isSnapshotText(text);
-  const mixed = Array.isArray(content) && content.length > 1;
-  const turnUpdate = Boolean(reminder) || (!mixed && snapshotOnly && !text.includes("</system-reminder>"));
-  const kind = isSystemRole(message.role) ? "system"
-    : message.role !== "user" ? "core"
-    : reminder === "time" || (single && isStandaloneClockText(raw)) ? "clock_reminder"
-    : reminder ? "turn_update"
-    : turnUpdate || (single && isClientSnapshotText(raw)) ? "snapshot" : "core";
-  return { kind, memory, reminder, snapshotOnly, turnUpdate };
+  const empty = message.content == null || (Array.isArray(message.content) && !message.content.length)
+    || (single && raw.length <= 512 && !raw.trim());
+  const placeholder = single && !message.source && !message.content?.[0]?.attachmentDigest
+    && isImagePlaceholderText(raw) && !isToolImageEchoText(raw);
+  if (empty || placeholder || (!message.source && single && /^MNEMON RUNTIME MEMORY SNAPSHOT\r?\nUSER\.md \(user profile\) …$/u.test(raw)))
+    return { kind: "snapshot", memory: false, snapshotOnly: true, turnUpdate: true };
+  return core;
 }
 
-export function isTurnUpdate(message) { return inspectMessage(message).turnUpdate; }
+export function isTurnUpdate(message) { return inspectMessage(message).turnUpdate || isModelSwitchNotice(message); }
 
 export function classifyMessage(message, previous) {
   if (isSystemRole(message.role)) return "system";
@@ -123,6 +136,7 @@ export function promptMessages(messages, native = true, { includeUpdates = false
     if (m.role !== "user" || m.toolCallId || m.toolCalls?.length) return true;
     const view = inspectMessage(m);
     if (["tool-jobs", "memory-snapshot-retired", "ptc-mode"].includes(view.reminder)) return false;
+    if (view.reminder === "compaction") return true;
     if (view.reminder === "instructions" || view.reminder === "skills-initial") return true;
     if (includeUpdates && (view.memory || view.reminder)) return true;
     return !native || view.kind === "core";
@@ -145,10 +159,13 @@ export function projectMessages(messages) {
 }
 
 function contextKindOf(message, view, raw) {
+  // 保留原始前缀、核心投影和提示词中的切换通知，但不能靠通知授权新问题。
+  if (isModelSwitchNotice(message)) return "runtime";
   if (view.kind === "tool_image_echo" || isToolImageEchoText(raw)) return "tool_image";
   if (view.memory || view.reminder === "memory-snapshot-retired") return "memory";
   if (view.reminder === "tool-jobs") return "background";
-  if (plainUser(message) && isCompactionSummaryHead(raw.slice(0, 400))) return "compaction";
+  if (view.reminder === "compaction") return "compaction";
+  if (view.reminder === "environment") return "environment";
   if (view.reminder === "skills" || view.reminder === "skills-initial") return "skills";
   if (view.reminder === "instructions") return "runtime";
   if (view.kind === "clock_reminder") return "time";
@@ -156,7 +173,6 @@ function contextKindOf(message, view, raw) {
   if (view.reminder === "mcp") return "mcp";
   // snapshotOnly 也用于旧版回填摘要，单凭时钟前缀不能抹去同一条消息中的用户正文。
   if (view.reminder === "runtime" || (view.kind === "snapshot" && view.snapshotOnly)) return "runtime";
-  if (isClientSnapshotText(raw)) return "environment";
   return null;
 }
 

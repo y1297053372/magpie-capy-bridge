@@ -115,9 +115,67 @@ export function messageUserInput(value) {
   return parseJsonObject(value);
 }
 
-// 流式片段和完整 tool-call 只交付 final 状态下的非空文本。
+// 只提取文本。交付方还需先解析完整参数，再核对 files 和结果。
 export function finalMessageText(input) {
   return input?.state === "final" && typeof input.text === "string" ? input.text : "";
+}
+
+// 关联只接受不冲突的非空编号。缺号的纯文字仍可解析，但不能用缺号结果确认附件。
+export function messageCallId(event) {
+  const ids = [event?.id, event?.toolCallId, event?.callId].filter(id => id !== undefined);
+  return ids.length && ids.every(id => typeof id === "string" && id.trim() && id === ids[0]) ? ids[0] : "";
+}
+
+const SUCCESS = /^(?:ok|success|succeeded|delivered|sent|done|completed)$/iu;
+const FAILURE = /^(?:failed|failure|error(?:-text|-json)?|refused|rejected|denied|cancelled|canceled|aborted)(?:$|[\s:])/iu;
+
+// 官方 ToolResult 用联合类型表示成功。json 允许任意 JSON 值，包括 null。
+function isSuccessResult({ type, value }) {
+  return (type === "text" && typeof value === "string")
+    || (type === "json" && value !== undefined)
+    || (type === "content" && Array.isArray(value));
+}
+
+// 不从任意非空输出推断成功。外层和嵌套结果有冲突时，显式失败优先。
+function resultState(value, depth = 0) {
+  if (depth > 6) return;
+  if (typeof value === "boolean") return value;
+  if (typeof value === "string") {
+    const text = value.trim();
+    if (text === "false" || FAILURE.test(text)) return false;
+    if (SUCCESS.test(text)) return true;
+    if (text.startsWith("{")) return resultState(parseJsonObject(text), depth + 1);
+    return;
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const flags = [value.success, value.ok, value.delivered];
+  const states = [value.status, value.state, value.type, value.kind].filter(s => typeof s === "string");
+  if (value.isError === true || value.error || flags.includes(false) || states.some(s => FAILURE.test(s.trim())))
+    return false;
+  let success = isSuccessResult(value) || value.isError === false || flags.includes(true) || states.some(s => SUCCESS.test(s.trim()));
+  for (const key of ["result", "output", "structured", "content", "value"]) {
+    const nested = value[key];
+    if (nested == null) continue;
+    // content 中任一项可报告失败，空列表或普通内容本身不提供交付证明。
+    if (Array.isArray(nested)) {
+      if (nested.some(item => resultState(item, depth + 1) === false)) return false;
+      continue;
+    }
+    const state = resultState(nested, depth + 1);
+    if (state === false) return false;
+    // 未知或畸形的联合类型不能仅凭 value 中的 "ok" 等字样变成成功。
+    if (state === true && key !== "content" && !(key === "value" && value.type !== undefined)) success = true;
+  }
+  if (success) return true;
+}
+
+export function messageUserResult(event) {
+  if (event?.type !== "tool-result" && event?.type !== "tool-error") return null;
+  const id = messageCallId(event);
+  if (!id || (event.name ?? event.toolName) !== "message_user"
+    || (event.toolName !== undefined && event.toolName !== "message_user")) return null;
+  const success = event.type === "tool-error" ? false : resultState(event);
+  return { id, success };
 }
 
 export function partialStringField(raw, key) {

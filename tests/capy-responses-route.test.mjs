@@ -182,6 +182,7 @@ for (const stream of [false, true]) {
           const frames = sseFrames(await reply.text());
           assert.equal(frames.filter(f => f.choices?.[0]?.finish_reason === "stop").length, 1);
           assert.equal(frames.some(f => f.error), false);
+          assert.equal(frames.map(f => f.choices?.[0]?.delta?.content).join(""), "ok");
         } else assert.equal((await reply.json()).choices[0].message.content, "ok");
       }
     }, true);
@@ -258,7 +259,8 @@ test("续聊对账：只改写首问并保留答复时拒绝续发，不产生�
     messages[0].content = "changed";
     messages.push({ role: "assistant", content: "ok" }, { role: "user", content: "next" });
     const result = await send();
-    assert.equal(result.status, 400);
+    assert.equal(result.status, 409);
+    assert.equal(result.headers.get("x-should-retry"), "false");
     assert.match((await result.json()).error.message, /改写/u);
   }, true);
   assert.equal(calls.filter(c => c.url.endsWith("/jams")).length, 1);
@@ -847,12 +849,22 @@ function removeToolRecoverySnapshots() {
   }
 }
 
-function assertToolFailure(reply, raw, responses, stream, status = 400, code = "invalid_request") {
+function assertToolFailure(reply, raw, responses, stream, status = 409, code = "invalid_request") {
   assert.equal(reply.status, stream ? 200 : status);
   assert.equal(reply.headers.has("retry-after"), false);
   const frames = stream ? sseFrames(raw) : [];
   const error = !stream ? JSON.parse(raw).error : responses ? frames.at(-1).response.error : frames.at(-1).error;
   assert.equal(error.code, code);
+  if (status === 409) {
+    assert.equal(reply.headers.get("x-should-retry"), "false");
+    assert.equal(error.status, 409);
+    assert.equal(error.retryable, false);
+    if (stream && responses) {
+      const event = frames.find(f => f.type === "error");
+      assert.equal(event.status, 409);
+      assert.equal(event.retryable, false);
+    }
+  }
   if (stream && responses) {
     assert.deepEqual(frames.filter(f => /^response\.(completed|failed|incomplete)$/.test(f.type)).map(f => f.type), ["response.failed"]);
     assert.deepEqual(frames.filter(f => f.type === "error").map(f => f.message), [error.message]);
@@ -899,7 +911,7 @@ for (const responses of [false, true]) {
         for (const marked of [false, true]) {
           const unknown = [user("<compacted-summary>fact</compacted-summary>"), user("follow")];
           const response = await send(loader, unknown, stream, marked);
-          assertToolFailure(response, await response.text(), responses, stream);
+          assertToolFailure(response, await response.text(), responses, stream, 400);
           assert.deepEqual(activity(), before);
         }
         for (const branch of branches) await expectAnswer(await send(loader, [...branch, answer, user("follow")]));
@@ -1209,6 +1221,7 @@ for (const responses of [false, true]) {
         const raw = await reply.text();
         assert.equal(reply.status, mode === "限流" ? 429 : 200);
         assert.doesNotMatch(raw, /private-output|sample\.txt/u);
+        assert.doesNotMatch(raw, /对话历史较长/u);
         if (success) assert.match(raw, /恢复后回答/u);
         if (mode === "工具信封") assert.doesNotMatch(raw, /never|function_call|tool_calls/u);
         if (stream) {
@@ -1312,14 +1325,15 @@ for (const responses of [false, true]) {
   }
 }
 
-test("过期引用回填仍返回流前 400，不发送工具结果", async () => {
+test("过期引用回填返回流前 409，不发送工具结果", async () => {
   const { fetchImpl, calls } = makeFetch();
   await withPlugin(fetchImpl, async loader => {
     const reply = await requestOutput(loader, true, true, {
       previous_response_id: "expired",
       input: [{ type: "function_call_output", call_id: "old", output: "private-output" }],
     });
-    assert.equal(reply.status, 400);
+    assert.equal(reply.status, 409);
+    assert.equal(reply.headers.get("x-should-retry"), "false");
     const { error } = await reply.json();
     assert.equal(error.code, "invalid_request");
     assert.match(error.message, /previous_response_id.*工具可能已执行.*避免重复操作/u);

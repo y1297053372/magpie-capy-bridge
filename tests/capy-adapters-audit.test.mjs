@@ -711,7 +711,7 @@ test("请求未响应取消时，manifest 超时仍切换下载页，负缓存�
   assert.equal(probe.cachedVersion(), "3.4.5");
 });
 
-test("版本缓存替换失败时只清除自己的临时文件，后续刷新仍可成功", async t => {
+test("版本缓存替换失败时只清除自己的临时文件，后续刷新仍可成功", { timeout: 1000 }, async t => {
   isolateVersion(t);
   const stateDir = tempDir(t);
   const saved = path.join(stateDir, "desktop-version.json");
@@ -719,20 +719,27 @@ test("版本缓存替换失败时只清除自己的临时文件，后续刷新�
   fs.writeFileSync(saved, before);
   const rename = fs.promises.rename;
   const interrupted = Promise.withResolvers();
-  const mock = t.mock.method(fs.promises, "rename", async (from, to) => {
+  const retried = Promise.withResolvers();
+  let attempts = 0;
+  t.mock.method(fs.promises, "rename", async (from, to) => {
     if (to !== saved) return rename(from, to);
-    interrupted.resolve();
-    throw Object.assign(new Error("destination busy"), { code: "EEXIST" });
+    if (++attempts === 1) {
+      interrupted.resolve();
+      throw Object.assign(new Error("destination busy"), { code: "EEXIST" });
+    }
+    // 等待实际替换结束。Windows 上轮询读取目标文件本身就能令替换失败。
+    const result = rename(from, to);
+    retried.resolve(result);
+    return result;
   });
   const probe = createDesktopVersionProbe({ stateDir, ttlMs: 0,
     fetchImpl: async () => new Response("version: 1.2.4") });
   await probe.currentVersion();
   await interrupted.promise;
-  mock.mock.restore();
   assert.equal(fs.readFileSync(saved, "utf8"), before);
   await probe.currentVersion();
-  for (let i = 0; i < 200 && fs.readFileSync(saved, "utf8") === before; i++)
-    await new Promise(resolve => setTimeout(resolve, 5));
+  await retried.promise;
+  assert.equal(attempts, 2);
   assert.equal(JSON.parse(fs.readFileSync(saved, "utf8")).version, "1.2.4");
   assert.deepEqual(fs.readdirSync(stateDir), ["desktop-version.json"]);
 });

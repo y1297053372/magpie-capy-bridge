@@ -1,12 +1,18 @@
 import { textOfContent } from "../domain/chat.mjs";
 import { CapyError, nativeToolLimitExceeded, unconfirmedToolResult } from "../domain/errors.mjs";
 import { toolImagesByCall } from "./attachments.mjs";
-import { isPassiveUser } from "./turn-projection.mjs";
+import { isUserPrompt } from "./turn-projection.mjs";
 import { forcedToolName, isBridgeableHandler, nativeToolCode, rewriteCapyTools } from "./tool-bridge.mjs";
 import { matchesSettledBatch, pendingBelongsTo, subscriptionFailureReason } from "./tool-recovery.mjs";
 import { sealToolCalls } from "./turn-finalize.mjs";
 
 const RESULT_PROGRESS = new Set(["delta", "final", "reasoning", "held_tool", "native_tool", "done", "failed", "error", "compact"]);
+
+function unwrittenResultError() {
+  return new CapyError("upstream_unavailable",
+    "工具结果暂未能送达 Capy 云端，云端可能已放弃等待。工具可能已执行，请检查文件或进程状态后再重试，避免盲目重复执行。",
+    { status: 409, retryable: false, hint: "" });
+}
 
 // 一次请求只持有一条订阅。锁、磁盘复核和线程提交仍由调用方负责。
 export function createToolBridgeLifecycle({
@@ -22,6 +28,7 @@ export function createToolBridgeLifecycle({
   let watching = [];
   let resultTimer;
   let expiredResults;
+  let wakeFollowUp;
   const closeOnAbort = () => {
     stopWatching();
     session?.close();
@@ -34,6 +41,8 @@ export function createToolBridgeLifecycle({
     for (const result of watching) result.listeners.delete(delivered);
     watching = [];
     expiredResults = undefined;
+    wakeFollowUp?.();
+    wakeFollowUp = undefined;
   }
 
   function delivered() {
@@ -47,6 +56,7 @@ export function createToolBridgeLifecycle({
       (result.listeners ??= new Set()).add(delivered);
     // 让超时与真实事件按同一队列的顺序消费。客户端暂停在心跳上时，先到的进展仍优先。
     resultTimer = setTimeout(() => {
+      if (wakeFollowUp) return stopWatching();
       stopWatching();
       // 保留同一批结果的引用，出队前仍可能有 GET 完成写回。
       expiredResults = unwritten;
@@ -61,9 +71,7 @@ export function createToolBridgeLifecycle({
       const stillUnwritten = expiredResults.some(result => !result.delivered);
       stopWatching();
       if (!stillUnwritten) return;
-      return new CapyError("upstream_unavailable",
-        "工具结果暂未能送达 Capy 云端，云端可能已放弃等待。工具可能已执行，请检查文件或进程状态后再重试，避免盲目重复执行。",
-        { hint: "" });
+      return unwrittenResultError();
     }
     if (RESULT_PROGRESS.has(type)) stopWatching();
   }
@@ -74,6 +82,17 @@ export function createToolBridgeLifecycle({
     run.signal?.addEventListener("abort", closeOnAbort, { once: true });
     if (run.signal?.aborted)
       throw new DOMException("Aborted", "AbortError");
+  }
+
+  // 等待工具写回期间原运行可能已经结束。旧正文和 done 不能充当尚未发送的追问的答复。
+  // closeSession 会把仍挂起的并行调用移回原桥，下一条订阅可以继续交付。
+  function closeCompletedSession() {
+    if (!session || hub.sessionOf(jamId) !== session) throw unconfirmedToolResult();
+    if (!session.queue.closed || session.queue.items?.at(-1)?.type !== "done") return false;
+    detachAbort();
+    hub.closeSession(jamId, session);
+    session = null;
+    return true;
   }
 
   async function settleToolReturn({
@@ -100,7 +119,8 @@ export function createToolBridgeLifecycle({
     }
 
     if (delivery?.offer?.proof && !delivery.offer.beginSettlement(matchedToolResults.length)) throw unconfirmedToolResult();
-    const { settled, unwritten } = settleMatchedResults(hub, jamId, requestNo, matchedToolResults, deltaMessages, delivery);
+    const { settled, unwritten, followUp } = settleMatchedResults(hub, jamId, requestNo, matchedToolResults,
+      deltaMessages, delivery, returnBatch.followUp);
     preservePending = false;
     const offered = incremental && delivery?.offer?.proof && !deliveredCallIds.size ? delivery.offer.ids : deliveredCallIds;
     batchSettled = Boolean(nativeBridgeEvents && ((declaredScope && !incremental) || delivery?.offer?.proof) && !returnBatch.userTail
@@ -116,6 +136,14 @@ export function createToolBridgeLifecycle({
       }
     }
     watchUnwritten(unwritten, unwrittenResultGraceMs);
+    if (returnBatch.userTail && followUp) {
+      // 追问本身也能触发正文，不能用它的进展代替原批写回。沿用同一个宽限期和取消清理。
+      if (watching.length && !run.signal?.aborted) await new Promise(resolve => { wakeFollowUp = resolve; });
+      run.signal?.throwIfAborted();
+      if (unwritten.some(result => !result.delivered)) throw unwrittenResultError();
+      if (hub.sessionOf(jamId) !== session) throw unconfirmedToolResult();
+      return followUp;
+    }
   }
 
   function* emitHeldCalls(calls, nativeTools) {
@@ -130,12 +158,20 @@ export function createToolBridgeLifecycle({
     finalizeThread(true, false, sealedCalls);
     const context = hub.contextOf(jamId);
     if (context) context.offeredCallIds = new Set(sealedCalls.map(call => call.id));
-    for (const call of sealedCalls) {
-      const pending = context?.pending.get(call.id);
+    const items = sealedCalls.map(call => context?.pending.get(call.id));
+    for (const pending of items) {
       if (pending) {
         pending.offered = true;
         pending.clientState = "offered";
       }
+    }
+    const entry = context?.recoveryOffer?.entry;
+    if (context?.delivery && entry && hub.invocations?.recordDelivery?.(entry, items) === false) {
+      context.offeredCallIds.clear();
+      for (const pending of items) if (pending) pending.offered = false;
+      throw unconfirmedToolResult("未能保存交付证明，已停止发送本批工具。");
+    }
+    for (const pending of items) {
       hub.delivery?.("offered", { request: requestNo, call: pending?.deliveryId });
     }
     heldToolEmitted = true;
@@ -175,7 +211,7 @@ export function createToolBridgeLifecycle({
   }
 
   return {
-    openSession, settleToolReturn, observeProgress, stopWatching, emitHeldCalls, interruptThread, detachAbort, finishBridge,
+    openSession, closeCompletedSession, settleToolReturn, observeProgress, stopWatching, emitHeldCalls, interruptThread, detachAbort, finishBridge,
     get queue() { return session?.queue; },
     get context() { return hub?.contextOf?.(jamId); },
     push(event) { session?.push(event); },
@@ -186,36 +222,39 @@ export function createToolBridgeLifecycle({
   };
 }
 
-export function settleMatchedResults(hub, jamId, requestNo, matchedToolResults, deltaMessages, delivery) {
-  const newUserText = deltaMessages
-    .filter((message, index) => message.role === "user" && !isPassiveUser(message, index, deltaMessages))
-    .map((message) => textOfContent(message.content).trim())
-    .filter(Boolean)
-    .join("\n\n");
+// 只选择本批最后一项之后的真实输入。分类和附件选取都使用原始下标及其前一条消息。
+export function toolFollowUp(results, messages) {
+  const last = messages.lastIndexOf(results.at(-1));
+  if (last < 0) return;
+  const indexes = new Set();
+  for (let i = last + 1; i < messages.length; i++) {
+    if (isUserPrompt(messages[i], i, messages)) indexes.add(i);
+  }
+  if (indexes.size) return { indexes, messages: Array.from(indexes, i => messages[i]) };
+}
+
+export function settleMatchedResults(hub, jamId, requestNo, matchedToolResults, deltaMessages, delivery,
+  followUp = toolFollowUp(matchedToolResults, deltaMessages)) {
   const pendingImages = toolImagesByCall(deltaMessages);
   const settled = new Set();
   const unwritten = [];
-  matchedToolResults.forEach((message, index) => {
-    const content = textOfContent(message.content);
-    const suffix = index === matchedToolResults.length - 1 && newUserText
-      ? `\n\nThe user added a message meanwhile:\n${newUserText}`
-      : "";
+  for (const message of matchedToolResults) {
     const pending = hub.findByCallId?.(message.toolCallId);
     hub.delivery?.("matched", { request: requestNo, call: pending?.deliveryId });
     // 前一项的同步响应也可能触发下一项取消。每次写回都核实同一个活对象。
     if (!pending || pending.settled || hub.contextOf(jamId)?.pending.get(message.toolCallId) !== pending
       || hub.findByCallId(message.toolCallId) !== pending || !pendingBelongsTo(pending, hub.contextOf(jamId), delivery)) throw unconfirmedToolResult();
-    const images = pending?.image ? pendingImages.get(message.toolCallId) ?? [] : [];
+    const images = pending.image || pending.mediaProbe ? pendingImages.get(message.toolCallId) ?? [] : [];
     const accepted = hub.settle(jamId, message.toolCallId, {
-      content: `${content}${suffix}`,
+      content: textOfContent(message.content),
       isError: message.isError === true,
       ...images.length > 0 ? { images } : {},
     });
     if (!accepted) throw unconfirmedToolResult();
     if (pending?.completion?.delivered === false) unwritten.push(pending.completion);
     settled.add(message.toolCallId);
-  });
-  return { settled, unwritten };
+  }
+  return { settled, unwritten, ...followUp ? { followUp } : {} };
 }
 
 export const NATIVE_TOOL_LIMIT = 5;

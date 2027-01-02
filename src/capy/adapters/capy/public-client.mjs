@@ -98,8 +98,10 @@ export class CapyPublicClient {
     const body = await publicJson(this.fetchImpl, `${CAPY_PUBLIC}/models`, { method: "GET", headers: publicHeaders(apiKey), ...signal ? { signal } : {} }, 20000);
     const record = body;
     const fallback = modelDefault(record.default);
+    const items = rawModels(record.items);
     return {
-      items: rawModels(record.items),
+      items,
+      ...items.length !== record.items?.length ? { partial: true } : {},
       ...fallback ? { default: fallback } : {}
     };
   }

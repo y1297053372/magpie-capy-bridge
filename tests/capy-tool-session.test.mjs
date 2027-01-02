@@ -8,7 +8,7 @@ import {
 import { ChatUseCase } from "../src/capy/application/chat.mjs";
 import { BRIDGEABLE } from "../src/capy/application/tool-mapping.mjs";
 import { hashDigests } from "../src/capy/application/conversation.mjs";
-import { CapyError } from "../src/capy/domain/errors.mjs";
+import { CapyError, unconfirmedToolResult } from "../src/capy/domain/errors.mjs";
 
 const result = toolCallId => ({ role: "tool", toolCallId, content: "result-" + toolCallId });
 const pending = callId => ({ callId, deliveryId: "delivery-" + callId });
@@ -149,7 +149,7 @@ test("无活动桥且未配置 hub 时可读取空上下文，收尾仍解除设
 test("已打开或已结束的生命周期拒绝再次打开订阅", () => {
   const f = fixture({ continuation: false });
   f.open();
-  const rejected = { kind: "invalid_request", status: 400, message: /工具可能已执行/u };
+  const rejected = { kind: "invalid_request", status: 409, retryable: false, message: /工具可能已执行/u };
   assert.throws(f.open, rejected);
   assert.equal(f.hub.current, f.session);
   f.bridge.detachAbort();
@@ -228,7 +228,7 @@ test("订阅前和等待中取消都不结算，也不记订阅故障", async ()
   assert.equal(getEventListeners(f.run.signal, "abort").length, 0);
 });
 
-test("同一订阅确认并复核后只结算一次，合成图片按编号匹配，追加消息只进末项", async () => {
+test("同一订阅确认并复核后只结算一次，合成图片按编号匹配，追问按原下标独立返回", async () => {
   const f = fixture();
   const ack = Promise.withResolvers();
   f.session.waitSubscribed = () => ack.promise;
@@ -239,22 +239,55 @@ test("同一订阅确认并复核后只结算一次，合成图片按编号匹�
   f.batch.returnBatch.userTail = true;
   f.open();
   const waiting = f.settle();
-  await assert.rejects(f.settle(), { status: 400 });
+  await assert.rejects(f.settle(), unconfirmedToolResult());
   assert.deepEqual(f.trace, []);
   assert.equal(f.bridge.preservePending, true);
   ack.resolve(true);
-  await waiting;
-  await assert.rejects(f.settle(), { status: 400 });
+  const followUp = await waiting;
+  assert.deepEqual([...followUp.indexes], [4, 6]);
+  assert.deepEqual(followUp.messages, [user("  one "), user(" two")]);
+  await assert.rejects(f.settle(), unconfirmedToolResult());
   assert.deepEqual(f.trace, [
     "recheck",
     ["matched", { request: 7, call: "delivery-a" }],
     ["settle", "a", { content: "result-a", isError: false, images: [{ mediaType: "image/png", data: "AA==" }] }],
     ["matched", { request: 7, call: "delivery-b" }],
-    ["settle", "b", { content: "result-b\n\nThe user added a message meanwhile:\none\n\ntwo", isError: true }],
+    ["settle", "b", { content: "result-b", isError: true }],
   ]);
   assert.equal(f.bridge.preservePending, false);
   assert.equal(f.bridge.batchSettled, false);
 });
+
+for (const outcome of ["写回", "超时", "取消"]) {
+  test("工具结果缓冲时追问等待实际写回，宽限期内" + outcome, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const f = fixture();
+    const completion = { delivered: false };
+    f.context.pending.get("a").completion = completion;
+    f.batch.returnBatch.userTail = true;
+    f.batch.deltaMessages = [...f.batch.returnBatch.results, user("next")];
+    f.batch.unwrittenResultGraceMs = 50;
+    f.open();
+    const waiting = f.settle();
+    await new Promise(setImmediate);
+    assert.equal(completion.listeners.size, 1);
+    if (outcome === "写回") {
+      completion.delivered = true;
+      for (const callback of completion.listeners) callback();
+      assert.deepEqual((await waiting).messages, [user("next")]);
+    } else if (outcome === "超时") {
+      t.mock.timers.tick(50);
+      await assert.rejects(waiting, { status: 409, retryable: false });
+    } else {
+      f.abort.abort();
+      await assert.rejects(waiting, { name: "AbortError" });
+    }
+    assert.equal(completion.listeners.size, 0);
+    assert.equal(f.trace.filter(item => item[0] === "settle").length, 2);
+    f.bridge.detachAbort();
+    f.bridge.finishBridge();
+  });
+}
 
 test("漏回已交付的一项仅失败处理该项，后到的并行调用留在待办", async () => {
   const f = fixture();
@@ -275,8 +308,8 @@ test("中途 settle 返回 false 拒绝继续，不清理其余待办或重交�
   const settle = f.hub.settle.bind(f.hub);
   f.hub.settle = (id, call, value) => call !== "b" && settle(id, call, value);
   f.open();
-  await assert.rejects(f.settle(), { status: 400, message: /工具可能已执行/u });
-  await assert.rejects(f.settle(), { status: 400 });
+  await assert.rejects(f.settle(), { status: 409, retryable: false, message: /工具可能已执行/u });
+  await assert.rejects(f.settle(), { status: 409, retryable: false, message: /工具可能已执行.*检查文件或进程状态/u });
   f.bridge.finishBridge();
   assert.equal(f.bridge.preservePending, true);
   assert.equal(f.bridge.batchSettled, false);

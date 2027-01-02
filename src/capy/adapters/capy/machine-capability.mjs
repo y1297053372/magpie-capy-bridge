@@ -11,6 +11,19 @@ const FILE_HANDLERS = [
 ];
 const UNIMPLEMENTED_HANDLERS = ["bash_output", "volume_landed", "volume_probe"];
 const FULL_ONLY_HANDLERS = ["bash"];
+const DELIVERY_HANDLERS = new Set(["files_stage", "files_upload"]);
+
+export function isFileDeliveryHandler(handler) {
+  return DELIVERY_HANDLERS.has(handler);
+}
+
+export function fileDeliveryRefusal(hasPresent = false) {
+  const next = hasPresent
+    ? "请先用当前客户端声明的 present 交付文件，成功后用不带 files 的 message_user 发送最终文字。"
+    : "如有当前客户端已声明且允许使用的文件交付工具，请通过该工具交付。无法交付时请用文字如实说明。";
+  return `当前设备不支持原生附件上传。不要重复尝试原生文件上传。${next}`;
+}
+
 export function machineCapabilityOf(env, onWarn) {
   const raw = String(env[MACHINE_TOOLS_ENV] ?? "").trim().toLowerCase();
   if (!raw)
@@ -31,6 +44,8 @@ export function refusalFor(handler, capability) {
   const name = String(handler ?? "").trim();
   if (!name)
     return unavailableMessage("unknown");
+  if (isFileDeliveryHandler(name))
+    return fileDeliveryRefusal();
   if (UNIMPLEMENTED_HANDLERS.includes(name))
     return unavailableMessage(name);
   if (capability === "off") {

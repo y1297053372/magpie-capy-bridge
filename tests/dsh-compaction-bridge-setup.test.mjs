@@ -14,8 +14,9 @@ import { CompactionBridge, startCompactionBridgeServer } from "../src/capy/appli
 import {
   ConversationRegistry, hashDigests, hashMessages, messageDigestsOf, replyDigest, sentHistoryOf,
 } from "../src/capy/application/conversation.mjs";
+import { historyProjectionOf, withToolChoice } from "../src/capy/application/history-digest.mjs";
 import { ToolBridgeHub } from "../src/capy/application/tool-bridge.mjs";
-import { sanitizeMessageUserMessages } from "../src/capy/application/tool-sniff.mjs";
+import { HISTORY_TRUNCATION_PREFIX, sanitizeMessageUserMessages } from "../src/capy/application/tool-sniff.mjs";
 import { PromptToolBridge } from "../src/capy/application/tools.mjs";
 import { isTurnUpdate } from "../src/capy/application/turn-history.mjs";
 import { parseChatRequest } from "../src/capy/protocol/openai.mjs";
@@ -170,6 +171,24 @@ test("保留 MCP 托管块、用户条目、BOM、CRLF、块后新增项及无�
     assert.equal(fs.readFileSync(patch, "utf8"), other.trimEnd());
   }));
 
+test("裁剪提示仅从 assistant 开头移除一次，压缩桥与网关的历史和答复摘要一致", () =>
+  isolated(({ load }) => {
+    const plugin = load();
+    const prefix = HISTORY_TRUNCATION_PREFIX;
+    const call = { id: "card", name: "read", arguments: "{}" };
+    const original = [
+      user(prefix + "用户原文"), assistant("正文" + prefix), assistant(prefix + "回答"),
+      assistant(blocks(prefix + "回答")), assistant([...blocks(prefix), ...blocks("回答")]),
+      { ...assistant(prefix.trimEnd()), toolCalls: [call] }, { role: "tool", toolCallId: call.id, content: prefix },
+      assistant(prefix + prefix + "回答"), assistant([...blocks("正文"), ...blocks(prefix)]),
+    ];
+    const expected = [original[0], original[1], assistant("回答"), assistant(blocks("回答")), assistant(blocks("回答")),
+      { ...assistant(""), toolCalls: [call] }, original[6], assistant(prefix + "回答"), original[8]];
+    assert.deepEqual(sanitizeMessageUserMessages(original), expected);
+    assert.deepEqual(plugin.messageDigestsOf(original), messageDigestsOf(expected));
+    assert.deepEqual(original.map(plugin.replyDigest), expected.map(replyDigest));
+  }));
+
 test("每条非系统前缀、末轮回复、工具及 message_user 清洗与生产网关逐字符一致", () =>
   isolated(({ load }) => {
     const plugin = load();
@@ -203,6 +222,44 @@ test("每条非系统前缀、末轮回复、工具及 message_user 清洗与生
       tool_calls: [{ id: "a", function: { name: "read", arguments: '{"n":1}' } }] },
       { role: "tool", tool_call_id: "a", content: "line1\nline2" }] }).messages;
     assert.deepEqual(plugin.messageDigestsOf(plugin.projectMessages(native)), messageDigestsOf(wire));
+  }));
+
+test("生成的 CJS 与生产逐前缀核对核心、上下文、媒体、目录及工具选择", () =>
+  isolated(({ load }) => {
+    const plugin = load();
+    const image = { type: "image_url", url: "data:image/png;base64,QQ==" };
+    const compact = { ...user(blocks("checkpoint")), source: { kind: "compact-checkpoint", compactionId: "local" } };
+    const wire = plugin.projectMessages([compact]);
+    assert.equal(wire[0].source, undefined);
+    assert.equal(compact.source.compactionId, "local");
+    assert.deepEqual(plugin.messageDigestsOf(wire), messageDigestsOf([user(blocks("checkpoint"))]));
+    const messages = [
+      system, { ...user("环境"), source: { kind: "runtime-context", version: 2, replaces: true } },
+      user("<system-reminder>Time sampled while preparing turn 1, step 2"),
+      user("<system-reminder>Time sampled while preparing turn 1, step 2\n实际问题"),
+      user(["<compacted-summary>", "摘要", "</compacted-summary>"].flatMap(blocks)),
+      user("[Compaction Summary] previous work"), user("<summary>未闭合"),
+      { ...user("记忆"), source: { kind: "memory-snapshot", version: "v2" } },
+      user([{ type: "input_file", name: "notes", file_data: "data:text/plain;base64,QQ==" }]),
+      developer, { ...assistant(""), toolCalls: [{ id: "r", name: "read", arguments: "{}" }] },
+      { role: "tool", toolCallId: "r", content: "result", isError: false },
+      user([...blocks("[From the result of read (tool call r):]"), image]),
+      user([...blocks("Attached image(s) from tool result:"),
+        ...blocks("Image img; request preview 32x32px. normalized copy at F:/project/demo.png"), image]),
+      { role: "tool", toolCallId: "w", isError: true, error: { code: "TOOL_NOT_STARTED" }, content: "failed" },
+      user([{ type: "text", text: "文档", attachmentDigest: "stable" }]),
+      assistant("完成"), user("继续"),
+    ];
+    const root = "F:/project/demo";
+    for (let end = 1; end <= messages.length; end++) {
+      const prefix = messages.slice(0, end);
+      const expected = withToolChoice(messageDigestsOf(prefix), "required");
+      const actual = plugin.withToolChoice(plugin.messageDigestsOf(prefix), "required");
+      assert.deepEqual(actual, expected);
+      assert.equal(actual.toolChoiceHash, expected.toolChoiceHash);
+      assert.deepEqual(plugin.historyProjectionOf(prefix, actual), historyProjectionOf(prefix, expected));
+      assert.deepEqual(plugin.sentHistoryOf(prefix, actual, root), sentHistoryOf(prefix, expected, root));
+    }
   }));
 
 test("非系统摘要只接受整段，检查点的原始边界不能吞掉快照或追加过的消息", () => {
@@ -849,7 +906,7 @@ for (const trigger of ["manual", "pressure"]) {
         for (const text of ["checkpoint", "retained question", "Q_AFTER_REFRESH", ...updates.map(item => item.content)])
           assert.equal(prompt.split(text).length, 2);
         assert.equal(bridge.commitCompaction(ticket), false);
-        assert.equal((await request(short)).status, 400);
+        assert.equal((await request(short)).status, 409);
         assert.equal(trace.created.length, 3);
         assert.equal(trace.sent.length, sends);
         const follow = await request([...short, assistant("ok"), user("NEXT_QUESTION")]);
@@ -883,7 +940,7 @@ async function longThread(client) {
   assert.equal(client.trace.created.length, 1);
   const entry = client.registry.getResponse("old-2");
   assert.equal(entry.replyHash, replyDigest(all.at(-1)));
-  assert.deepEqual(entry.sentHistory, sentHistoryOf(all.slice(0, -1), messageDigestsOf(all.slice(0, -1))));
+  assert.deepEqual(entry.sentHistory, sentHistoryOf(all.slice(0, -1), messageDigestsOf(all.slice(0, -1)), ""));
   return entry;
 }
 

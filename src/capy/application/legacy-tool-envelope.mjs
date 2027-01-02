@@ -39,7 +39,7 @@ export function resolveToolTrackStrategy({ options, request, run = {} }) {
   const bridgeClientRoot = typeof run.clientWorkDir === "string" ? run.clientWorkDir.trim() : "";
   // 工作目录与本轮约束不属于工具表，不能影响复用时的 toolHash。
   const cwdNote = bridgeClientRoot
-    ? `工作目录说明：本会话的命令和文件相对路径实际以 ${bridgeClientRoot} 为根（客户端工作目录）；Capy 环境说明里若出现临时 worktree 根目录，桥接执行时已重定向到该目录。`
+    ? `工作目录说明：本会话的命令和文件相对路径实际以 ${bridgeClientRoot} 为根（客户端工作目录）；Capy 环境说明里若出现临时 worktree 根目录，桥接执行时已重定向到该目录。除非用户明确指定其他路径，新建的脚本、中间产物和输出文件请优先放在当前工作目录内，不要写到 ~/.capy/work。`
     : "";
   // 工具表按线程及 toolHash 管理。本轮约束随每条新消息发送，不写入工具结果。
   const turnInstruction = [toolChoiceHint, responseDirective, cwdNote].filter(Boolean).join("\n");

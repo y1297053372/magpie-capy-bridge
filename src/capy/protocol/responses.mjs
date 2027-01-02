@@ -445,13 +445,12 @@ export function encodeResponsesStream(events, meta, usage, onCancel) {
         if (closed)
           return;
         sendCreated();
-        const openAi = toOpenAiError(error);
-        const code = openAi.error.code;
-        const message = openAi.error.message;
-        push("error", { type: "error", code, message, param: null });
+        const { code, message, status, retryable } = toOpenAiError(error).error;
+        const failure = { code, message, status, ...(retryable === false ? { retryable } : {}) };
+        push("error", { type: "error", ...failure, param: null });
         push("response.failed", {
           type: "response.failed",
-          response: responseBody(meta, "failed", [], undefined, { code, message }),
+          response: responseBody(meta, "failed", [], undefined, failure),
         });
         closed = true;
         controller.close();
@@ -578,6 +577,7 @@ export function encodeResponsesStream(events, meta, usage, onCancel) {
     status: 200,
     headers: {
       "content-type": "text/event-stream; charset=utf-8",
+      "x-should-retry": "false",
       "cache-control": "no-cache, no-transform",
       "x-accel-buffering": "no",
       connection: "keep-alive",

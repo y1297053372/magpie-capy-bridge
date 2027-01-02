@@ -6,9 +6,10 @@ import {
   generationUsage,
   jwtExpMs,
   mapProviderError,
+  messageCallId,
   messageUserInput,
+  messageUserResult,
   parseRealtimeFrame,
-  partialStringFields,
   realtimeCompaction,
   usageFromRecord,
 } from "./realtime-events.mjs";
@@ -21,6 +22,131 @@ const SETTLE_MS = 1500;
 const AUTH_RENEW_FALLBACK_MS = 45000;
 const UNAVAILABLE_BACKOFF_MS = 8000;
 const MAX_UNAVAILABLE_BACKOFF_MS = 5 * 60_000;
+
+// 每条订阅单独持有参数和候选。只有交给 emit 的文字才参与空答复、压缩与回合快照。
+function messageDelivery(emit, logger) {
+  const inputs = new Map();
+  const pending = new Map();
+  const resolved = new Set();
+  let emittedText = "";
+  let segmentStart = 0;
+  let finalMessageSeen = false;
+
+  function observe(action, reason, candidate, resultType) {
+    try {
+      logger?.event?.("message_user_delivery", {
+        action, reason, fileCount: candidate.fileCount, textLength: candidate.text.length,
+        ...resultType ? { resultType } : {},
+      });
+    } catch {} // 观测失败不影响交付。
+  }
+  function discard(reason) {
+    for (const [id, candidate] of pending) {
+      if (id) resolved.add(id);
+      observe("discard", reason, candidate);
+    }
+    pending.clear();
+    inputs.clear();
+  }
+  function emitDelta(text) {
+    if (!text || finalMessageSeen) return;
+    emittedText += text;
+    emit(text);
+  }
+  function commit(candidate, reason, resultType) {
+    // 同一段普通正文已流出时只补后缀。工具之前的进度不属于新答复的前缀。
+    let segment = candidate.text.startsWith(emittedText) ? emittedText : emittedText.slice(segmentStart);
+    // 确认成功后，调用前独立的进度不应挡住正文。调用后流出的答复仍只补后缀。
+    if (reason === "confirmed" && !candidate.text.startsWith(segment))
+      segment = emittedText.slice(Math.max(segmentStart, candidate.start));
+    if (finalMessageSeen || (segment.trim() && !candidate.text.startsWith(segment))) {
+      observe("discard", "alternative_text", candidate, resultType);
+      return;
+    }
+    emitDelta(candidate.text.startsWith(segment) ? candidate.text.slice(segment.length) : candidate.text);
+    finalMessageSeen = true;
+    observe(reason === "unconfirmed_text" ? "fallback" : "commit", reason, candidate, resultType);
+    discard("superseded");
+  }
+  function accept(id, input) {
+    if (finalMessageSeen) return;
+    const text = finalMessageText(input);
+    const prior = pending.get(id);
+    if (!text.trim() || (input.files !== undefined && !Array.isArray(input.files))) {
+      // 完整调用撤销了流式候选，例如最终状态变为 working。
+      if (input && prior) {
+        pending.delete(id);
+        observe("discard", "invalidated", prior);
+      }
+      return;
+    }
+    const candidate = { text, fileCount: input.files?.length ?? 0, start: prior?.start ?? emittedText.length };
+    if (candidate.fileCount) {
+      if (resolved.has(id)) return;
+      if (!prior) observe("pending", "files", candidate);
+      pending.set(id, candidate);
+    } else if (!prior) {
+      // 已见 files 的调用不能被省略 files 的回声降级为快速路径。
+      commit(candidate, "text_only");
+    }
+  }
+  return {
+    get hasText() { return Boolean(emittedText.trim()); },
+    get final() { return finalMessageSeen; },
+    get awaiting() { return pending.size > 0; },
+    emitDelta,
+    discard,
+    boundary(reason) {
+      discard(reason);
+      segmentStart = emittedText.length;
+      finalMessageSeen = false;
+    },
+    input(event) {
+      const id = messageCallId(event);
+      if (event.name !== "message_user" && !(event.name === undefined && inputs.has(id))) return false;
+      if (event.type === "tool-input-start") {
+        inputs.set(id, "");
+      } else if (event.type === "tool-input-delta") {
+        if (typeof event.text !== "string" || finalMessageSeen) return true;
+        const raw = (inputs.get(id) ?? "") + event.text;
+        inputs.set(id, raw);
+        // text 后仍可追加 files，必须等整个 JSON 对象闭合。
+        if (event.text.trimEnd().endsWith("}")) accept(id, messageUserInput(raw));
+      } else {
+        inputs.delete(id);
+        accept(id, messageUserInput(event.input));
+      }
+      return true;
+    },
+    result(event) {
+      const result = messageUserResult(event);
+      if (!result || resolved.has(result.id)) return;
+      const { id, success } = result;
+      const candidate = pending.get(id);
+      if (!candidate && !inputs.has(id)) return;
+      if (success === undefined || (!candidate && success)) return;
+      resolved.add(id);
+      pending.delete(id);
+      inputs.delete(id);
+      if (success) commit(candidate, "confirmed", event.type);
+      else if (candidate) {
+        // 失败调用前的进度不遮挡改答，调用后已流出的文字仍参与后缀核对。
+        segmentStart = Math.max(segmentStart, candidate.start);
+        observe("discard", "failed", candidate, event.type);
+      }
+    },
+    finish(hasTool) {
+      // 仅保留孤立候选的文字，不能据此确认附件送达。
+      if (pending.size === 1 && !this.hasText && !hasTool) {
+        const [candidate] = pending.values();
+        pending.clear();
+        commit(candidate, "unconfirmed_text");
+      } else {
+        discard(hasTool ? "alternative_tool" : this.hasText ? "alternative_text" : "ambiguous");
+      }
+    },
+  };
+}
 
 export class RealtimeUnavailableError extends Error {
   constructor(message, options = {}) {
@@ -41,6 +167,7 @@ export class RealtimeClient {
   unavailableUntil = 0;
   consecutiveFailures = 0;
   constructor(options = {}) {
+    this.logger = options.logger;
     this.WebSocketImpl = options.WebSocketImpl ?? globalThis.WebSocket;
     this.url = options.url ?? CAPY_REALTIME;
     this.connectTimeoutMs = Math.max(100, options.connectTimeoutMs ?? CONNECT_TIMEOUT_MS);
@@ -87,11 +214,8 @@ export class RealtimeClient {
     let closed = false;
     let opened = false;
     let subscribed = false;
-    let emittedText = "";
-    let finalMessageSeen = false;
     let nativeToolPending = false;
     let emptyRunPending = false;
-    const messageInputs = new Map();
     let settled = false;
     let generation = generationUsage();
     let lastToken = token;
@@ -108,6 +232,7 @@ export class RealtimeClient {
     };
 
     const cleanup = () => {
+      delivery.discard("closed");
       for (const [type, listener] of listeners)
         ws.removeEventListener?.(type, listener);
       listeners.clear();
@@ -213,15 +338,14 @@ export class RealtimeClient {
       }
     };
     const finishRun = () => {
+      if (delivery.awaiting) delivery.finish(nativeToolPending || options.hasPendingTool?.());
       // 查事件期间继续收帧。settle 计时器和 run-end 可能先后报告同一次空结束。
-      if (options.holdEmptyRunEnd && !emittedText.trim()) {
+      if (options.holdEmptyRunEnd && !delivery.hasText) {
         settled = false;
         nativeToolPending = false;
+        delivery.boundary("empty_run");
         if (emptyRunPending) return;
         emptyRunPending = true;
-        emittedText = "";
-        finalMessageSeen = false;
-        messageInputs.clear();
         push({ type: "empty_run_end" });
         return;
       }
@@ -291,35 +415,12 @@ export class RealtimeClient {
       this.unavailableUntil = 0;
       this.consecutiveFailures = 0;
     };
-    const emitDelta = (text) => {
-      if (!text || finalMessageSeen)
-        return;
-      emittedText += text;
+    const delivery = messageDelivery(text => {
       markHealthy();
       push({ type: "delta", text });
-    };
-    const emitFinalText = (text) => {
-      if (!text || finalMessageSeen)
-        return;
-      if (emittedText && text === emittedText)
-        return;
-      if (emittedText && text.startsWith(emittedText)) {
-        const suffix = text.slice(emittedText.length);
-        if (!suffix)
-          return;
-        emittedText = text;
-        markHealthy();
-        push({ type: "delta", text: suffix });
-        return;
-      }
-      if (emittedText)
-        return;
-      emittedText = text;
-      markHealthy();
-      push({ type: "delta", text });
-    };
+    }, options.logger ?? this.logger);
     const emitReasoning = (text) => {
-      if (!text || finalMessageSeen)
+      if (!text || delivery.final)
         return;
       markHealthy();
       push({ type: "reasoning", text });
@@ -328,14 +429,25 @@ export class RealtimeClient {
       if (!delta || typeof delta !== "object" || Array.isArray(delta))
         return;
       const type = typeof delta.type === "string" ? delta.type : "";
-      if (type === "llm-event") {
-        const event = delta.event;
+      if (type === "llm-event" || type === "tool-result" || type === "tool-error") {
+        const event = type === "llm-event" ? delta.event : delta;
         if (!event || typeof event !== "object" || Array.isArray(event))
           return;
+        // 迟到、重复或无关的结果不能取消已排定的结算。
+        if (event.type === "tool-result" || event.type === "tool-error") {
+          const awaiting = delivery.awaiting;
+          delivery.result(event);
+          if (awaiting && settleTimer !== null && delivery.final && !nativeToolPending) {
+            clearSettle();
+            settled = true;
+            scheduleSettle();
+          }
+          return;
+        }
         settled = false;
         clearSettle();
         if (event.type === "start") {
-          messageInputs.clear();
+          delivery.discard("generation");
           generation = generationUsage();
           return;
         }
@@ -348,45 +460,22 @@ export class RealtimeClient {
           return;
         }
         if (event.type === "text-delta" && typeof event.text === "string" && event.text) {
-          emitDelta(event.text);
+          delivery.emitDelta(event.text);
           return;
         }
         if (event.type === "reasoning-delta" && typeof event.text === "string" && event.text) {
           emitReasoning(event.text);
           return;
         }
-        if (event.type === "tool-input-start") {
-          if (event.name === "message_user") {
-            messageInputs.set(String(event.id ?? ""), "");
-            return;
-          }
-          if (typeof event.name === "string" && event.name)
-            nativeToolPending = true;
-          return;
-        }
-        if (event.type === "tool-input-delta" && (event.name === "message_user" || messageInputs.has(String(event.id ?? "")))) {
-          const id = String(event.id ?? "");
-          const next = `${messageInputs.get(id) ?? ""}${typeof event.text === "string" ? event.text : ""}`;
-          messageInputs.set(id, next);
-          const text = finalMessageText(partialStringFields(next));
-          if (text)
-            emitFinalText(text);
-          return;
-        }
-        if (event.type === "tool-call") {
-          if (event.name === "message_user") {
-            messageInputs.delete(String(event.id ?? ""));
-            const text = finalMessageText(messageUserInput(event.input));
-            if (text) {
-              emitFinalText(text);
-              finalMessageSeen = true;
-            }
-            return;
-          }
+        if (event.type === "tool-input-start" || event.type === "tool-input-delta" || event.type === "tool-call") {
+          if (delivery.input(event) || event.type === "tool-input-delta") return;
           const name = typeof event.name === "string" ? event.name : "";
           if (name) {
             nativeToolPending = true;
-            push({ type: "native_tool", name, input: event.input });
+            if (event.type === "tool-call") {
+              delivery.boundary("alternative_tool");
+              push({ type: "native_tool", name, input: event.input });
+            }
           }
           return;
         }
@@ -400,7 +489,7 @@ export class RealtimeClient {
       if (type === "run-end") {
         // status 可省略，只有明确终态才能取消 turn-end 已排定的结算。
         const status = delta.status;
-        if (status === "failed" || status === "error") {
+        if (["failed", "error", "aborted", "cancelled", "canceled"].includes(status)) {
           clearSettle();
           push({ type: "failed" });
           finish();
@@ -412,13 +501,13 @@ export class RealtimeClient {
       }
       if (type === "turn-end") {
         clearSettle();
-        if (delta.outcome === "aborted") {
+        if (["aborted", "cancelled", "canceled", "failed", "error"].includes(delta.outcome)) {
           push({ type: "error", error: new CapyError("upstream_unavailable", "Capy 线程被中止") });
           finish();
           return;
         }
         if (delta.outcome === "settled") {
-          if (nativeToolPending) {
+          if (nativeToolPending || delivery.awaiting) {
             scheduleSettle(this.nativeToolSettleMs);
           } else {
             settled = true;
@@ -428,7 +517,7 @@ export class RealtimeClient {
         return;
       }
       if (type === "turn-start" || type === "run-start") {
-        messageInputs.clear();
+        delivery.boundary(type);
         generation = generationUsage();
         settled = false;
         nativeToolPending = false;
@@ -449,6 +538,13 @@ export class RealtimeClient {
         return;
       }
       if (type === "subscribed") {
+        if (subscribed) {
+          delivery.boundary("resubscribed");
+          nativeToolPending = false;
+          settled = false;
+          clearSettle();
+          generation = generationUsage();
+        }
         subscribed = true;
         markHealthy();
         try {
@@ -500,7 +596,7 @@ export class RealtimeClient {
       cleanup();
       const code = Number(event?.code ?? 0);
       const reason = String(event?.reason ?? "");
-      if (emptyRunPending && !emittedText.trim() && code === 1000) {
+      if (emptyRunPending && !delivery.hasText && code === 1000) {
         // 服务端正常关停单次订阅，交由回合决定是否需要续订，不计入连接失败退避。
         finish();
         return;

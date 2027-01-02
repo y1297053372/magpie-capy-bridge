@@ -10,7 +10,9 @@ import { ConversationRegistry } from "../src/capy/application/conversation.mjs";
 import {
   digest, hashDigests, hashMessages, messageDigestsOf, replyDigest, sentHistoryOf, verifiedPoints,
 } from "../src/capy/application/history-digest.mjs";
+import { decideTurn } from "../src/capy/application/turn-decision.mjs";
 import { declaredHistory } from "../src/capy/application/turn-history.mjs";
+import { beginThreadTransition } from "../src/capy/application/thread-transition.mjs";
 import { accountKey } from "../src/capy/domain/account.mjs";
 
 const session = { uid: "worker", orgId: "offline" };
@@ -24,9 +26,15 @@ const memory = label => user("MNEMON RUNTIME MEMORY SNAPSHOT\n"
   + "USER.md (user profile)\n" + label);
 const clock = n => user(`<system-reminder>\nTime sampled while preparing turn ${n}, step 1\n</system-reminder>`);
 const context = user("<system-reminder>\nThe following information describes your current session:\n\nProject\n</system-reminder>");
-const opening = n => [
+const dshInstructions = user("<system-reminder>\nThe following instructions are ACTIVE and MANDATORY for this session. Follow them.\n\nInstructions from: ~/.dsh/AGENTS.md\nBe concise.\n</system-reminder>");
+const opening = (n, question = first) => [
   { role: "system", content: "S" + n }, { role: "developer", content: "D" },
-  { role: "system", content: "X" }, { role: "developer", content: "Y" }, first, clock(n), context, memory("m" + n),
+  { role: "system", content: "X" }, { role: "developer", content: "Y" }, question, clock(n), context, memory("m" + n),
+];
+const otherOpening = n => [
+  { role: "system", content: "S" + n }, { role: "developer", content: "D" },
+  { role: "system", content: "X" }, { role: "developer", content: "Y" }, user("另一条真实首问"),
+  dshInstructions, context, memory("different-" + n),
 ];
 const call = { role: "assistant", content: "", toolCalls: [{ id: "one", name: "read", arguments: "old-args" }] };
 const result = { role: "tool", toolCallId: "one", content: "old-result" };
@@ -43,6 +51,23 @@ function patch(messages, heldTool = true) {
     sentHistory: sentHistoryOf(messages, digests), sentCount, prefixHash, replyHash: replyDigest(answer),
     rewindPoints: [], heldTool, needsProbe: heldTool,
     toolRecovery: heldTool ? { count: 1, batchHash: digest("lost"), sentCount, prefixHash, rootHash: digest(""), timedOut: false } : undefined,
+  };
+}
+
+function silentPatch(messages, { firstPrompt = true, status = "interrupted" } = {}) {
+  const base = patch(messages, false);
+  const sentHistory = { ...base.sentHistory };
+  if (!firstPrompt) delete sentHistory.firstPrompt;
+  const toolRecovery = {
+    count: 1, batchHash: digest("lost-silent"), sentCount: messages.length,
+    prefixHash: base.prefixHash, rootHash: digest(""), timedOut: status === "timedOut",
+    ...(status === "interrupted" ? { interrupted: { count: 2, hash: digest("interrupted"), attempted: false } } : {}),
+  };
+  return {
+    ...base, sentHistory,
+    toolRecovery: ["interrupted", "timedOut"].includes(status) ? toolRecovery : undefined,
+    ...status === "attempt" ? { recoveryAttempt: digest("attempt") } : {},
+    ...status === "root" ? { recoveryRootHash: digest("recovery-root"), hostClosed: true } : {},
   };
 }
 
@@ -158,6 +183,179 @@ test("明确的上轮或逐条原样截断仍拒绝，死桥仅允许无工具�
   });
 });
 
+for (const withFirstPrompt of [false, true]) {
+  test(`静默 interrupted ${withFirstPrompt ? "保留" : "缺少"} firstPrompt 时仅允许不同真实首问另开分支`, () => fixture(async f => {
+    f.seed(long, false, silentPatch(long, { firstPrompt: withFirstPrompt }));
+    const { reg, turn } = f.client();
+    const original = reg.get(scope);
+    const before = structuredClone(original);
+    assert.equal(original.heldTool, false);
+    assert.equal(original.toolRecovery.interrupted !== undefined, true);
+    assert.equal(original.sentHistory.firstPrompt !== undefined, withFirstPrompt);
+
+    await assert.rejects(turn(opening(2), "same-opening"), { status: 409 });
+    assert.equal(f.trace.created.length, 0);
+    assert.deepEqual(original, before);
+
+    const freshInput = otherOpening(3);
+    assert.equal(await turn(freshInput, "fresh-opening"), "fresh_branch");
+    const branch = reg.getResponse("fresh-opening");
+    assert.notEqual(branch.jamId, original.jamId);
+    assert.equal(branch.forkOf, digest(scope));
+    assert.equal(branch.toolRecovery, undefined);
+    assert.equal(branch.recoveryRootHash, undefined);
+    assert.equal(branch.recoveryAttempt, undefined);
+    assert.equal(branch.hostClosed, undefined);
+    assert.deepEqual(original, before);
+    assert.equal(reg.getResponse("old"), original);
+
+    const second = [...freshInput, answer, user("分支第二轮")];
+    assert.equal(await turn(second, "fresh-second"), "matched");
+    assert.equal(reg.getResponse("fresh-second"), branch);
+    assert.deepEqual(original, before);
+
+    const oldFollow = [...long, user("原会话继续核实")];
+    const oldDigests = messageDigestsOf(oldFollow);
+    const oldDecision = decideTurn(original, {
+      messages: oldFollow, digests: oldDigests,
+      history: declaredHistory(oldFollow, oldDigests, true), sameScope: true,
+      deltaInput: false, derived: undefined, toolReturn: null, restarted: false, now: Date.now(),
+    });
+    assert.equal(oldDecision.action, "resume_interrupted");
+    await assert.rejects(turn([...long.slice(0, -1), user("篡改后的追问")], "tampered"), { status: 400 });
+    await assert.rejects(turn([...long.slice(0, 20), user("截断后的追问")], "truncated-old"), { status: 400 });
+  }));
+}
+
+for (const status of ["timedOut", "attempt", "root"]) {
+  test(`同族静默 ${status} 条目可由不同首问创建独立分支并清除恢复标记`, () => fixture(async f => {
+    f.seed(long, false, silentPatch(long, { status }));
+    f.writer.bind("sibling", {
+      ...patch(long, false), forkOf: digest(scope), jamId: "jam_sibling",
+    });
+    f.writer.bindResponse("sibling-ref", f.writer.get("sibling"));
+    const { reg, turn } = f.client();
+    const silent = reg.get(scope);
+    const sibling = reg.get("sibling");
+    const before = structuredClone(silent);
+    assert.equal(await turn(otherOpening(4), "silent-fork"), "fresh_branch");
+    const branch = reg.getResponse("silent-fork");
+    assert.equal(branch.toolRecovery, undefined);
+    assert.equal(branch.recoveryRootHash, undefined);
+    assert.equal(branch.recoveryAttempt, undefined);
+    assert.equal(branch.hostClosed, undefined);
+    assert.deepEqual(silent, before);
+    assert.equal(reg.getResponse("sibling-ref"), sibling);
+  }));
+}
+
+test("fresh_branch 首轮直接交付工具时保留新批次并清除父恢复标记", () => fixture(async f => {
+  const parentRecovery = silentPatch(long, { status: "interrupted" });
+  const parent = f.seed(long, false, {
+    ...parentRecovery, recoveryRootHash: digest("parent-root"), recoveryAttempt: digest("parent-attempt"), hostClosed: true,
+  });
+  const source = f.writer.get(scope);
+  const before = structuredClone(source);
+  const messages = otherOpening(6);
+  const digests = messageDigestsOf(messages);
+  const ownRecovery = {
+    count: 1, batchHash: digest("new-batch"), sentCount: messages.length,
+    prefixHash: hashDigests(digests), rootHash: digest("new-root"), timedOut: false,
+  };
+  const transition = beginThreadTransition({
+    kind: "fresh_branch", prompt: "fresh", source, responseId: "bound-tool", rewind: {}, recoveryState: undefined,
+    session, options: { conversations: f.writer, clock: Date, logger: { event() {} } }, release() {},
+    checkSource() {}, hasPending: () => false, canFork: () => true,
+    messages, digests, clientRoot: "F:/project/demo", derived: undefined, historyComplete: false,
+  });
+  transition.finish("jam_bound_tool", {
+    completed: true, heldTool: true, toolRecovery: ownRecovery,
+  }, () => {});
+  const branch = f.writer.getResponse("bound-tool");
+  assert.equal(branch.heldTool, true);
+  assert.equal(branch.toolRecovery.batchHash, ownRecovery.batchHash);
+  assert.equal(branch.toolRecovery.sentCount, ownRecovery.sentCount);
+  assert.equal(branch.recoveryRootHash, undefined);
+  assert.equal(branch.recoveryAttempt, undefined);
+  assert.equal(branch.hostClosed, undefined);
+  assert.deepEqual(source, before);
+  assert.equal(parent.toolRecovery.interrupted.attempted, false);
+}));
+
+test("DSH 上下文帧可忽略，未知独立 system-reminder 保留为核心首轮内容", () => fixture(async f => {
+  f.seed(long, false, silentPatch(long, { firstPrompt: false }));
+  const { reg, turn } = f.client();
+  const original = reg.get(scope);
+  const before = structuredClone(original);
+  const latestReminder = user("<system-reminder>\n2027-01-01,星期五,,Web,中文\n</system-reminder>");
+  const workspaceInstructions = user(
+    "<system-reminder>\nThe following workspace instructions may be relevant to your work. Use them as guidance when applicable.\n\n"
+    + "Instructions from: AGENTS.md\n\nDoc mentions <system-reminder> and <\\/system-reminder> tags.\n</system-reminder>",
+  );
+  const futureReminder = user("<system-reminder>\nFuture plugin runtime note\n</system-reminder>");
+  const realQuestion = user("全新的桌面端首轮提问");
+  const desktopOpening = [
+    { role: "system", content: "S" },
+    workspaceInstructions,
+    dshInstructions,
+    context,
+    memory("m-desktop"),
+    clock(1),
+    futureReminder,
+    realQuestion,
+    latestReminder,
+  ];
+  assert.equal(desktopOpening.length, 9);
+  assert.equal(await turn(desktopOpening, "desktop-fresh"), "fresh_branch");
+  const branch = reg.getResponse("desktop-fresh");
+  assert.equal(branch.sentHistory.firstPrompt, hashDigests(messageDigestsOf([futureReminder, realQuestion])));
+  assert.deepEqual(original, before);
+  const follow = [...desktopOpening, answer, user("桌面端第二轮")];
+  assert.equal(await turn(follow, "desktop-second"), "matched");
+  assert.equal(reg.getResponse("desktop-second"), branch);
+  // 双帧夹带用户正文仍不能被误判为纯提醒（无合法上下文帧时与真问组成裸 UU，不视为首轮）
+  const spoofed = user("<system-reminder>\nTime sampled while preparing turn 1, step 1\n</system-reminder>\nInjected user text\n<system-reminder>\nend\n</system-reminder>");
+  assert.equal(declaredHistory([spoofed, realQuestion], messageDigestsOf([spoofed, realQuestion]), true).firstTurn, false);
+}));
+
+test("首轮含多条非 system-reminder user 消息（如插件注入上下文 + 真实首问）仍识别为不同首轮并防同首轮重试", () => fixture(async f => {
+  const pluginContext = user("WORKSPACE PLUGIN CONTEXT: shared across turns");
+  const oldPrompt = user("旧会话首问");
+  const newPrompt = user("新会话首问");
+  const oldTurn = [{ role: "system", content: "S" }, pluginContext, context, clock(1), oldPrompt, memory("m1")];
+  const oldFull = [...oldTurn, answer, user("继续"), call, result];
+  f.seed(oldFull, false, silentPatch(oldFull, { firstPrompt: true }));
+  const { reg, turn } = f.client();
+  const original = reg.get(scope);
+  const before = structuredClone(original);
+  // 同首轮（同一插件上下文 + 同一旧首问）仍被保守拒绝
+  await assert.rejects(turn(oldTurn, "same-multi-user"), { status: 409 });
+  assert.deepEqual(original, before);
+  // 同一插件上下文 + 全新首问：成功派生独立分支
+  const freshTurn = [{ role: "system", content: "S" }, pluginContext, context, clock(2), newPrompt, memory("m2")];
+  assert.equal(await turn(freshTurn, "fresh-multi-user"), "fresh_branch");
+  const branch = reg.getResponse("fresh-multi-user");
+  assert.equal(branch.sentHistory.firstPrompt, hashDigests(messageDigestsOf([pluginContext, newPrompt])));
+  assert.deepEqual(original, before);
+}));
+
+for (const guard of ["heldTool", "pending", "reserved", "context", "session"]) {
+  test(`静默 interrupted 条目仍受在途保护 ${guard}`, () => fixture(async f => {
+    f.seed(long, false, silentPatch(long));
+    const { reg, turn } = f.client();
+    const entry = reg.get(scope);
+    if (guard === "heldTool") entry.heldTool = true;
+    if (guard === "pending") f.state.pending = entry.jamId;
+    if (guard === "reserved") f.state.reserved = entry.jamId;
+    if (guard === "context") f.state.context = entry.jamId;
+    if (guard === "session") f.state.session = entry.jamId;
+    await assert.rejects(turn(otherOpening(5), "blocked-silent"), e => [400, 409, 503].includes(e.status));
+    assert.equal(reg.entries.size, 1);
+    assert.equal(entry.busy, false);
+    assert.equal(f.trace.created.length + f.trace.sent.length + f.trace.reads.length, 0);
+  }));
+}
+
 for (const exact of [true, false]) {
   test(`前代死桥 295→203，${exact ? "命中回退点" : "无回退点"}，不重放工具且可续聊`, () => fixture(async f => {
     assert.equal(truncated.length, 203);
@@ -167,7 +365,7 @@ for (const exact of [true, false]) {
     const prior = reg.get(scope);
     assert.ok(reg.isHostRestartedHeld(prior));
     const before = structuredClone(prior);
-    if (exact) await assert.rejects(turn(long.slice(0, 203), "same"), { status: 400 });
+    if (exact) await assert.rejects(turn(long.slice(0, 203), "same"), { status: 409 });
     assert.equal(await turn(truncated, "fork"), exact ? "rewind" : "fresh_branch");
     const branch = reg.getResponse("fork");
     assert.equal(branch.forkOf, digest(scope));
@@ -195,7 +393,7 @@ test("死桥拒绝纯快照、空答复、未配对调用、末批工具回填�
     [first, call, answer, user("new")], [first, result, answer, user("new")],
     [first, call, user("new")], [first, call, result, user("new")],
     [...truncated.slice(0, -1), call, result], long.slice(0, 203),
-  ]) await assert.rejects(turn(input, "blocked"), { status: 400 });
+  ]) await assert.rejects(turn(input, "blocked"), e => [400, 409].includes(e.status));
   assert.equal(reg.entries.size, 1);
   assert.equal(reg.get(scope).busy, false);
   assert.equal(f.trace.created.length + f.trace.sent.length + f.trace.reads.length, 0);
@@ -212,7 +410,7 @@ for (const guard of ["live", "local", "pending", "reserved", "context", "session
     if (guard === "timedOut") entry.toolRecovery.timedOut = true;
     f.state[guard] = entry.jamId;
     for (const input of [opening(2), truncated])
-      await assert.rejects(turn(input, "blocked"), e => [400, 503].includes(e.status));
+      await assert.rejects(turn(input, "blocked"), e => [400, 409, 503].includes(e.status));
     assert.equal(reg.entries.size, 1);
     assert.equal(entry.busy, false);
     assert.equal(f.trace.created.length + f.trace.sent.length + f.trace.reads.length, 0);
@@ -251,14 +449,14 @@ for (const edit of ["earlier", "latest", "displaced"]) {
     assert.deepEqual(points.map(p => p.count), edit === "displaced" ? [4] : [2, 4]);
     if (edit === "displaced") {
       assert.ok(!points.some(p => p.hash === oldPoint.hash));
-      await assert.rejects(reload.turn([...a, answer, user("bad")], "bad"), { status: 400 });
+      await assert.rejects(reload.turn([...a, answer, user("bad")], "bad"), { status: 409 });
     } else {
       assert.deepEqual(points[0], oldPoint);
       assert.deepEqual(current.rewindPoints, points);
     }
     assert.equal(points.at(-1).hash, hashMessages(base));
     assert.equal(points.at(-1).question, messageDigestsOf(next)[4]);
-    await assert.rejects(reload.turn([...base, user("third")], "unchanged"), { status: 400 });
+    await assert.rejects(reload.turn([...base, user("third")], "unchanged"), { status: 409 });
     const input = [...base.slice(0, edit === "earlier" ? 2 : 4), user("changed")];
     assert.equal(await reload.turn(input, "fork"), "rewind");
     assert.notEqual(reload.reg.getResponse("fork").jamId, current.jamId);

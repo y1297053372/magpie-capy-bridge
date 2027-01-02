@@ -164,11 +164,11 @@ function tokenCount(value) {
 }
 
 export function normalizeUsage(usage, text, reasoningText) {
-  const estimate = (value) => {
+  const estimate = (value, displayPrefixLength) => {
     if (value === undefined || typeof usage?.estimateCompletionTokens !== "function")
       return 0;
     try {
-      return tokenCount(usage.estimateCompletionTokens(value)) ?? 0;
+      return tokenCount(usage.estimateCompletionTokens(displayPrefixLength ? value.slice(displayPrefixLength) : value)) ?? 0;
     } catch {
       // 估算是可选补充，不能阻止发送终帧和释放上游。
       return 0;
@@ -177,7 +177,7 @@ export function normalizeUsage(usage, text, reasoningText) {
   const promptTokens = tokenCount(usage?.promptTokensOverride) ?? tokenCount(usage?.promptTokens) ?? 0;
   const reasoningTokens = tokenCount(usage?.reasoningTokens) ?? (reasoningText === undefined ? undefined : estimate(reasoningText));
   const completionTokens = tokenCount(usage?.completionTokensOverride) ?? tokenCount(usage?.completionTokens)
-    ?? estimate(text) + (reasoningText === undefined ? 0 : reasoningTokens);
+    ?? estimate(text, usage?.displayPrefixLength) + (reasoningText === undefined ? 0 : reasoningTokens);
   const cached = tokenCount(usage?.cachedTokens);
   const written = tokenCount(usage?.cacheWriteTokens);
   const promptDetails = {};
@@ -329,6 +329,8 @@ export function encodeErrorResponse(error) {
     status: body.error.status,
     headers: {
       "content-type": "application/json; charset=utf-8",
+      // 部分 OpenAI SDK 默认也会重试 409。
+      ...body.error.retryable === false ? { "x-should-retry": "false" } : {},
       ...body.error.status === 401 ? { "x-magpie-sign-in": "expired" } : {},
       ...body.error.status === 429 && retryAfter !== null ? { "retry-after": String(retryAfter) } : {}
     }
@@ -491,6 +493,8 @@ export function encodeChatStream(events, meta, usage, onCancel) {
     status: 200,
     headers: {
       "content-type": "text/event-stream; charset=utf-8",
+      // SSE 首帧后不能补发响应头。已开始的请求不应被客户端自动重放。
+      "x-should-retry": "false",
       "cache-control": "no-cache, no-transform",
       "x-accel-buffering": "no",
       connection: "keep-alive"

@@ -8,8 +8,8 @@ import { CONTRACT_VERSION, DEVICE_TUNNEL } from "./endpoints.mjs";
 import { machineCapabilityOf, shouldWarnFull } from "./machine-capability.mjs";
 import { JamRootRegistry } from "./machine-path.mjs";
 import { defaultDeviceName, deviceArch, deviceOs, linkedWorkspaces, newInstallId, probeHardware, resolveWorktreeBase } from "./device-host-info.mjs";
-import { fail, sha256OfText } from "./device-machine-tools.mjs";
-import { InvocationRegistry } from "../../application/invocations.mjs";
+import { fail } from "./device-machine-tools.mjs";
+import { InvocationRegistry, invocationScopeOf } from "../../application/invocations.mjs";
 import { dispatchInvocation as routeDispatchInvocation, routeInvocation } from "./invocation-router.mjs";
 import {
   TUNNEL_CONNECTION_WINDOW,
@@ -105,7 +105,7 @@ export class HeadlessDevice {
     this.credential = options.credential;
     this.invocations = options.toolBridge?.invocations ?? options.invocations ?? new InvocationRegistry();
     const owner = [options.accountKey, this.credential?.orgId, this.credential?.deviceId];
-    this.invocationScope = sha256OfText(JSON.stringify(owner));
+    this.invocationScope = invocationScopeOf(...owner);
     this.outputOwnerKnown = owner.every(value => typeof value === "string" && value.trim());
     this.logger = options.logger ?? null;
     this.onBackoff = options.onBackoff;

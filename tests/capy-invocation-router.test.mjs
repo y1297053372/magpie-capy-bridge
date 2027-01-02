@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { InvocationRegistry } from "../src/capy/application/invocations.mjs";
+import { NativeToolGuard } from "../src/capy/application/native-tool-guard.mjs";
+import { ToolBridgeHub } from "../src/capy/application/tool-bridge.mjs";
 import { JamRootRegistry } from "../src/capy/adapters/capy/machine-path.mjs";
 import {
   RECOVERY_ALLOWED_HANDLERS,
@@ -50,6 +52,119 @@ async function invoke(deps, id, jamId, handler, params = {}) {
   });
   return { result, replies, target };
 }
+
+function fileRouter(t) {
+  const hub = new ToolBridgeHub();
+  const jam = "private-jam";
+  const logs = [];
+  const deps = {
+    ...makeDeps(os.tmpdir()), toolBridge: hub, invocations: hub.invocations,
+    nativeToolGuard: new NativeToolGuard(id => id === "recovery"),
+    logger: { event(name, fields) { logs.push({ name, fields }); } },
+  };
+  deps.nativeToolGuard.block(jam, "private-guard");
+  t.after(() => hub.unregister(jam));
+  return { deps, hub, jam, logs };
+}
+
+for (const handler of ["files_stage", "files_upload"]) {
+  test(handler + " 始终拒绝，不读文件、不上传、不转工具，重复 POST 和 GET 只取原拒绝", async t => {
+    const { deps, hub, jam, logs } = fileRouter(t);
+    const params = { files: [{ path: "private-path", url: "private-url", headers: { demo: "private-header" } }] };
+    hub.register(jam, { clientTools: [{ name: "present" }] });
+    deps.capability = "full";
+    const forbidden = () => assert.fail("native file delivery must not execute");
+    const spies = [
+      t.mock.method(fs, "openSync", forbidden), t.mock.method(fs, "readFileSync", forbidden),
+      t.mock.method(fs.promises, "readFile", forbidden), t.mock.method(globalThis, "fetch", forbidden),
+      t.mock.method(hub, "hold", forbidden), t.mock.method(deps.invocations, "toolOutput", forbidden),
+    ];
+    const post = async id => (await invoke(deps, id, jam, handler, params)).replies[0].payload;
+    const first = await post(101);
+    assert.equal(first.status, "failed");
+    assert.equal(first.result, undefined);
+    assert.equal(first.error.code, "MachineServer.Unavailable");
+    assert.match(first.error.message, /不支持原生附件上传.*不要重复.*present.*成功后.*不带 files 的 message_user/u);
+    hub.register(jam, { clientTools: [] });
+    assert.deepEqual(await post(101), first);
+    const get = headers => routeInvocation(deps, { path: "/v1/invocations/inv_101", method: "GET", headers });
+    assert.deepEqual((await get({ "x-capy-thread": jam })).response, { status: 200, payload: first });
+    assert.equal((await get({ "x-capy-thread": "other" })).response.status, 404);
+    const conflict = await invoke(deps, 101, jam, handler, { files: [] });
+    assert.equal(conflict.replies[0].status, 409);
+    assert.match(hub.host, /^[a-f0-9]{8}$/u);
+    assert.deepEqual(logs, [{ name: "machine_invocation_refused",
+      fields: { host: hub.host, phase: "file_delivery", handler, code: "MachineServer.Unavailable", streamId: 101 } }]);
+    const next = await post(102);
+    assert.equal(next.status, "failed");
+    assert.doesNotMatch(next.error.message, /present|private-/u);
+    assert.equal(logs.length, 2);
+    assert.doesNotMatch(JSON.stringify(logs), /private-|inv_101/u);
+    assert.equal(hub.hasPending(jam), false);
+    for (const spy of spies) assert.equal(spy.mock.callCount(), 0);
+  });
+
+  test(handler + " 只向归属一致的活动桥提示唯一且允许使用的 present，恢复首轮优先", async t => {
+    const { deps, hub, jam, logs } = fileRouter(t);
+    let id = 200;
+    const request = async (thread = jam) => {
+      const reply = (await invoke(deps, ++id, thread, handler)).replies[0].payload;
+      assert.equal(reply.status, "failed");
+      return reply.error.message;
+    };
+    const generic = async thread => {
+      const text = await request(thread);
+      assert.match(text, /不支持原生附件上传/u);
+      assert.doesNotMatch(text, /present|message_user|private-/u);
+    };
+    const clientTools = [{ name: "present" }];
+    await generic();
+    const context = hub.register(jam, { clientTools });
+    context.invocationScope = "other-scope";
+    await generic();
+    context.invocationScope = deps.invocationScope;
+    deps.outputOwnerKnown = false;
+    await generic();
+    deps.outputOwnerKnown = true;
+    await generic("other");
+    await generic("");
+    const mismatched = await invoke(deps, ++id, jam, handler, { jamId: "other" });
+    assert.doesNotMatch(mismatched.replies[0].payload.error.message, /present/u);
+    assert.match(await request(), /present/u);
+    hub.register(jam, { clientTools, recoveryTextOnly: true });
+    assert.match(await request(), /恢复首轮/u);
+    assert.match(await request("recovery"), /恢复首轮/u);
+    assert.equal(logs.at(-1).fields.phase, "recovery");
+    for (const toolChoice of ["none", { function: { name: "other" } }]) {
+      hub.register(jam, { clientTools, toolChoice });
+      await generic();
+    }
+    hub.register(jam, { clientTools: [...clientTools, ...clientTools], toolChoice: "auto" });
+    await generic();
+    hub.register(jam, { clientTools: [{ name: "represent" }, { name: "mcp_present" }] });
+    await generic();
+    hub.register(jam, { clientTools });
+    hub.unregister(jam);
+    assert.equal(hub.clientToolsForJam(jam).source, "jam-cache");
+    assert.equal(hub.latestClientToolsInfo().tools[0].name, "present");
+    await generic();
+    deps.toolBridge = undefined;
+    await generic();
+  });
+}
+
+test("设备 message_user 和未知 handler 仍走原守卫，拒绝日志只含枚举和数字流号", async t => {
+  const { deps, hub, jam, logs } = fileRouter(t);
+  hub.register(jam, { clientTools: [{ name: "present" }] });
+  for (const [index, handler] of ["message_user", "private-handler", "files_upload_private"].entries()) {
+    const { replies } = await invoke(deps, 300 + index, jam, handler, { text: "private-body" });
+    assert.deepEqual(replies[0].payload,
+      { status: "failed", error: { code: "MachineServer.Unavailable", message: "private-guard" } });
+  }
+  assert.deepEqual(logs.map(l => l.fields.handler), ["message_user", "unknown", "unknown"]);
+  assert.ok(logs.every(l => l.name === "machine_invocation_refused" && l.fields.phase === "machine"));
+  assert.doesNotMatch(JSON.stringify(logs), /private-/u);
+});
 
 test("recoveryTextOnly uses one allow table and rejects every execution path", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "capy-r2-router-"));
@@ -129,6 +244,69 @@ test("mcp_sync refuses conflicting jam IDs before discovery or caching", async (
   const retry = await invoke(deps, 502, "jam_a", "mcp_sync", { ...params, jamId: " jam_a " });
   assert.equal(retry.replies[0].payload.status, "succeeded");
   assert.equal(deps.marks[0].jamId, "jam_a");
+});
+
+test("POST running 与 GET 正常到期沿用较长宽限期，重新轮询从最后一次到期计时", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 1_000;
+  const hub = new ToolBridgeHub({ now: () => now });
+  const jamId = "jam_poll";
+  hub.register(jamId, { clientTools: [{ name: "bash" }] });
+  t.after(() => hub.unregister(jamId));
+  const deps = { invocations: hub.invocations, toolBridge: hub, defaultRoot: os.tmpdir() };
+  const post = await routeInvocation(deps, {
+    path: "/v1/invocations?hold=0", jamId, invocationId: "poll", handler: "bash", params: { command: "echo test" },
+  });
+  const running = { status: 200, payload: { status: "running" } };
+  assert.deepEqual(post.response, running);
+  const [entry] = hub.pendingFor(jamId);
+  const calls = hub.flushHeld(jamId);
+  assert.equal(entry.lastPollExpiredAt, now);
+  assert.equal(entry.lastDroppedAt, 0);
+  now += 34_999;
+  assert.deepEqual(hub.callsForDelivery(jamId, calls), calls);
+  const replies = [];
+  const target = {};
+  await routeInvocation(deps, { method: "GET", path: "/v1/invocations/poll?wait=25", target,
+    respond: (status, payload) => replies.push({ status, payload }) });
+  assert.equal(entry.lastPollExpiredAt, 0);
+  assert.equal(hub.invocations.hasLiveWaiter(entry), true);
+  now += 25;
+  t.mock.timers.tick(25);
+  assert.deepEqual(replies, [running]);
+  assert.equal(target.detach, null);
+  assert.equal(entry.lastActivityAt, now);
+  assert.equal(entry.lastPollExpiredAt, now);
+  assert.equal(entry.lastDroppedAt, 0);
+  now += 34_999;
+  assert.deepEqual(hub.callsForDelivery(jamId, calls), calls);
+  now++;
+  assert.deepEqual(hub.callsForDelivery(jamId, calls), []);
+  assert.equal(entry.settlementReason, "upstream_abandoned");
+  assert.deepEqual(replies, [running]);
+});
+
+test("无响应回调的合成调用不误判，真实监听者独立解绑且重复 detach 不延长期限", () => {
+  let now = 10;
+  const registry = new InvocationRegistry({ now: () => now, abandonedResetGraceMs: 7, abandonedPollGraceMs: 20 });
+  const { entry, detach } = registry.begin("jam", { invocationId: "a" });
+  detach();
+  now += 100;
+  assert.equal(registry.isAbandoned(entry), false);
+  const a = registry.wait(entry, assert.fail);
+  const b = registry.wait(entry, assert.fail);
+  assert.equal(entry.upstreamTracked, true);
+  a.detach({ pollExpired: true });
+  assert.equal(entry.lastPollExpiredAt, 0);
+  b.detach();
+  now += 7;
+  b.detach({ pollExpired: true });
+  assert.equal(registry.isAbandoned(entry), true);
+  registry.wait(entry, assert.fail).detach({ pollExpired: true });
+  now += 19;
+  assert.equal(registry.isAbandoned(entry), false);
+  now++;
+  assert.equal(registry.isAbandoned(entry), true);
 });
 
 test("routeInvocation accepts a parsed invocation without a WebSocket transport", async () => {

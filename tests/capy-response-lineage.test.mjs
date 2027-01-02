@@ -95,11 +95,18 @@ function offline(name, check, Store = FileConversationStore) {
         const reply = await send(input, extra, headers);
         const body = await reply.json();
         assert.equal(reply.status, status, body.error?.message);
+        if (status === 409) {
+          assert.equal(reply.headers.get("x-should-retry"), "false");
+          assert.equal(body.error.status, 409);
+          assert.equal(body.error.retryable, false);
+          assert.match(body.error.message, /工具可能已执行.*检查文件或进程状态.*避免重复操作/u);
+        }
         return body;
       };
       const stream = async (input, extra = {}, headers = {}) => {
         const reply = await send(input, { ...extra, stream: true }, headers);
         assert.equal(reply.status, 200);
+        assert.equal(reply.headers.get("x-should-retry"), "false");
         return (await reply.text()).split(/\r?\n/).filter(line => line.startsWith("data: {"))
           .map(line => JSON.parse(line.slice(6)));
       };
@@ -147,8 +154,8 @@ offline("共享 Magpie 会话的两个原生执行者不能互相结算或借用
   for (let i = 0; i < branches.length; i++) {
     const other = headers[(i + 1) % headers.length];
     const body = branches[i];
-    await f.post(results(body), ref(body), other, 400);
-    await f.post([...initial, ...body.output, ...results(body)], {}, other, 400);
+    await f.post(results(body), ref(body), other, 409);
+    await f.post([...initial, ...body.output, ...results(body)], {}, other, 409);
     assert.equal(f.hub.pendingFor(f.entry(body).jamId).length, 1);
   }
   assert.equal(trace.settled.length, 0);
@@ -172,11 +179,13 @@ offline("普通增量续聊推进版本，R1 不再授权其他问题、完整�
   assert.equal(pending.delivery.ownerRevision, entry.revision);
   assert.equal(pending.delivery.batchId, entry.toolRecovery.batchId);
   assert.equal(pending.delivery.bridgeEpoch, f.hub.contextOf(entry.jamId).bridgeEpoch);
-  for (const input of ["other question", [...initial, ...first.output, user("other")], results(second)]) {
-    const rejected = await f.post(input, ref(first), parent, 400);
+  for (const [input, status] of [
+    ["other question", 400], [[...initial, ...first.output, user("other")], 400], [results(second), 409],
+  ]) {
+    const rejected = await f.post(input, ref(first), parent, status);
     assert.match(rejected.error.message, /完整对话历史/);
   }
-  await f.post(results(second), ref(second), agent("other"), 400);
+  await f.post(results(second), ref(second), agent("other"), 409);
   assert.equal(trace.sent.length, 1);
   assert.equal(trace.settled.length, 0);
   await f.post(results(second), ref(second), parent);
@@ -204,12 +213,20 @@ offline("相同会话正文和宿主头仍按原生执行者隔离，旧流式�
   const first = await f.post(initial, scope, left);
   f.state.count = 2;
   const second = await f.post("next", ref(first), left);
-  await f.post(results(second), scope, right, 400);
-  await f.post(results(second), { ...ref(second), conversation: "other" }, left, 400);
+  await f.post(results(second), scope, right, 409);
+  await f.post(results(second), { ...ref(second), conversation: "other" }, left, 409);
+  const denied = await f.post(results(second), ref(first), left, 409);
   const stale = await f.stream(results(second), ref(first), left);
   assert.deepEqual(stale.filter(e => ["error", "response.failed", "response.completed"].includes(e.type))
     .map(e => e.type), ["error", "response.failed"]);
+  for (const error of [stale.find(e => e.type === "error"), stale.at(-1).response.error]) {
+    assert.equal(error.status, denied.error.status);
+    assert.equal(error.retryable, false);
+    assert.equal(error.code, denied.error.code);
+    assert.match(error.message, /previous_response_id.*完整对话历史.*工具可能已执行.*检查文件或进程状态.*避免重复操作/u);
+  }
   assert.equal(trace.settled.length, 0);
+  assert.equal(stale.find(e => e.type === "error").message, stale.at(-1).response.error.message);
   const frames = await f.stream([...second.output, ...results(second)], ref(second), left);
   assert.equal(frames.at(-1).type, "response.completed");
   assert.equal(trace.settled.length, 2);
@@ -227,7 +244,7 @@ offline("Responses 流式工具交付的 output 整批回放后仅结算一次",
   const input = [...initial, ...first.output, ...results(first)];
   const next = await f.post(input, {}, parent);
   assert.equal(f.entry(next).sentCount, input.length);
-  await f.post(input, ref(first), parent, 400);
+  await f.post(input, ref(first), parent, 409);
   assert.equal(trace.settled.length, 2);
   assert.equal(trace.sent.length, 0);
 });
@@ -240,7 +257,7 @@ offline("声明范围换代恢复按完整 output 的正文起点核对，旧参
   const input = [...initial, ...first.output, ...results(first), user("check progress")];
   const changed = structuredClone(input);
   changed[1].content[0].text = "unrelated";
-  await fresh.post(changed, {}, parent, 400);
+  await fresh.post(changed, {}, parent, 409);
   const next = await fresh.post(input, {}, parent);
   assert.equal(fresh.entry(next).sentCount, input.length);
   assert.equal(trace.created.length, 2);
@@ -260,7 +277,7 @@ for (const mode of ["previous_response_id", "conversation", "derived"]) {
     const options = mode === "previous_response_id" ? ref(first) : extra;
     const altered = structuredClone(input);
     altered[1].content[0].text = "another turn";
-    await f.post(altered, options, {}, 400);
+    await f.post(altered, options, {}, 409);
     assert.equal(trace.settled.length, 0);
     const second = await f.post(input, options);
     assert.equal(trace.settled.length, 2);
@@ -300,7 +317,7 @@ for (const [name, Store] of [["file", FileConversationStore], ["sqlite", SqliteC
     assert.equal(trace.sent.length, 1);
     assert.match(trace.sent[0].text, /current question/);
     const overlap = host();
-    await overlap.post("unconfirmed", ref(second), parent, 400);
+    await overlap.post("unconfirmed", ref(second), parent, 409);
     assert.equal(trace.probes.length, 0);
     assert.equal(trace.sent.length, 1);
     assert.equal(trace.settled.length, 0);
@@ -320,10 +337,10 @@ for (const [name, Store] of [["file", FileConversationStore], ["sqlite", SqliteC
     const follow = [...results(first), user("verify status")];
     const altered = structuredClone(follow);
     altered[0].output = "changed";
-    await fresh.post(altered, ref(first), parent, 400);
+    await fresh.post(altered, ref(first), parent, 409);
     const next = await fresh.post(follow, ref(first), parent);
     assert.equal(fresh.entry(next).revision, 2);
-    await fresh.post(follow, ref(first), parent, 400);
+    await fresh.post(follow, ref(first), parent, 409);
     assert.equal(trace.settled.length, 2);
     assert.equal(trace.sent.length, 1);
     assert.doesNotMatch(trace.sent[0].text, /private-return/);
@@ -353,7 +370,7 @@ for (const [name, Store] of [["file", FileConversationStore], ["sqlite", SqliteC
     old.state.count = 1;
     const current = await old.post([...initial, ...first.output, user("new question")], {}, parent);
     assert.equal(old.entry(current).jamId, old.entry(first).jamId);
-    for (const response of [first, second, third]) await old.post(results(current), ref(response), parent, 400);
+    for (const response of [first, second, third]) await old.post(results(current), ref(response), parent, 409);
     assert.equal(trace.settled.length, 0);
     await old.post(results(current), ref(current), parent);
     assert.equal(trace.settled.length, 1);
@@ -370,7 +387,7 @@ for (const [name, Store] of [["file", FileConversationStore], ["sqlite", SqliteC
       const question = user("new followup");
       const next = delta ? ref(first) : {};
       const overlap = host();
-      await overlap.post([...history, question], next, {}, 400);
+      await overlap.post([...history, question], next, {}, 409);
       assert.equal(trace.probes.length, 0);
       f.registry.markHeldToolsDisposed();
       const fresh = host();
@@ -382,9 +399,9 @@ for (const [name, Store] of [["file", FileConversationStore], ["sqlite", SqliteC
       assert.equal(point.generation, entry.generation);
       assert.equal(point.count, 2);
       assert.doesNotMatch(JSON.stringify(fresh.store.loadAll()), /private-command|private-return|initial-goal|call_/);
-      await fresh.post(history, next, {}, 400);
-      await fresh.post([...history.slice(0, -1), question], next, {}, 400);
-      if (delta) await fresh.post([...results(first), question], next, {}, 400);
+      await fresh.post(history, next, {}, 409);
+      await fresh.post([...history.slice(0, -1), question], next, {}, 409);
+      if (delta) await fresh.post([...results(first), question], next, {}, 409);
       assert.equal(trace.created.length, 1);
       const recovered = await fresh.post([...history, question], next);
       assert.equal(trace.settled.length, 0);
@@ -428,7 +445,7 @@ for (const scope of ["derived", "incremental"]) {
     const fresh = host();
     assert.equal(fresh.entry(first).toolRecovery.state, "interrupted");
     assert.equal(trace.settled.length, 1);
-    await fresh.post(input, options, {}, 400);
+    await fresh.post(input, options, {}, 409);
     const recovered = await fresh.post([...input, user("continue safely")], options);
     assert.equal(fresh.entry(recovered).revision, 2);
     assert.equal(trace.sent.length, 1);
@@ -447,7 +464,7 @@ offline("增量部分回填只清理同批漏项，断流后不能由残缺批�
   assert.match(trace.settled[1][1].message, /缺少.*工具可能已执行/);
   const fresh = host();
   assert.equal(fresh.entry(first).toolRecovery.state, "partial");
-  await fresh.post([...results(first), user("continue")], ref(first), {}, 400);
+  await fresh.post([...results(first), user("continue")], ref(first), {}, 409);
   assert.equal(trace.sent.length, 0);
 });
 
@@ -464,10 +481,10 @@ offline("连续工具轮保留迟到的下一批，纯结果前缀可核对新�
   assert.equal(entry.toolRecovery.scope, "incremental");
   const id = calls(second)[0].call_id;
   assert.equal(f.hub.findByCallId(id).delivery.ownerResponseId, second.id);
-  await f.post(results(second), ref(first), parent, 400);
+  await f.post(results(second), ref(first), parent, 409);
   f.hub.fail(entry.jamId, id, "cancelled", { reason: "upstream_cancel" });
   const input = [...results(first), ...second.output, ...results(second)];
-  await f.post(input.slice(1), ref(second), parent, 400);
+  await f.post(input.slice(1), ref(second), parent, 409);
   const ack = await f.post(input, ref(second), parent);
   assert.match(ack.output[0].content[0].text, /已核对迟到回填/);
   assert.equal(f.hub.invocations.terminalOf(entry.jamId, id).settlementReason, "upstream_cancel");
@@ -487,10 +504,10 @@ for (const scope of ["derived", "incremental"]) {
     assert.equal(fresh.entry(first).toolRecovery.state, "timed_out");
     const tail = [...results(first), user("check progress")];
     const options = delta ? ref(first) : {};
-    if (delta) await fresh.post(tail, options, {}, 400);
+    if (delta) await fresh.post(tail, options, {}, 409);
     const changed = structuredClone(first.output);
     changed[1].arguments = "{}";
-    await fresh.post([...initial, ...changed, ...tail], options, {}, 400);
+    await fresh.post([...initial, ...changed, ...tail], options, {}, 409);
     assert.equal(trace.probes.length, 0);
     await fresh.post([...initial, ...first.output, ...tail], options);
     assert.equal(trace.created.length, 2);
@@ -535,7 +552,7 @@ for (const field of ["bridgeEpoch", "generation", "rootHash"]) {
       if (field === "rootHash") entry.toolRecovery.rootHash = "changed";
       return ok;
     };
-    await f.post(results(first), ref(first), parent, 400);
+    await f.post(results(first), ref(first), parent, 409);
     assert.equal(trace.settled.length, 1);
     assert.equal(f.hub.pendingFor(entry.jamId).length, 1);
     assert.equal(entry.toolRecovery.state, "settling");
@@ -561,7 +578,7 @@ offline("桥代次、目录或交付编号变化时，在登记和结算前拒�
     [pending, "bridgeEpoch"], [context, "ownerHash"], [pending, "delivery"]]) {
     const prior = obj[field];
     obj[field] = "changed";
-    await f.post(results(first), ref(first), parent, 400);
+    await f.post(results(first), ref(first), parent, 409);
     obj[field] = prior;
     assert.equal(trace.settled.length, 0);
   }
