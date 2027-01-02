@@ -180,6 +180,7 @@ Magpie 插件选项界面目前仅支持布尔开关，日常常用开关如下�
 | `MAGPIE_CAPY_COMPACTION_SWITCH` | 随界面，默认 `auto` | 设置后优先于界面。`auto` 识别标准摘要，`off` 关闭自动切换，`always` 放宽到首条非系统消息已替换且非系统消息数未增加的历史，可能误判普通编辑。 |
 | `MAGPIE_CAPY_COMPACTION_BRIDGE` | `0` | 设为 `1` 可强制开启 DSH 接收端。设为 `0` 仍允许界面开启。 |
 | `MAGPIE_CAPY_THREAD_REUSE` | `1` | 复用 Capy 线程，依赖实时通道。 |
+| `MAGPIE_CAPY_TURN_LEASE_WAIT_MS` | `90000` | 同一复用键上一轮未结束时，新请求等待其收尾的上限，范围 0–600000 毫秒。`0` 为立即拒绝。工具轮次较长时调大可避免并发请求被误拒为 503。 |
 | `MAGPIE_CAPY_THREAD_PERSIST` | `1` | 持久化线程和响应引用。`0` 仅在内存保留这些映射。 |
 | `MAGPIE_CAPY_STORE` | `auto` | 自动选存储，也可指定 `sqlite`（内置 SQLite WAL）或 `file`（JSON）。 |
 | `MAGPIE_CAPY_TOOL_WAIT_MS` | `900000` | 每个工具从排队起独立计时，默认 15 分钟（高于 DSH 等客户端 10 分钟自动转后台阈值），含审批、执行和回传，最短 1 秒。 |
