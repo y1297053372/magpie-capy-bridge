@@ -214,7 +214,7 @@ test("决策对缺证据的旧记录保留中断校验，对恢复后再交付�
   assert.equal(hasInterruptedTurn({ ...previous, toolRecovery: { timedOut: true } }), false);
   const waiting = { ...entries[RECOVERING], ...planReusedPatch(entries[RECOVERING], actions.交付工具) };
   assert.equal(decideTurn(waiting, input).missing, "recovery_missing");
-  assert.deepEqual(decideTurn(entries[RETIRED], input), { action: "reject", reason: "retired", probe: "none" });
+  assert.deepEqual(decideTurn(entries[RETIRED], input), { action: "reject", reason: "retired", probe: "none", allowTrim: false });
 });
 
 test("宿主换代通过原快照往返，重新交付清除关闭标记且不落盘阶段字段", () => {
@@ -242,6 +242,32 @@ test("宿主换代通过原快照往返，重新交付清除关闭标记且不�
   assert.equal(saved.entries[0].ownerPid, 1002);
   assert.equal("phase" in saved.entries[0], false);
   assert.equal("hostClosed" in saved.entries[0], false);
+});
+
+test("宿主关闭统一采用 FSM 计划，注册表不会漂移或越过关闭前置条件", () => {
+  const cases = [
+    {},
+    { hostClosed: true },
+    { recoveryAttempt: "attempt" },
+    { toolRecovery: { ...checkpoint, invalid: true } },
+    { toolRecovery: { ...checkpoint, timedOut: true } },
+    { toolRecovery: { ...checkpoint, interrupted: { attempted: false } } },
+  ];
+  for (const extra of cases) {
+    const registry = new ConversationRegistry({ now: () => 0 });
+    const entry = registry.bind("key", {
+      accountKey: "account", orgId: "org", jamId: "jam", heldTool: true,
+      toolRecovery: { ...checkpoint, state: "offered" }, ...extra,
+    });
+    const expected = planReusedPatch(structuredClone(entry), { type: "host_closed" });
+    registry.markHeldToolsDisposed();
+    assert.equal(entry.hostClosed, expected?.hostClosed);
+    if (!expected) assert.equal(entry.hostClosed, undefined);
+  }
+  const idle = new ConversationRegistry({ now: () => 0 });
+  const entry = idle.bind("idle", { accountKey: "account", orgId: "org", jamId: "idle-jam" });
+  idle.markHeldToolsDisposed();
+  assert.equal(entry.hostClosed, undefined);
 });
 
 test("迟到的工具交付不能写回已退役条目，隔离恢复误带工具须在 finish 前清理", () => {

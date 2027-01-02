@@ -911,7 +911,7 @@ test("会话决策：首次输入和重放分支，拒绝先于探测", async ()
   assert.equal(decide(null, [runtimeContext()]).reason, "snapshot_only");
   for (const extra of [{ forkOf: "parent" }, { recoveryRootHash: "recorded" }]) {
     assert.deepEqual(decide({ ...c.entry, ...extra }, c.messages),
-      { action: "reject", reason: "repeated_input", probe: "none" });
+      { action: "reject", reason: "repeated_input", probe: "none", allowTrim: false });
   }
 });
 

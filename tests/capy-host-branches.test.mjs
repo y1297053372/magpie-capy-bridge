@@ -206,6 +206,9 @@ test("旧快照缺少 firstPrompt 时仅凭相符的 first 和 coreFirst 判定�
   assert.equal(plain.sentHistory.first, plain.sentHistory.coreFirst);
   const branch = decide(plain, fresh);
   assert.equal(branch.kind, "fresh_branch");
+  assert.equal(branch.branchReason, "independent_opening");
+  assert.equal(branch.allowTrim, false);
+  assert.ok(Object.isFrozen(branch));
   assert.equal(branch.distinctPrompt, true);
   delete plain.sentHistory.coreFirst;
   assert.equal(decide(plain, fresh).action, "resume_interrupted");

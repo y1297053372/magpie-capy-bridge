@@ -18,7 +18,10 @@ import {
   recoveryInput, recoveryQuestions, repeatedToolReturn,
   verifyRecoveryRoot, verifyToolReturn,
 } from "./tool-recovery.mjs";
-import { hasPassiveOnlyTail, isContextOnly, decideTurn, hasInterruptedTurn, needsReuseProbe } from "./turn-decision.mjs";
+import {
+  applyBranchPolicy, hasAnsweredHistory, hasPassiveOnlyTail, isContextOnly, decideTurn,
+  hasInterruptedTurn, needsReuseProbe, withTurnPlan,
+} from "./turn-decision.mjs";
 import { deltaFactsOf, HISTORY_RECOVERY_INSTRUCTION } from "./turn-prompt.mjs";
 import { inspectSidechat, matchesBranchTarget } from "./sidechat-fork.mjs";
 import { checkReturnWithQuestion, selectIsolatedBranch } from "./branch-isolation.mjs";
@@ -65,27 +68,6 @@ function historyBlockError(candidate, reason) {
   return localRecoveryConflict("无法核对回退前的答复或确认改写后的问题，已保留原会话。请恢复原历史并把修改补充到本轮，或另开会话并先核实之前的工具执行状态");
 }
 
-// 原有回退、重复输入、快照、压缩和工具拒绝各有自己的语义。仅处理答复或历史无法对齐的情形。
-const BRANCH_MISMATCHES = new Set([
-  "memory_reply", "memory_prefix", "history_mismatch", "rewind_mismatch", "no_rewind_points",
-]);
-
-function hasAnsweredHistory(messages, facts, start, requireNotice) {
-  let question = false, notice = false;
-  for (let i = messages.length - 1; i >= start; i--) {
-    const m = messages[i];
-    if (m.role === "assistant" || m.role === "tool") {
-      if (!question || (requireNotice && !notice) || m.role !== "assistant" || m.name
-        || m.toolCalls?.length || m.toolCallId || !replyDigest(m)) return false;
-      return facts.some((fact, index) => index < i && fact.active);
-    }
-    // 即使通知在最近的窗口中，也不能跨越上一次答复。
-    if (facts[i].modelSwitch) notice = true;
-    else if (facts[i].active) question = true;
-  }
-  return false;
-}
-
 function toolHistoryItem(m, i, messages, facts) {
   return m.role === "tool" || m.toolCalls?.length || isHistoryImageEcho(m, messages[i - 1], facts[i]);
 }
@@ -117,8 +99,6 @@ function freshBranchPlan(ctx, candidate, sameScope, plan) {
     || run.deltaInput || run.reuseEntry || request.previousResponseId) return;
   const held = candidate.heldTool;
   const matched = plan.action === "reuse" && held;
-  if (!matched && (plan.action !== "reject" || !(BRANCH_MISMATCHES.has(plan.reason)
-    || (held && plan.reason === "tool_history")))) return;
   const blocked = () => {
     // 已退出的宿主不能因隔离失败而退回普通续发或 missing 重建。
     if (matched) throw unconfirmedToolResult("旧宿主交付的工具批次无法安全隔离，已保留原会话。请先核实工具执行状态。");
@@ -136,10 +116,14 @@ function freshBranchPlan(ctx, candidate, sameScope, plan) {
   }
   const { messages } = request;
   const { facts } = reuse;
+  const branchReason = held ? "host_restart_held" : "model_switch";
   if (run.hasPreviousResponseId || (matched && !["matched", "system_shift"].includes(plan.kind))
     || (!held && !hasModelSwitchInFacts(facts))
     || !hasAnsweredHistory(messages, facts, matched ? plan.start : 0, !held)
     || !freshSourceAvailable(ctx, candidate)) return blocked();
+  const branch = applyBranchPolicy(plan, { enabled: true, eligible: true, branchReason,
+    allowTrim: true, entry: candidate });
+  if (branch.action !== "fork") return blocked();
   const cleaned = held ? stripHeldToolBatch(messages, candidate.toolRecovery, {
     allowAbsent: messages.length > candidate.sentCount,
   }, facts) : hasCompleteToolHistory(messages, facts) ? { messages, count: 0 } : null;
@@ -152,7 +136,7 @@ function freshBranchPlan(ctx, candidate, sameScope, plan) {
     reason: plan.reason ?? plan.kind ?? "",
     messages: messages.length, sentCount: candidate.sentCount, stripped: cleaned.count,
   });
-  return { action: "fork", kind: "fresh_branch", start: 0, probe: "none", missing: "reject", invalid: plan.invalid };
+  return branch;
 }
 
 function inFlight(activity) {
@@ -739,7 +723,7 @@ function planConversation(ctx, candidate, sameScope) {
   if (!reuse.sidechat) claimCompaction(ctx, candidate, sameScope);
   if (compaction?.claim) return { action: "compact" };
   const compactionSwitchMode = resolveCompactionSwitchMode(options.compactionSwitchMode);
-  const plan = decideTurn(candidate, {
+  let plan = decideTurn(candidate, {
     messages: request.messages, digests: inputDigests(), history, facts: reuse.facts, derived, sameScope, compactionSwitchMode,
     isolated: Boolean(reuse.sidechat && !reuse.sidechat.opening && reuse.sidechat.key === candidate.key),
     restarted: Boolean(history && !nativeReturn && reuse.checks.restarted(candidate)),
@@ -758,7 +742,7 @@ function planConversation(ctx, candidate, sameScope) {
       const echo = request.messages.find((_, i) => i >= plan.start && reuse.facts[i].kind === "core");
       if (!candidate.replyHash || replyDigest(echo) !== candidate.replyHash) throw unconfirmedToolResult();
     }
-    plan.missing = "reject";
+    plan = withTurnPlan(plan, { missing: "reject" });
   }
   if (invalid) {
     const { reason, prefixMatch, mismatch } = invalid;
@@ -789,7 +773,7 @@ function planConversation(ctx, candidate, sameScope) {
   }
   if (plan.action === "compact_switch") {
     if (hasCompactionToolReturn(ctx)) throw unconfirmedToolResult();
-    return { ...plan, mode: compactionSwitchMode };
+    return withTurnPlan(plan, { mode: compactionSwitchMode });
   }
   if (plan.action === "reuse" && !nativeReturn && !run.deltaInput && history && !candidate.heldTool
     && candidate.sentHistory?.rootHash && candidate.sentHistory.rootHash !== hashDigests([ctx.bridgeClientRoot]))
@@ -1021,7 +1005,8 @@ function prepareReuseInput(ctx, candidate, plan, sameScope) {
     const facts = reuse.freshFacts ?? (history.length === request.messages.length ? reuse.facts : turnFactsOf(history));
     const visible = promptMessages(history, Boolean(options.toolBridge), { facts });
     // 普通首问分支也叫 fresh_branch。只有 freshBranchPlan 核验过的续聊可收缩历史。
-    const resume = plan.kind === "fresh_branch" && Boolean(reuse.freshHistory);
+    const resume = plan.kind === "fresh_branch" && plan.allowTrim === true
+      && (plan.branchReason === "model_switch" || plan.branchReason === "host_restart_held");
     let keptUsers;
     const prompt = buildPrompt(visible, {
       toolInstruction: promptInstruction, nonce: options.ids.uuid(),

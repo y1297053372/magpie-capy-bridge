@@ -2,7 +2,8 @@ import {
   ambiguousHistoryChange, findPrefixMismatch, hashDigests, memoryPrefix, replyDigest, rewindPointOf,
 } from "./conversation.mjs";
 import { historyProjectionOf, openingPromptOf, validDigest, verifiedPoints } from "./history-digest.mjs";
-import { turnFactsOf } from "./turn-projection.mjs";
+import { hasModelSwitchInFacts, turnFactsOf } from "./turn-projection.mjs";
+import { TURN_BRANCH_REASONS, hasAnsweredHistory } from "./turn-decision.mjs";
 import { hasValidCompactionTail, isCompactionSummaryMessage } from "./compaction-detect.mjs";
 export { isSnapshotOnly, isTurnUpdate } from "./turn-projection.mjs";
 
@@ -131,13 +132,16 @@ export function declaredHistory(messages, digests, canReconcile, hasToolReturn =
     if (hasToolReturn || (entry.heldTool && (!restarted || entry.recoveryAttempt || entry.recoveryRootHash))) return;
     if (!entry.heldTool && (entry.toolRecovery || entry.recoveryAttempt || entry.recoveryRootHash)) {
       if (!isDistinctOpening(entry, mismatch)) return;
-      return { kind: "fresh_branch", distinctPrompt: true };
+      return { kind: "fresh_branch", branchReason: TURN_BRANCH_REASONS.INDEPENDENT_OPENING,
+        allowTrim: false, distinctPrompt: true };
     }
     if (firstTurn) {
       // 旧快照未保存逐条摘要，单独的原首问仍是可识别的精确截断。
       if (!restarted && (previousPrefix(entry, mismatch)
         || (messages.length === 1 && digests[0] === entry.sentHistory?.first))) return;
-      return { kind: "fresh_branch" };
+      const branchReason = entry.heldTool && restarted
+        ? TURN_BRANCH_REASONS.HOST_RESTART_HELD : TURN_BRANCH_REASONS.INDEPENDENT_OPENING;
+      return { kind: "fresh_branch", branchReason, allowTrim: branchReason === TURN_BRANCH_REASONS.HOST_RESTART_HELD };
     }
     if (!restarted || messages.length >= entry.sentCount || previousPrefix(entry, mismatch)) return;
     // 死桥只能从完整的历史答复后另起一支。不能以空答复、悬空调用或末批回填充当边界。
@@ -149,7 +153,25 @@ export function declaredHistory(messages, digests, canReconcile, hasToolReturn =
     const point = rewindPointOf(entry, digests, last + 1, true);
     const count = positions.indexOf(last) + 1;
     if (verifiedPoints(entry)?.some(p => p.count === count && p.question === digests[question])) return;
-    return point ? { kind: "rewind", point, question: digests[question] } : { kind: "fresh_branch" };
+    return point
+      ? { kind: "rewind", branchReason: TURN_BRANCH_REASONS.REWIND, allowTrim: false,
+        point, question: digests[question] }
+      : { kind: "fresh_branch", branchReason: TURN_BRANCH_REASONS.HOST_RESTART_HELD, allowTrim: true };
+  }
+
+  function modelSwitchBranch(entry, mismatch) {
+    if (!hasModelSwitchInFacts(facts) || !mismatch || entry.heldTool || entry.toolRecovery
+      || entry.recoveryAttempt || entry.recoveryRootHash || entry.needsProbe
+      || !entry.sentHistory?.count || !entry.replyHash
+      || !hasAnsweredHistory(messages, facts, 0, true, entry.replyHash)) return;
+    return { kind: "fresh_branch", branchReason: TURN_BRANCH_REASONS.MODEL_SWITCH, allowTrim: true };
+  }
+
+  function hostRestartBranch(entry, restarted, mismatch) {
+    if (!entry.heldTool || !restarted || !mismatch || entry.recoveryAttempt || !entry.toolRecovery
+      || entry.toolRecovery.invalid || entry.toolRecovery.timedOut || entry.toolRecovery.interrupted
+      || !hasAnsweredHistory(messages, facts)) return;
+    return { kind: "fresh_branch", branchReason: TURN_BRANCH_REASONS.HOST_RESTART_HELD, allowTrim: true };
   }
 
   function select(candidates, isRestarted = () => false) {
@@ -174,20 +196,29 @@ export function declaredHistory(messages, digests, canReconcile, hasToolReturn =
     const parent = candidates.find(entry => rewindPointOf(entry, digests, start));
     if (parent) return { key: parent.key };
     const eligible = [];
+    let previous = false;
     for (const entry of candidates) {
       const mismatch = findPrefixMismatch(messages, entry.msgDigests, entry.sentCount, digests);
       const restarted = isRestarted(entry);
-      if (previousPrefix(entry, mismatch) && !(firstTurn && restarted)) return { reason: "branch_unverified" };
-      if (independentBranch(entry, restarted, mismatch)) eligible.push(entry);
+      if (previousPrefix(entry, mismatch) && !(firstTurn && restarted)) {
+        previous = true;
+        continue;
+      }
+      const branch = independentBranch(entry, restarted, mismatch)
+        ?? modelSwitchBranch(entry, mismatch)
+        ?? hostRestartBranch(entry, restarted, mismatch);
+      if (branch) eligible.push({ entry, branch });
     }
     // 新首问只借用同族锁。任何一支能证明这是旧输入，都不能改借另一支绕过。
     if (eligible.length && (firstTurn ? eligible.length === candidates.length : eligible.length === 1)) {
       const selected = firstTurn
-        ? eligible.find(entry => !entry.heldTool && !entry.toolRecovery
-          && !entry.recoveryAttempt && !entry.recoveryRootHash) ?? eligible[0]
-        : eligible[0];
+        ? eligible.find(({ entry }) => !entry.heldTool && !entry.toolRecovery
+          && !entry.recoveryAttempt && !entry.recoveryRootHash)?.entry ?? eligible[0].entry
+        : eligible[0].entry;
       return { key: selected.key };
     }
+    if (eligible.length > 1) return { reason: "branch_ambiguous" };
+    if (previous) return { reason: "branch_unverified" };
     return { reason: "branch_unverified" };
   }
 

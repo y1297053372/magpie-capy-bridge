@@ -4,12 +4,58 @@ import { isPassiveUser, isSnapshotOnly, isSystemRole, isTurnUpdate, turnFactsOf 
 
 const STALE_PROBE_MS = 300_000;
 
+export const TURN_BRANCH_REASONS = Object.freeze({
+  INDEPENDENT_OPENING: "independent_opening",
+  HOST_RESTART_HELD: "host_restart_held",
+  MODEL_SWITCH: "model_switch",
+  REWIND: "rewind",
+});
+
+const BRANCHABLE_MISMATCHES = new Set([
+  "memory_reply", "memory_prefix", "history_mismatch", "rewind_mismatch", "no_rewind_points",
+]);
+
+function cloneAndFreeze(value, seen = new WeakMap()) {
+  if (!value || typeof value !== "object") return value;
+  if (seen.has(value)) return seen.get(value);
+  const copy = Array.isArray(value) ? [] : {};
+  seen.set(value, copy);
+  for (const [key, child] of Object.entries(value)) copy[key] = cloneAndFreeze(child, seen);
+  return Object.freeze(copy);
+}
+
+export function freezeTurnPlan(plan) {
+  const value = { allowTrim: false, ...plan };
+  return cloneAndFreeze(value);
+}
+
+export function withTurnPlan(plan, changes = {}) {
+  return freezeTurnPlan({ ...plan, ...changes });
+}
+
 export function needsReuseProbe(entry, now) {
   return entry.needsProbe === true || now - entry.lastUsed > STALE_PROBE_MS;
 }
 
 export function hasInterruptedTurn(entry) {
   return phaseOfEntry(entry).requiresInterruptedCheck;
+}
+
+// 只认答复后的真实问题。模型切换通知是策略证据，不能单独构成问题。
+export function hasAnsweredHistory(messages, facts, start = 0, requireNotice = false, replyHash) {
+  let question = false, notice = false;
+  for (let i = messages.length - 1; i >= start; i--) {
+    const m = messages[i];
+    if (m.role === "assistant" || m.role === "tool") {
+      if (!question || (requireNotice && !notice) || m.role !== "assistant" || m.name
+        || m.toolCalls?.length || m.toolCallId || !replyDigest(m)
+        || (replyHash && replyDigest(m) !== replyHash)) return false;
+      return facts.some((fact, index) => index < i && fact.active);
+    }
+    if (facts[i].modelSwitch) notice = true;
+    else if (facts[i].active) question = true;
+  }
+  return false;
 }
 
 // 仅略过普通答复回声。调用、回填和合成图片仍按各自路径处理。
@@ -117,10 +163,59 @@ function changedTurn(entry, state, input, invalid) {
   return { ...change, action: "reuse", probe: "standard", missing: state.rootBound ? "tool_history" : "replace" };
 }
 
+function mismatchKindOf(entry, plan) {
+  if (plan.action === "reject" && BRANCHABLE_MISMATCHES.has(plan.reason)) return "history_changed";
+  if (plan.action === "reject" && plan.reason === "tool_history" && entry?.heldTool)
+    return "held_tool_history";
+}
+
+function normalizePlan(entry, plan) {
+  const branchReason = plan.branchReason
+    ?? (plan.kind === "rewind" ? TURN_BRANCH_REASONS.REWIND : undefined);
+  return freezeTurnPlan({
+    ...plan,
+    ...(mismatchKindOf(entry, plan) ? { mismatchKind: mismatchKindOf(entry, plan) } : {}),
+    ...(branchReason ? { branchReason } : {}),
+    allowTrim: plan.allowTrim === true,
+  });
+}
+
+function policyCanBranch(entry, plan, policy) {
+  if (!policy?.branchReason || policy.enabled === false || policy.eligible === false) return false;
+  switch (policy.branchReason) {
+    case TURN_BRANCH_REASONS.MODEL_SWITCH:
+      return !entry?.heldTool && plan.action === "reject" && plan.mismatchKind === "history_changed";
+    case TURN_BRANCH_REASONS.HOST_RESTART_HELD:
+      return entry?.heldTool === true && (
+        (plan.action === "reuse" && ["matched", "system_shift"].includes(plan.kind))
+        || (plan.action === "reject" && ["history_changed", "held_tool_history"].includes(plan.mismatchKind))
+      );
+    case TURN_BRANCH_REASONS.INDEPENDENT_OPENING:
+    case TURN_BRANCH_REASONS.REWIND:
+      return plan.action === "fork";
+    default:
+      return false;
+  }
+}
+
+export function applyBranchPolicy(plan, policy) {
+  if (!policyCanBranch(policy?.entry, plan, policy)) return freezeTurnPlan(plan);
+  return freezeTurnPlan({
+    ...plan,
+    action: "fork",
+    kind: "fresh_branch",
+    start: 0,
+    probe: "none",
+    missing: "reject",
+    branchReason: policy.branchReason,
+    allowTrim: policy.allowTrim === true,
+  });
+}
+
 // 在选支和取锁之后使用当前条目。只读请求证据，不接触注册表、设备、文件、时钟或网络。
 // start 到输入末尾是原始增量（含答复回声）。非连续时 indexes 指定投递和上传共用的下标。
 // 结算和中断优先于普通追问。after_return 要等原桥核对和设备准备后再决定是否探测。
-export function decideTurn(entry, input) {
+function decideTurnUnfrozen(entry, input) {
   const { messages, digests, history, derived, sameScope, deltaInput, toolReturn, now } = input;
   const state = phaseOfEntry(entry);
   if (state.phase === THREAD_PHASE.RETIRED) return reject("retired");
@@ -199,4 +294,14 @@ export function decideTurn(entry, input) {
     probe: toolReturn ? "after_return" : needsReuseProbe(entry, now) ? "standard" : "none",
     missing: state.rootBound ? "recovery_missing" : "replace",
   };
+}
+
+export function planTurnWithBranchPolicy(entry, input) {
+  const base = normalizePlan(entry, decideTurnUnfrozen(entry, input));
+  const policy = input?.branchPolicy;
+  return policy ? applyBranchPolicy(base, { ...policy, entry }) : base;
+}
+
+export function decideTurn(entry, input) {
+  return planTurnWithBranchPolicy(entry, { ...input, branchPolicy: undefined });
 }

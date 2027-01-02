@@ -1,8 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
 
-// 与设备结果编码支持的原生 handler 保持一致。搜索工具仍经 MCP 交付。
-export const BRIDGEABLE = new Set(["bash", "shell", "read", "write", "edit", "apply_patch", "file_read", "file_write", "mcp_call"]);
 export const READ_SHELL_FALLBACK_KIND = "read_shell_fallback";
 
 const FILE_PATH = {
@@ -22,16 +20,21 @@ function terms(...words) {
 
 // 传输、重载和工单工具也可能只有 path 或 path + content，关键词和纯签名都要排除。
 const NON_FILE_OPERATIONS = ["upload", "download", "reload", "issue", "issues"];
+const IMAGE_NAMES = ["read_image", "readimage", "image_read", "view_image"];
+const LOCAL_NAME = /^[a-z0-9]+(?:[_-][a-z0-9]+)*$/iu;
 
-// 每个能力同时声明原生入口、历史 kind、兼容名称、参数签名和转换。
+// handlers 是设备可交付入口，mappingOnly 仅用于转换。nativeNames 是由原生通道
+// 覆盖、不必重复同步到 MCP 的客户端名称，不能据此扩大设备入口或授权改写路径。
 // core 是必须能接收字符串的核心字段。fallback 只决定宽松声明的输出键，不作为识别证据。
 const CAPABILITY_SPECS = {
   shell: {
-    kind: "run", handlers: ["bash", "shell", "powershell"],
+    kind: "run", handlers: ["bash", "shell"], mappingOnly: ["powershell"],
+    channel: "native", resourceScope: "local", operationEffect: "execute",
+    nativeNames: ["bash", "shell", "pwsh", "powershell", "power_shell"],
     aliases: ["execute_command", "exec_command", "shell_command", "run_command", "run_shell_command", "run_terminal_cmd", "shell_exec", "execute_bash", "terminal", "shell", "bash", "pwsh", "powershell", "power_shell", "exec", "command", "execute", "run"],
     hit: terms("exec", "execute", "command", "shell", "bash", "terminal", "pwsh", "powershell"),
     miss: terms("read", "write", "edit", "patch", "list", "glob", "search"),
-    powerShell: /^(?:pwsh|powershell)$/iu,
+    powerShell: /^(?:pwsh|power_?shell)$/iu,
     windowsPowerShell: /^exec_command$/iu,
     fields: {
       command: { keys: ["command", "cmd", "shell_command", "script", "input", "code", "command_line", "commandLine", "shellCommand"],
@@ -44,6 +47,7 @@ const CAPABILITY_SPECS = {
   },
   read: {
     kind: "read", handlers: ["read", "file_read"],
+    channel: "native", resourceScope: "local", operationEffect: "read", nativeNames: ["read"],
     aliases: ["read_file", "file_read", "view_file", "read_text_file", "open_file", "cat", "read", "view"],
     hit: terms("read", "cat", "view", "open", "load", "head", "tail"),
     miss: terms("write", "save", "create", "edit", "patch", "replace", "delete", "remove", ...NON_FILE_OPERATIONS),
@@ -57,6 +61,7 @@ const CAPABILITY_SPECS = {
   },
   write: {
     kind: "write", handlers: ["write", "file_write"],
+    channel: "native", resourceScope: "local", operationEffect: "write", nativeNames: ["write"],
     aliases: ["write_file", "file_write", "create_file", "write_to_file", "save_file", "write_file_content", "write"],
     hit: terms("write", "save", "create", "put"),
     miss: terms("read", "edit", "patch", "replace", "delete", "remove", "list", "append", ...NON_FILE_OPERATIONS),
@@ -72,6 +77,7 @@ const CAPABILITY_SPECS = {
   },
   edit: {
     kind: "edit", handlers: ["edit"],
+    channel: "native", resourceScope: "local", operationEffect: "edit", nativeNames: ["edit"],
     aliases: ["edit_file", "replace_in_file", "str_replace_editor", "str_replace", "edit", "modify_file"],
     hit: terms("edit", "replace", "modify", "update", "str_replace"),
     miss: terms("read", "write", "create", "delete", "remove", "list"),
@@ -91,6 +97,7 @@ const CAPABILITY_SPECS = {
   },
   patch: {
     kind: "patch", handlers: ["apply_patch"],
+    channel: "native", resourceScope: "local", operationEffect: "patch", nativeNames: ["apply_patch"],
     aliases: ["apply_patch", "patch_file", "patch"],
     hit: terms("patch", "diff"),
     miss: terms("read", "write", "create", "delete", "remove", "list"),
@@ -101,7 +108,8 @@ const CAPABILITY_SPECS = {
     },
   },
   glob: {
-    kind: "glob", handlers: ["glob"], aliases: ["glob", "glob_files", "find_files", "file_glob"],
+    kind: "glob", handlers: [], mappingOnly: ["glob"], aliases: ["glob", "glob_files", "find_files", "file_glob"],
+    channel: "mcp", resourceScope: "local", operationEffect: "read", nativeNames: [],
     hit: terms("glob", "find_files"), miss: terms("grep", "ripgrep", "content", "delete", "remove"),
     fields: {
       pattern: { keys: ["pattern", "glob", "glob_pattern", "globPattern"], core: true, fallback: "pattern",
@@ -110,7 +118,8 @@ const CAPABILITY_SPECS = {
     },
   },
   grep: {
-    kind: "grep", handlers: ["grep"], aliases: ["grep", "ripgrep", "search_files", "search_text"],
+    kind: "grep", handlers: [], mappingOnly: ["grep"], aliases: ["grep", "ripgrep", "search_files", "search_text"],
+    channel: "mcp", resourceScope: "local", operationEffect: "read", nativeNames: [],
     hit: terms("grep", "ripgrep", "search_text", "search_content"), miss: terms("glob", "delete", "remove"),
     fields: {
       pattern: { keys: ["pattern", "regex", "query", "search_pattern", "searchPattern"], core: true, fallback: "pattern",
@@ -120,7 +129,8 @@ const CAPABILITY_SPECS = {
     },
   },
   execute: {
-    kind: "execute", handlers: [], name: "execute",
+    kind: "execute", handlers: [], name: "execute", aliases: ["execute"],
+    channel: "native", resourceScope: "client", operationEffect: "execute", nativeNames: ["execute"],
     fields: { code: { keys: ["code"], core: true } },
     adapt(handler, args) {
       const code = nativeToolCode(handler, args);
@@ -128,19 +138,36 @@ const CAPABILITY_SPECS = {
     },
   },
   image_read: {
-    kind: "image", handlers: ["image_read", "read_image"], aliases: ["read_image", "readimage", "image_read", "view_image"],
+    kind: "image", handlers: [], mappingOnly: ["image_read", "read_image"],
+    channel: "native", resourceScope: "local", operationEffect: "read",
+    nativeNames: IMAGE_NAMES, aliases: IMAGE_NAMES,
     fields: {
       path: { ...FILE_PATH, keys: [...FILE_PATH.keys, "image_path", "imagePath"], fallback: "file_path",
         ambiguous: FILE_PATH.keys },
     },
   },
+  mcp: {
+    kind: "mcp", handlers: ["mcp_call"], channel: "mcp", resourceScope: "client",
+    operationEffect: "unknown", nativeNames: [],
+  },
 };
 
+export const BRIDGEABLE = new Set();
+const PROXY_NATIVE_NAMES = new Set();
+const LOCAL_PATH_TOOL_NAMES = new Set();
+const SPECS_BY_ALIAS = new Map();
 const SPECS_BY_HANDLER = new Map();
 const SPECS_BY_KIND = new Map();
 for (const spec of Object.values(CAPABILITY_SPECS)) {
-  for (const handler of spec.handlers) SPECS_BY_HANDLER.set(handler, spec);
+  for (const handler of spec.handlers) BRIDGEABLE.add(handler);
+  for (const handler of [...spec.handlers, ...(spec.mappingOnly ?? [])]) SPECS_BY_HANDLER.set(handler, spec);
+  for (const name of spec.nativeNames) PROXY_NATIVE_NAMES.add(name);
+  for (const name of spec.aliases ?? []) SPECS_BY_ALIAS.set(name, spec);
   SPECS_BY_KIND.set(spec.kind, spec);
+}
+// execute 也是历史 Shell 别名，专用协议优先，不能据此改写代理实参中的路径。
+for (const [name, spec] of SPECS_BY_ALIAS) {
+  if (spec.resourceScope === "local") LOCAL_PATH_TOOL_NAMES.add(name);
 }
 
 const REQUIRED_NONEMPTY = /(path|file|command|cmd|old|patch|query|name)/iu;
@@ -169,7 +196,6 @@ export const PROXY_TOOL_DEFINITION = {
     required: ["name"]
   }
 };
-const PROXY_NATIVE_NAMES = new Set(["read", "write", "edit", "apply_patch", "pwsh", "powershell", "power_shell", "bash", "shell", "read_image", "readimage", "execute"]);
 
 export function isProxyToolName(name) {
   const value = String(name ?? "").trim();
@@ -204,6 +230,8 @@ export function redirectWorktreePathInCommand(command, worktreeRoot, clientRoot)
   return forwardFrom !== from ? replaceRoot(out, forwardFrom, forwardTo) : out;
 }
 
+export const FILE_DELIVERY_ALIAS = "present";
+const DELIVERY_FLAGS = ["file_delivery", "deliver_file", FILE_DELIVERY_ALIAS, "fileDelivery", "deliverFile"];
 const OUTPUT_FIELDS = [
   "outputSchema", "output_schema", "resultSchema", "result_schema", "capabilities", "output",
   "outputMedia", "output_media", "mediaOutput", "media_output", "outputTypes", "output_types",
@@ -212,8 +240,9 @@ const OUTPUT_FIELDS = [
 ];
 
 // 这些字段只在当前请求的执行面生效，不进入工具提示词、哈希、发现清单或落盘 JSON。
+const EXECUTION_FIELDS = [...OUTPUT_FIELDS, ...DELIVERY_FLAGS];
 function copyOutputFields(target, source) {
-  for (const key of OUTPUT_FIELDS) {
+  for (const key of EXECUTION_FIELDS) {
     if (Object.hasOwn(source, key)) Object.defineProperty(target, key, { value: source[key] });
   }
 }
@@ -309,7 +338,7 @@ export function isBridgeableHandler(handler) {
 
 
 function propertiesOf(tool) {
-  const parameters = tool?.parameters;
+  const parameters = tool?.parameters ?? tool?.inputSchema;
   if (!parameters || typeof parameters !== "object")
     return null;
   const properties = parameters.properties;
@@ -342,7 +371,7 @@ function targetSpec(tool, spec) {
 function acceptsNativeArgs(tool, spec) {
   const props = propertiesOf(tool);
   if (!props || !Object.keys(props).length)
-    return tool.parameters?.additionalProperties !== false;
+    return (tool.parameters ?? tool.inputSchema)?.additionalProperties !== false;
   const target = targetSpec(tool, spec);
   const keys = bindFields(target, props);
   return Object.entries(target.fields).every(([name, field]) =>
@@ -354,8 +383,9 @@ function acceptsNativeArgs(tool, spec) {
 function matchesSignature(tool, spec) {
   const props = propertiesOf(tool);
   if (!props || targetSpec(tool, spec) !== spec) return false;
-  const { required } = tool.parameters;
-  if (!acceptsType(tool.parameters, "object")) return false;
+  const parameters = tool.parameters ?? tool.inputSchema;
+  const { required } = parameters;
+  if (!acceptsType(parameters, "object")) return false;
   const name = normalizeName(tool.name);
   const description = normalizeName(tool.description);
   if (spec.miss?.test(name) || spec.miss?.test(description) || /delete|remove|unlink|rename|truncate/u.test(name + "_" + description))
@@ -415,7 +445,7 @@ function readShellFallback(clientTools) {
   const shell = matchClientTool("bash", {}, clientTools);
   // 回退只对明确声明为 object 的命令 Schema 开放。缺少顶层类型且没有必填字段的
   // 旧式宽松声明无法证明命令参数形状，继续走原有拒绝路径，避免误把任意工具当 shell。
-  return shell?.tool?.parameters?.type === "object"
+  return (shell?.tool?.parameters ?? shell?.tool?.inputSchema)?.type === "object"
     ? { tool: shell.tool, kind: READ_SHELL_FALLBACK_KIND }
     : null;
 }
@@ -472,7 +502,11 @@ const IMAGE_READ_CLAIM = /^(?:reads?|displays?|views?|shows?|supports?(?: readin
 const IMAGE_READ_CLAIM_ZH = /^(?:本工具|该工具)?(?:可(?:以)?|支持)?(?:支持|读取|查看|展示|显示)(?:并(?:展示|显示))?(?:图片|图像)/u;
 const TEXT_FILE_READ_CLAIM = /^reads? (?:an? )?(?:(?:utf-?\d+|plain) )?text files?\b/iu;
 const IMAGE_ATTRIBUTE = "(?:metadata|descriptions?|(?:file ?)?names?|paths?|urls?)";
-const TEXT_RESULT = `(?:(?:plain )?text(?: files?)?|${IMAGE_ATTRIBUTE})`;
+const TEXT_ENCODING = "(?:utf[- ]?\\d+|base[- ]?64|ascii|unicode|hex(?:adecimal)?)";
+const TEXT_FORMAT = `(?:(?:plain )?(?:text|string)s?|${TEXT_ENCODING}(?:[- ]encoded)?(?: (?:text|string)s?)?)`;
+const TEXT_RESULT = `(?:${TEXT_FORMAT}(?: files?)?|${IMAGE_ATTRIBUTE})`;
+const ENCODED_TEXT_OUTPUT = new RegExp(`\\b(?:returns?|outputs?|provides?) (?:only )?(?:an? )?`
+  + `${TEXT_ENCODING}(?:[- ]encoded)? (?:text|strings?)\\b`, "iu");
 const OUTPUT_ACTION = "(?:reads?|returns?|supports?|outputs?)";
 const TEXT_ONLY = new RegExp(`\\b(?:text[- ]only|only ${OUTPUT_ACTION} ${TEXT_RESULT}`
   + `|${OUTPUT_ACTION} (?:only ${TEXT_RESULT}|${TEXT_RESULT} only))\\b|纯文本|仅(?:支持|限)?(?:读取)?文本`, "iu");
@@ -489,7 +523,10 @@ const IMAGE_READ_DENIALS = [
   new RegExp(`\\b(?:no|not|without|except|excluding|unsupported) (?:support for )?${IMAGE_OBJECT}(?: support(?:ed)?| output)?(?:$|[,():])`, "iu"),
   /(?:不(?:能|可|支持)?|无法|禁止|请勿)(?:使用本工具)?(?:读取|查看|展示|显示|处理|返回|输出)?(?:图片|图像)|(?:图片|图像)(?:文件)?(?:不支持|无法读取)/u,
   // 仅返回文字或图片属性。输入路径的使用说明不属于输出声明。
-  new RegExp(`\\b${IMAGE_OBJECT} as (?:plain )?text\\b`, "iu"),
+  new RegExp(`\\b${IMAGE_OBJECT} (?:(?:are |is )?(?:returned|read|encoded|converted|provided) )?`
+    + `(?:and (?:returns?|outputs?) (?:them|it) )?(?:as|in|to|into) (?:an? )?${TEXT_FORMAT}\\b`, "iu"),
+  new RegExp(`\\b(?:returns?|outputs?|provides?) (?:only )?(?:an? )?${TEXT_FORMAT}\\b`, "iu"),
+  /(?:图片|图像)(?:文件)?(?:仅)?(?:以|作为|转为|转换为|编码为|返回为)\s*(?:文本|字符串|utf[- ]?\d+|base[- ]?64|ascii)|以\s*(?:文本|字符串|utf[- ]?\d+|base[- ]?64|ascii)\s*(?:文本|字符串)?(?:形式)?(?:返回|读取|输出)(?:图片|图像)/iu,
   new RegExp(`${IMAGE_READ_CLAIM.source}(?: files?)? ${IMAGE_ATTRIBUTE}\\b`, "iu"),
   new RegExp(`\\b(?:${IMAGE_ACTION}s?|provides?|extracts?|supports?(?: reading)?) (?:only )?(?:an? |the )?`
     + `(?:${IMAGE_OBJECT} ${IMAGE_ATTRIBUTE}|${IMAGE_ATTRIBUTE} (?:of|for|from|to))\\b`, "iu"),
@@ -566,7 +603,7 @@ function descriptionMediaState(description, fallback = "") {
   let state = fallback;
   for (const part of description.split(/[.!?;\r\n。！？；]+/u)) {
     const sentence = part.trim().replace(/\s+/gu, " ");
-    if (TEXT_ONLY.test(sentence)) return "text";
+    if (TEXT_ONLY.test(sentence) || ENCODED_TEXT_OUTPUT.test(sentence)) return "text";
     const claim = sentence.replace(/^[\s*•-]*(?:(?:this (?:tool|reader)|it)\s+)?(?:can\s+)?(?:also\s+)?/iu, "");
     // 通用读取只声明读取文本文件时不探测。后面的肯定读图声明仍可补充能力。
     if (!state && TEXT_FILE_READ_CLAIM.test(claim)) state = "text";
@@ -578,32 +615,35 @@ function descriptionMediaState(description, fallback = "") {
 }
 
 // 结构化输出证据与兼容描述分开核对。撤回明确授权后，旧描述不能为排队调用补证。
-function explicitReadMediaDeclaration(tool, clientCapabilities) {
-  if (/(?:^|_)text(?:_|$)/u.test(normalizeName(tool.name))) return "text";
+function mediaEvidence(tool, clientCapabilities, dedicated = isDedicatedImageReader(tool)) {
+  const requested = mediaStateOf(namedCapabilityOf(clientCapabilities, tool, true), 0, true);
   const declared = explicitMediaStateOfTool(tool);
-  const client = mediaStateOf(namedCapabilityOf(clientCapabilities, tool, true), 0, true);
-  if (declared === "text" || client === "text") return "text";
-  return declared || client;
+  // 否定是硬约束。其余证据按请求、工具输出、专用名称/签名、受限描述依次使用。
+  if (requested === "text" || declared === "text" || /(?:^|_)text(?:_|$)/u.test(normalizeName(tool.name)))
+    return { declaration: "text", source: "explicit" };
+  if (requested || declared) return { declaration: requested || declared, source: "explicit" };
+  return { declaration: descriptionMediaState(tool.description, dedicated ? "media" : ""), source: "description" };
 }
 
 export function readMediaDeclaration(tool, clientCapabilities) {
-  const explicit = explicitReadMediaDeclaration(tool, clientCapabilities);
-  if (explicit) return explicit;
-  const dedicated = isImageToolName(tool.name) || hasImageReadSignature(tool);
-  return descriptionMediaState(tool.description, dedicated ? "media" : "");
+  return mediaEvidence(tool, clientCapabilities).declaration;
 }
 
 function hasImageReadSignature(tool) {
   const spec = CAPABILITY_SPECS.image_read;
-  return !/^mcp__/iu.test(tool.name) && !isProxyToolName(tool.name)
+  return LOCAL_NAME.test(tool.name) && !isProxyToolName(tool.name)
     && acceptsNativeArgs(tool, spec) && matchesSignature(tool, spec);
+}
+
+function isDedicatedImageReader(tool) {
+  return isImageToolName(tool.name) || hasImageReadSignature(tool);
 }
 
 // 通用读取必须能只传一个字符串路径。分页可选，未知路径别名、额外必填项、
 // 远端服务名及写入类工具都不能凭媒体输出字段获得本机读取权限。
 function genericReadName(tool) {
   const name = normalizeName(tool.name);
-  if (!/^[a-z0-9]+(?:[_-][a-z0-9]+)*$/iu.test(tool.name) || /^mcp__/iu.test(tool.name)
+  if (!LOCAL_NAME.test(tool.name)
     || isProxyToolName(tool.name) || isImageToolName(tool.name) || name === "execute"
     || CAPABILITY_SPECS.read.miss.test(name) || /delete|remove|unlink|rename|truncate/u.test(name)) return false;
   if (GENERIC_READ_NAMES.has(name) || CAPABILITY_SPECS.read.hit.test(name) || READER_NAME.test(name)) return true;
@@ -616,11 +656,12 @@ function genericReadName(tool) {
 
 export function mediaReadPathKey(tool) {
   const props = propertiesOf(tool);
-  if (!props || !acceptsType(tool.parameters, "object")) return;
+  const parameters = tool.parameters ?? tool.inputSchema;
+  if (!props || !acceptsType(parameters, "object")) return;
   const paths = CAPABILITY_SPECS.image_read.fields.path.keys.filter(key => Object.hasOwn(props, key));
   const [key] = paths;
   if (paths.length !== 1 || !READ_PATH_KEYS.includes(key) || !props[key] || !acceptsType(props[key])) return;
-  const { required = [] } = tool.parameters;
+  const { required = [] } = parameters;
   if (!Array.isArray(required) || required.some(name => name !== key)) return;
   if (genericReadName(tool)) return key;
 }
@@ -636,12 +677,7 @@ export function readMediaCandidate(clientTools, clientCapabilities) {
   if (!candidate) return null;
   const { tool } = candidate;
   if (clientTools.some(other => other !== tool && other.name === tool.name)) return null;
-  const explicit = explicitReadMediaDeclaration(tool, clientCapabilities);
-  return {
-    ...candidate,
-    declaration: explicit || descriptionMediaState(tool.description),
-    source: explicit ? "explicit" : "description",
-  };
+  return { ...candidate, ...mediaEvidence(tool, clientCapabilities) };
 }
 
 const READ_MEDIA_REFUSAL = "客户端 Read 的图片输出能力未被当前会话明确确认，不能安全读取图片。请直接提供图片附件，或使用客户端声明的图片工具。";
@@ -667,7 +703,7 @@ export function readMediaDecision(params, clientTools, options = {}) {
     if (bound?.source === "description" && declaration !== "media") return { refusal: READ_MEDIA_REFUSAL };
     if (declaration === "media" || bound?.state === "media") return { tool, kind: "image" };
   }
-  if (options.allowProbe === true && tool.parameters.properties[key]?.type)
+  if (options.allowProbe === true && propertiesOf(tool)[key]?.type)
     return { tool, kind: "read", mediaMode: "probe" };
   return null;
 }
@@ -693,17 +729,16 @@ export function remoteAttachmentReason(params, context) {
 }
 
 // MCP 指名调用不能改派其他工具。用同一份声明同时决定是否允许读取和如何结算结果。
-export function checkClientRead(tool, args, context) {
-  const key = normalizeName(tool.name);
-  const image = IMAGE_TOOL_NAMES.has(key);
+export function checkClientRead(tool, args, context, descriptor = describeClientTool(tool, context?.clientCapabilities)) {
+  const { normalizedName: key, dedicatedImage: image } = descriptor;
   if (!CAPABILITY_SPECS.read.aliases.includes(key) && !image && !genericReadName(tool)) return { image: false };
   const reason = remoteAttachmentReason(args, context);
   if (reason) return { refusal: reason };
-  if (image) return readMediaDeclaration(tool, context?.clientCapabilities) === "text"
+  if (image) return descriptor.mediaDeclaration === "text"
     ? { refusal: READ_MEDIA_REFUSAL } : { image };
   const paths = CAPABILITY_SPECS.image_read.fields.path.keys.filter(name => args[name] != null);
   if (!paths.some(name => isImagePath(args[name]))) return { image };
-  if (paths.length !== 1 || paths[0] !== mediaReadPathKey(tool)) return { refusal: READ_MEDIA_REFUSAL };
+  if (paths.length !== 1 || paths[0] !== descriptor.mediaPathKey) return { refusal: READ_MEDIA_REFUSAL };
   const listedTools = Array.isArray(context?.clientTools) ? context.clientTools : [tool];
   const decision = readMediaDecision(args, listedTools, {
     clientCapabilities: context?.clientCapabilities,
@@ -807,16 +842,22 @@ function psQuote(text) {
   return `'${String(text).replaceAll("'", "''")}'`;
 }
 
-export function isPowerShellTool(tool) {
+function shellDialectOf(tool) {
   const name = String(tool?.name ?? "");
   const spec = CAPABILITY_SPECS.shell;
-  if (spec.powerShell.test(name) || (process.platform === "win32" && spec.windowsPowerShell.test(name)))
-    return true;
-  if (/\b(?:bash|posix|sh)\b/iu.test(name))
-    return false;
+  if (spec.powerShell.test(name)) return "powershell";
+  if (/\b(?:bash|posix|sh)\b/iu.test(name)) return "posix";
   const description = String(tool?.description ?? "");
-  return /\b(?:powershell|pwsh)\b/iu.test(description)
-    && (process.platform === "win32" || !/\bon windows\b/iu.test(description));
+  // 不把排除的方言当成执行环境。Windows 下 exec_command 的历史默认值仅在没有方言证据时使用。
+  const affirmed = description.replace(/\b(?:not|no|without|avoid|instead of|rather than|never|doesn['’]t)\s+(?:(?:use|using|run|running|support|in|on|with)\s+)*(?:windows\s+)?(?:powershell|pwsh|bash|posix|sh)\b/giu, "");
+  if (/\b(?:powershell|pwsh)\b/iu.test(affirmed))
+    return process.platform === "win32" || !/\bon windows\b/iu.test(affirmed) ? "powershell" : "posix";
+  if (/\b(?:bash|posix|sh)\b/iu.test(affirmed) || /\b(?:powershell|pwsh)\b/iu.test(description)) return "posix";
+  return process.platform === "win32" && spec.windowsPowerShell.test(name) ? "powershell" : "posix";
+}
+
+export function isPowerShellTool(tool) {
+  return shellDialectOf(tool) === "powershell";
 }
 
 // Capy 云端会给模型发起的每条 bash 命令前置一段 git 署名 guard：
@@ -882,6 +923,62 @@ export function toolGuardPolicy(tool, context) {
   const local = coAuthorGuardPolicy(tool.capabilities, context.guardPolicy);
   const request = coAuthorGuardPolicy(context.clientCapabilities, local);
   return coAuthorGuardPolicy(namedCapabilityOf(context.clientCapabilities, tool), request);
+}
+
+function deliveryFlag(value) {
+  if (typeof value === "string") return DELIVERY_FLAGS.includes(value) || undefined;
+  if (Array.isArray(value)) return value.some(key => DELIVERY_FLAGS.includes(key)) || undefined;
+  if (!value || typeof value !== "object") return;
+  const flags = DELIVERY_FLAGS.filter(key => Object.hasOwn(value, key)).map(key => value[key]);
+  if (flags.includes(false)) return false;
+  if (flags.includes(true)) return true;
+}
+
+function fileDeliveryOf(tool, capabilities) {
+  const named = namedCapabilityOf(capabilities, tool);
+  return deliveryFlag(named) ?? deliveryFlag(named?.capabilities)
+    ?? deliveryFlag(tool.capabilities) ?? deliveryFlag(tool);
+}
+
+// 只从本轮允许的精确原名中选择。显式声明优先，兼容名不能消除重名或同级歧义。
+export function selectFileDeliveryTool(clientTools, toolChoice, clientCapabilities) {
+  if (!Array.isArray(clientTools) || toolChoice === "none") return null;
+  const forced = forcedToolName(toolChoice);
+  const declared = [];
+  const aliases = [];
+  for (const tool of clientTools) {
+    if (typeof tool?.name !== "string" || !/^[\p{L}\p{N}_.:/-]{1,128}$/u.test(tool.name)
+      || isProxyToolName(tool.name) || (forced && forced !== tool.name)) continue;
+    const flag = fileDeliveryOf(tool, clientCapabilities);
+    if (flag === true) declared.push(tool);
+    else if (flag !== false && tool.name === FILE_DELIVERY_ALIAS) aliases.push(tool);
+  }
+  const candidates = declared.length ? declared : aliases;
+  if (candidates.length !== 1) return null;
+  const [selected] = candidates;
+  return clientTools.filter(tool => tool?.name === selected.name).length === 1 ? selected : null;
+}
+
+// ToolDescriptor 只保留值快照，不冻结调用方的 Schema，也不把请求能力写入发现清单。
+export function describeClientTool(tool, capabilities, guardFallback = false) {
+  const name = String(tool.name ?? "");
+  const normalizedName = normalizeName(name);
+  const namespace = /^(.*)(?:__|[.:/])[^.:/]+$/u.exec(name)?.[1] ?? "";
+  const local = isLocalPathTool(name);
+  const spec = local || name === CAPABILITY_SPECS.execute.name ? SPECS_BY_ALIAS.get(normalizedName) : undefined;
+  const parameters = tool.parameters ?? tool.inputSchema;
+  const dedicatedImage = isDedicatedImageReader(tool);
+  const { declaration, source } = mediaEvidence(tool, capabilities, dedicatedImage);
+  return Object.freeze({
+    name, normalizedName, namespace,
+    resourceScope: spec?.resourceScope ?? "client", operationEffect: spec?.operationEffect ?? "unknown",
+    inputKeys: Object.freeze(Object.keys(propertiesOf(tool) ?? {})),
+    required: Object.freeze(Array.isArray(parameters?.required) ? parameters.required.filter(key => typeof key === "string") : []),
+    dedicatedImage, mediaPathKey: mediaReadPathKey(tool), mediaDeclaration: declaration, mediaSource: source,
+    shellDialect: shellDialectOf(tool),
+    guardPolicy: toolGuardPolicy(tool, { clientCapabilities: capabilities, guardPolicy: guardFallback }),
+    fileDelivery: fileDeliveryOf(tool, capabilities),
+  });
 }
 
 // 给 DSH 的 pwsh 工具合成可读 description：跳过 Capy 的 co-author guard，取真实命令
@@ -984,7 +1081,7 @@ function shellArguments(handler, args, tool, options, keys) {
   let command = String(args.command ?? args.cmd ?? args.script ?? "");
   const requestedCwd = args.cwd ?? args.workdir;
   const posixHandler = handler === "bash" || handler === "shell";
-  const powerShell = posixHandler && isPowerShellTool(tool);
+  const powerShell = posixHandler && (options.descriptor?.shellDialect ?? shellDialectOf(tool)) === "powershell";
   const { cwd: cwdKey, timeout: timeoutKey } = keys;
   const effectiveRoot = requestedCwd !== undefined ? resolveAgainstRoot(requestedCwd, options.root) : options.root;
   let resolvedCwd = effectiveRoot;
@@ -1099,8 +1196,7 @@ function mapArguments(handler, args, tool, options) {
   return out;
 }
 
-function missingRequired(args, tool) {
-  const required = Array.isArray(tool?.parameters?.required) ? tool.parameters.required : [];
+function missingRequired(args, { required }) {
   for (const key of required) {
     if (typeof key !== "string" || !key)
       continue;
@@ -1113,16 +1209,43 @@ function missingRequired(args, tool) {
   return "";
 }
 
+// 结果整形和再次选择只用原始标量。MCP 的嵌套实参只留一份编码值，不持有外部可变引用。
+function encodedClientCall(handler, params, args, descriptor, kind, mediaMode, guardedCommand) {
+  const spec = SPECS_BY_HANDLER.get(handler) ?? CAPABILITY_SPECS.mcp;
+  const named = spec === CAPABILITY_SPECS.mcp;
+  const input = named ? args : params;
+  const originalPath = String(input?.path ?? input?.file_path ?? input?.filePath ?? input?.image_path ?? input?.imagePath ?? "");
+  const snapshot = Object.freeze(Object.fromEntries(Object.entries(params ?? {})
+    .filter(([, value]) => value == null || ["string", "number", "boolean"].includes(typeof value))));
+  const shellFallback = kind === READ_SHELL_FALLBACK_KIND;
+  const callPlan = Object.freeze({
+    handler, targetName: descriptor.name, kind,
+    channel: spec.channel,
+    resourceScope: named ? descriptor.resourceScope : spec.resourceScope,
+    operationEffect: named ? descriptor.operationEffect : spec.operationEffect,
+    mediaMode: mediaMode ?? (kind === "image" ? "image" : "text"),
+    shellFallback, shellDialect: kind === "run" || shellFallback ? descriptor.shellDialect : undefined,
+    guardPolicy: descriptor.guardPolicy, guardedCommand: guardedCommand === true,
+    encodedArgs: JSON.stringify(args), originalPath, params: snapshot,
+  });
+  return { call: { name: callPlan.targetName, arguments: callPlan.encodedArgs }, callPlan,
+    ...guardedCommand ? { guardedCommand: true } : {} };
+}
+
 export function buildClientCall(handler, params, tool, options = {}) {
-  const prepared = prepareArguments(handler, params, tool, options);
-  const args = mapArguments(handler, prepared.args, tool, options);
+  const descriptor = describeClientTool(tool, options.clientCapabilities, options.stripCoAuthorGuard);
+  const kind = options.kind ?? (handler === "mcp_call" ? "mcp" : targetSpec(tool, SPECS_BY_HANDLER.get(handler))?.kind);
+  const prepared = prepareArguments(handler, params, tool, { stripCoAuthorGuard: descriptor.guardPolicy });
+  // 探测保留 read 结果语义，输入仅发送图片路径，不传文本分页参数。
+  const args = mapArguments(handler, prepared.args, tool, {
+    ...options, descriptor, kind: options.mediaMode === "probe" && kind === "read" ? "image" : kind,
+  });
   if (!args)
     return { error: `无法把 ${handler} 映射到客户端工具 ${tool.name}。本次调用未执行，请按客户端声明的参数格式调用可用工具。` };
-  const missing = missingRequired(args, tool);
+  const missing = missingRequired(args, descriptor);
   if (missing)
     return { error: `调用 ${tool.name} 缺少必需参数 ${missing}。本次调用未执行，请按工具声明补齐参数后再调用。` };
-  return { call: { name: tool.name, arguments: JSON.stringify(args) },
-    ...prepared.guardedCommand ? { guardedCommand: true } : {} };
+  return encodedClientCall(handler, params, args, descriptor, kind, options.mediaMode, prepared.guardedCommand);
 }
 
 // 代理信封和目标参数各允许一次字符串解码。省略参数兼容无参工具，显式非法值不能降为空调用。
@@ -1144,28 +1267,23 @@ export function parseProxyArguments(input = {}) {
 }
 
 // 代理只能按本机能力的完整别名改写路径。带服务前缀的名称、关键词和签名推断都不能授权改写。
-const LOCAL_PATH_TOOL_NAMES = new Set([
-  CAPABILITY_SPECS.read, CAPABILITY_SPECS.write, CAPABILITY_SPECS.edit, CAPABILITY_SPECS.patch,
-  CAPABILITY_SPECS.shell, CAPABILITY_SPECS.image_read, CAPABILITY_SPECS.glob, CAPABILITY_SPECS.grep,
-].flatMap(spec => spec.aliases));
-
 function isLocalPathTool(name) {
   const key = normalizeName(name);
-  return /^[a-z0-9]+(?:[_-][a-z0-9]+)*$/iu.test(name)
-    && key !== CAPABILITY_SPECS.execute.name && LOCAL_PATH_TOOL_NAMES.has(key);
+  return LOCAL_NAME.test(name) && LOCAL_PATH_TOOL_NAMES.has(key);
 }
 
 // 先判断原始附件标识，再解析本地路径，不改写调用者的对象。
-export function buildProxyCall(tool, input, context, worktreeRoot) {
+export function buildProxyCall(tool, input, context, worktreeRoot, requestedName = tool.name) {
   const parsed = parseProxyArguments(input);
   if (parsed.error) return parsed;
-  const prepared = selectShellCommand("mcp_call", parsed.args, tool, toolGuardPolicy(tool, context));
+  const descriptor = describeClientTool(tool, context.clientCapabilities, context.guardPolicy);
+  const prepared = selectShellCommand("mcp_call", parsed.args, tool, descriptor.guardPolicy);
   const args = { ...prepared.args };
-  const checked = checkClientRead(tool, args, context);
+  const checked = checkClientRead(tool, args, context, descriptor);
   const { refusal, image } = checked;
   if (refusal)
     return { error: refusal };
-  if (isLocalPathTool(tool.name)) {
+  if (descriptor.resourceScope === "local") {
     const root = context.clientRoot || (typeof worktreeRoot === "string" ? worktreeRoot : "");
     for (const key of [...READ_PATH_KEYS, "workdir", "cwd"]) {
       if (key === "filePath" && !image && !checked.mediaProbe) continue;
@@ -1177,17 +1295,17 @@ export function buildProxyCall(tool, input, context, worktreeRoot) {
     if (typeof args.patch === "string")
       args.patch = rewritePatchPaths(args.patch, root);
   }
-  const missing = missingRequired(args, tool);
+  const missing = missingRequired(args, descriptor);
   if (missing)
     return { error: `调用 ${tool.name} 缺少必需参数 ${missing}。本次调用未执行，请先用 describe=true 查询参数结构，在 arguments 中补齐后再调用。` };
-  const originalPath = args.path ?? args.file_path ?? args.filePath;
   try {
+    const mode = checked.mediaProbe ? "probe" : image ? "image" : "text";
+    const built = encodedClientCall("mcp_call", { name: requestedName }, args, descriptor, "proxy", mode, prepared.guardedCommand);
     return {
-      call: { name: tool.name, arguments: JSON.stringify(args) },
-      ...prepared.guardedCommand ? { guardedCommand: true } : {},
+      ...built,
       image,
       mediaProbe: checked.mediaProbe === true,
-      originalPath: typeof originalPath === "string" ? originalPath : ""
+      originalPath: built.callPlan.originalPath
     };
   } catch {
     return { error: "代理 arguments 无法编码为 JSON，请检查参数值和嵌套深度。本次调用未执行。" };

@@ -185,8 +185,8 @@
 
 ### 5.2 匹配
 
-- `BRIDGEABLE = { bash, shell, read, write, edit, apply_patch, file_read, file_write, mcp_call }`。
-- `tool-mapping.mjs` 的 `CAPABILITY_SPECS` 描述 `shell`、`read`、`write`、`edit`、`patch`、`glob`、`grep`、`execute`、`image_read` 九种能力。启动时按 `handlers` 和 `kind` 建立 `SPECS_BY_HANDLER`、`SPECS_BY_KIND` 两个索引。能力表不扩大 `BRIDGEABLE` 的设备入口范围，搜索工具仍经 MCP 交付。
+- `BRIDGEABLE = { bash, shell, read, write, edit, apply_patch, file_read, file_write, mcp_call }`（与 `PROXY_NATIVE_NAMES`、`LOCAL_PATH_TOOL_NAMES` 统一从 `CAPABILITY_SPECS` 派生）。
+- `tool-mapping.mjs` 的 `CAPABILITY_SPECS` 描述 `shell`、`read`、`write`、`edit`、`patch`、`glob`、`grep`、`execute`、`image_read` 九种能力及其 `channel`、`resourceScope`、`operationEffect` 元数据；`describeClientTool` 生成冻结的 `ToolDescriptor`，`buildClientCall`/`buildProxyCall` 生成不可变 `CallPlan` 贯通入队、封存、交付复核与结果整形。能力表不扩大 `BRIDGEABLE` 的设备入口范围，搜索工具仍经 MCP 交付。
 - `normalizeName` 先拆 camelCase 再转小写；关键词和排斥词按完整词元或下划线分隔词组匹配（`load` 不命中 `upload`，`read` 不命中 `thread`），`upload`/`download`/`reload`/`issue` 等非文件操作不能经关键词或纯签名承接本机读写。`parseClientTools` 同时接受扁平 `inputSchema` 与嵌套 `function.parameters`，`parameters` 优先。
 - Chat 与 Responses 完成标准工具解析后，`restoreToolOutputFields` 以原始 `type: "function"` 的唯一名称匹配，优先取嵌套的 `function`，否则用扁平对象。跳过同名歧义和被协议过滤的工具，不按数组位置恢复。它与 `parseClientTools` 通过 `copyOutputFields` 把输出声明定义为不可枚举属性，供执行时读取，不进入工具提示、工具表哈希、发现清单或落盘 JSON。
 - 恢复的字段包括 `capabilities`、`output`，以及 `outputSchema`、`resultSchema`、`outputMedia`、`mediaOutput`、`outputTypes`、`mediaTypes`、`supportsImages`、`canReadImages`、`imageOutput` 及各自的蛇形别名。请求级能力的来源和合并规则见 §7.2。
@@ -278,7 +278,7 @@
 ### 5.7 新工具通知（实际行为与限制）
 
 - `settle` 对图片单独结算，标准工具直接图片也不会消耗通知。其余结果交给 `appendNewToolsNotice`，只处理 `content[0]` 为文本块的 MCP 结果，包括通过 `capy_bridge_call` 调用后回填的文本。`bash`、`read`、写入、编辑和补丁结果保持原形，均不消耗通知。
-- 当前 jam 有同步记录时，按声明顺序取 `context.clientTools` 中尚未报告的额外工具名并去重。通知列前 40 个名字和总数，附代理调用及参数查询方法。先追加到结果末尾，再将本批名字加入 `reportedToolNames`，同批后续结果不重复附加。
+- 当前 jam 有同步记录时，按声明顺序取 `context.clientTools` 中尚未报告的额外工具名并去重。单次通知最多展示前 40 个名字和总数，附代理调用及参数查询方法。先追加到结果末尾，再仅将本次实际展示的名字加入 `reportedToolNames`（超出 40 个的留待下一批 MCP 文本结果续报），同批后续结果不重复附加。
 - 没有合适的文本结果时不会另发消息。下一次同步会以实际列出的工具名更新记录。`describe:true` 直接返回参数说明，不经过 `settle`。
 
 ### 5.8 超时
@@ -395,7 +395,7 @@
 ### 5.15 原生附件交付与设备拒绝
 
 - `message_user` 的实时消息与设备文件请求分开处理。设备路由在 `invocations.begin` 按作用域、jam 和调用编号查重并通过恢复守卫后，精确拒绝 `files_stage`、`files_upload`。两者均返回 `status: "failed"` 和 `MachineServer.Unavailable`，即使机器能力为 `full` 也不读取、暂存或上传文件，不派发客户端调用。重复 POST 和 GET 沿用原终态。设备端的 `message_user` 和未知 handler 仍按原守卫与机器能力处理。
-- `invocationScopeOf` 复用隧道的账号、组织、设备摘要。`registerTools` 在原桥上保留该作用域。`activePresent` 核对当前 jam、活动上下文和设备归属，复用 `nativeToolClientStatus` 检查唯一精确同名且 `tool_choice` 允许的声明。只有这时才提示先用 `present`，成功后用不带 `files` 的 `message_user` 发最终文字。其他情况给通用说明。每次新调用重新检查，不读发现缓存或落盘清单。恢复首轮仍只提示文字答复。
+- `invocationScopeOf` 复用隧道的账号、组织、设备摘要。`registerTools` 在原桥上保留该作用域。`activeFileDeliveryTool` 核对当前 jam、活动上下文和设备归属，调用 `tool-mapping.mjs` 的 `selectFileDeliveryTool` 检查唯一显式声明文件交付能力或 `present` 别名且 `tool_choice` 允许的声明。只有这时才引导先用该工具交付文件，成功后用不带 `files` 的 `message_user` 发最终文字。其他情况给通用说明。每次新调用重新检查，不读发现缓存或落盘清单。恢复首轮仍只提示文字答复。
 - `machine_invocation_refused` 记录拒绝阶段 `recovery`、`file_delivery`、`bridge` 或 `machine`，以及 handler 枚举、可用的错误码、宿主短编号、数字连接号和流号。未列入枚举的名称记作 `unknown`。不记录原始 jam、调用编号、路径、参数、凭据、正文或拒绝消息。
 
 ## 6. realtime WebSocket

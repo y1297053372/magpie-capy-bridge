@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import { ToolBridgeHub } from "../src/capy/application/tool-bridge.mjs";
 import {
   PROXY_TOOL_DEFINITION, PROXY_TOOL_NAME, buildClientCall, buildProxyCall, coAuthorGuardPolicy,
-  isExtraClientTool, matchClientTool, matchImageTool, parseClientTools, readMediaDeclaration,
+  describeClientTool, isExtraClientTool, matchClientTool, matchImageTool, parseClientTools, readMediaDeclaration,
 } from "../src/capy/application/tool-mapping.mjs";
 
 const root = resolve("client");
@@ -267,6 +267,72 @@ test("专用工具不能覆盖结构化输出和本次请求的否定，通用 R
   for (const claim of ["Reads images.", "Reads text files and images."]) {
     const declared = { ...reader, description: claim + " " + advice };
     assert.equal(matchImageTool(params, [declared])?.kind, "image");
+  }
+});
+
+test("图片文本化描述否决专用名称、严格签名和通用 Read 探测", () => {
+  for (const description of [
+    "Reads images as UTF-8 text.", "Reads images as Base64 text.", "Reads images as ASCII.",
+    "Reads images. Returns Base64 text.", "Reads images and returns them as ASCII text.",
+    "Returns image files as a base64-encoded string.", "Images are returned as UTF8.",
+    "Reads images and returns a Unicode string.", "Converts pictures into plain text.",
+    "读取图片，以 Base64 文本形式返回图片。", "图像转换为 ASCII 字符串。",
+  ]) {
+    for (const target of [tool("Read", { path: str }), tool("read_image", { path: str }), tool("preview", { image_path: str })]) {
+      const reader = { ...target, description };
+      assert.equal(readMediaDeclaration(reader), "text", description);
+      assert.equal(describeClientTool(reader).mediaDeclaration, "text");
+      assert.equal(matchImageTool({ path: "photo.png" }, [reader], { allowProbe: true }), null);
+      const args = target.name === "preview" ? { image_path: "photo.png" } : { path: "photo.png" };
+      assert.match(buildProxyCall(reader, args, { allowReadMediaProbe: true }).error, /图片输出能力/u);
+    }
+  }
+});
+
+test("严格图片签名在指名 MCP 和代理中共用输出约束，交付前撤回时不改派", t => {
+  const target = tool("preview", { image_path: str });
+  const args = { image_path: "photo.png" };
+  for (const name of ["mcp__demo__preview", "repo.preview", "demo__preview"]) {
+    const remote = { ...target, name };
+    assert.equal(matchImageTool({ path: "photo.png" }, [remote]), null);
+    assert.equal(buildProxyCall(remote, args, {}).callPlan.mediaMode, "text");
+  }
+  for (const proxy of [false, true]) {
+    const hub = new ToolBridgeHub();
+    const jam = "strict-image";
+    t.after(() => hub.cancel(jam));
+    const named = { name: target.name, arguments: args };
+    const params = proxy ? { name: PROXY_TOOL_NAME, arguments: named } : named;
+    const hold = () => hub.hold(jam, { handler: "mcp_call", params });
+    hub.register(jam, { clientTools: [target] });
+    const pending = hub.findByCallId(hold().callId);
+    assert.equal(pending.plan.mediaMode, "image");
+    assert.equal(pending.plan.originalPath, args.image_path);
+    hub.register(jam, { clientTools: [{ ...target, description: "Reads images as Base64 text." }] });
+    assert.deepEqual(hub.callsForDelivery(jam, hub.flushHeld(jam)), []);
+    assert.equal(pending.completion.settlementReason, "declaration_changed");
+    assert.equal(hold().callId, undefined);
+    assert.equal(hub.hasPending(jam), false);
+  }
+});
+
+test("请求、工具输出和读图名称共享声明优先级，任何结构化否定均不降级探测", () => {
+  const target = { ...tool("Read", { path: str }), description: "Reads images." };
+  const request = supportsImages => ({ tools: { Read: { supportsImages } } });
+  for (const [fields, capabilities, expected] of [
+    [{ supportsImages: true }, request(false), "text"],
+    [{ outputTypes: ["text"] }, request(true), "text"],
+    [{ description: "Read text files." }, request(true), "media"],
+    [{ outputTypes: ["image"] }, undefined, "media"],
+    [{ outputTypes: ["text"] }, undefined, "text"],
+  ]) {
+    const reader = { ...target, ...fields };
+    const descriptor = describeClientTool(reader, capabilities);
+    assert.equal(descriptor.mediaSource, "explicit");
+    assert.equal(descriptor.mediaDeclaration, expected);
+    const match = matchClientTool("read", { path: "file.png" }, [reader],
+      { clientCapabilities: capabilities, allowProbe: true });
+    assert.equal(match?.kind, expected === "media" ? "image" : undefined);
   }
 });
 

@@ -1935,6 +1935,75 @@ for (const first of ["bash", "read", "图片", "图片失败"]) {
   })
 }
 
+test("新工具超过 40 个只登记已展示名称，下一批 MCP 续报第 41 个", t => {
+  const hub = new ToolBridgeHub()
+  const jam = "notice-pages"
+  t.after(() => hub.cancel(jam))
+  const known = [{ name: "lookup" }, { name: "read_image" }]
+  const fresh = Array.from({ length: 41 }, (_, i) => "extra_" + (i + 1))
+  const context = hub.register(jam, { clientTools: known })
+  hub.markToolsReported(jam, ["lookup", PROXY_TOOL_NAME])
+  const replies = []
+  const hold = params => hub.hold(jam, {
+    handler: "mcp_call", params, respond: ({ result }) => replies.push(result),
+  }).callId
+  const lookup = { name: "lookup" }
+  const proxy = { name: PROXY_TOOL_NAME, arguments: lookup }
+  const first = hold(lookup)
+  const other = hold(proxy)
+  assert.equal(hub.callsForDelivery(jam, hub.flushHeld(jam)).length, 2)
+  hub.register(jam, { clientTools: [...known, ...fresh.map(name => ({ name })), { name: fresh[40] }] })
+  hub.settle(jam, first, { content: "one" })
+  assert.ok(replies[0].content[0].text.includes(fresh.slice(0, 40).join(", ")))
+  assert.doesNotMatch(replies[0].content[0].text, /extra_41/u)
+  assert.deepEqual([...context.reportedToolNames], ["lookup", PROXY_TOOL_NAME, ...fresh.slice(0, 40)])
+  hub.settle(jam, other, { content: "two" })
+  assert.equal(replies[1].content[0].text, "two")
+  assert.equal(context.reportedToolNames.has("extra_41"), false)
+
+  const image = hold({ name: "read_image", arguments: { path: "demo.png" } })
+  const next = hold(proxy)
+  assert.equal(hub.callsForDelivery(jam, hub.flushHeld(jam)).length, 2)
+  hub.settle(jam, image, { images: [{ data: "QQ==" }] })
+  assert.equal(replies[2].kind, "media")
+  assert.equal(context.reportedToolNames.has("extra_41"), false)
+  hub.settle(jam, next, { content: "three" })
+  assert.match(replies[3].content[0].text, /1 个工具：extra_41。/u)
+  assert.deepEqual([...context.reportedToolNames], ["lookup", PROXY_TOOL_NAME, ...fresh])
+  hub.settle(jam, hold(lookup), { content: "four" })
+  assert.equal(replies[4].content[0].text, "four")
+})
+
+test("CallPlan 固定 Shell 读回退与原始路径，回填使用计划整形", t => {
+  const hub = new ToolBridgeHub()
+  const jam = "read-plan"
+  t.after(() => hub.cancel(jam))
+  const shell = { name: "exec_command", description: "Runs Bash, not PowerShell.",
+    parameters: { type: "object", properties: { cmd: { type: "string" } }, required: ["cmd"] } }
+  hub.register(jam, { clientTools: [shell] })
+  const params = { path: "first.txt", offset: 4 }
+  const replies = []
+  const { callId } = hub.hold(jam, { handler: "file_read", params, respond: ({ result }) => replies.push(result) })
+  const pending = hub.findByCallId(callId)
+  const { plan } = pending
+  assert.ok(Object.isFrozen(plan) && Object.isFrozen(plan.params))
+  assert.equal(plan.handler, "file_read")
+  assert.equal(plan.kind, "read_shell_fallback")
+  assert.equal(plan.channel, "native")
+  assert.equal(plan.operationEffect, "read")
+  assert.equal(plan.shellFallback, true)
+  assert.equal(plan.shellDialect, "posix")
+  assert.equal(plan.guardPolicy, false)
+  assert.equal(plan.targetName, shell.name)
+  assert.equal(plan.encodedArgs, pending.call.arguments)
+  assert.throws(() => { plan.params.path = "changed" }, TypeError)
+  params.path = "later.png"
+  assert.equal(hub.callsForDelivery(jam, hub.flushHeld(jam)).length, 1)
+  assert.equal(pending.plan, plan)
+  hub.settle(jam, callId, { content: "line\n[exit code: 0]" })
+  assert.deepEqual(replies, [{ kind: "read", path: "first.txt", content: { text: "line" }, isError: false }])
+})
+
 test("capy_bridge_call 新工具通知：mcp_sync 后 DSH 新解锁的工具在结果里只通知一次并可用代理调用", () => {
   const hub = new ToolBridgeHub({ batchMs: 5, waitMs: 5000 })
   const initialTools = parseClientTools([

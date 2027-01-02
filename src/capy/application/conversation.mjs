@@ -3,6 +3,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { planSnapshotEvictions, validSnapshot } from "../adapters/capy/snapshot-reconciler.mjs";
 import { advanceHead, matchesHead, ownsBatch, responseRecord, storedHead } from "./response-lineage.mjs";
 import { textOfContent } from "../domain/chat.mjs";
+import { planReusedPatch } from "../domain/thread-fsm.mjs";
 import {
   advanceRewindPoints, ambiguousHistoryChange, clean, digest, findPrefixMismatch, hashDigests,
   hashMessages, isRuntimeMemory, isSystemRole, memoryPrefix, messageDigestsOf, normalizedPoints,
@@ -725,13 +726,14 @@ export class ConversationRegistry {
   markHeldToolsDisposed(draining = false) {
     const affected = new Set();
     for (const entry of this.entries.values()) {
-      if (entry.dropped || !entry.heldTool || entry.hostClosed || entry.recoveryAttempt)
+      if (entry.dropped || !entry.heldTool)
         continue;
-      const point = entry.toolRecovery;
-      if (!point || point.invalid || point.timedOut || point.interrupted)
+      const patch = planReusedPatch(entry, { type: "host_closed" });
+      if (!patch)
         continue;
       if (this.persistedHeld.has(entry))
         continue;
+      const point = entry.toolRecovery;
       const bridge = this.offerBridges.get(entry);
       if (draining && (!bridge?.invocations?.ledger || !point.batchId || point.state !== "offered"
         || entry.ownerPid !== this.pid || entry.busy || (this.#inflight && this.#beforeDrain.has(point)))) continue;
@@ -739,7 +741,7 @@ export class ConversationRegistry {
         if (this.holders.has(entry) || !bridge.retireForRestart(entry)) continue;
         this.offerBridges.delete(entry);
       }
-      entry.hostClosed = true;
+      Object.assign(entry, patch);
       if (entry.accountKey)
         affected.add(entry.accountKey);
     }

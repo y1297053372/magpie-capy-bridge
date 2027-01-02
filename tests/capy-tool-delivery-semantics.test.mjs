@@ -55,6 +55,13 @@ for (const route of ["read", "mcp", "proxy"]) {
     const tool = reader();
     tool.parameters.properties.limit.maximum = 30;
     const f = queue(t, tool, route, { path: "demo.txt", limit: 60 });
+    const queued = f.pending.plan;
+    assert.ok(Object.isFrozen(queued));
+    assert.equal(queued.kind, route);
+    assert.equal(queued.channel, route === "read" ? "native" : "mcp");
+    assert.equal(queued.targetName, "read");
+    assert.equal(queued.mediaMode, "text");
+    assert.equal(queued.encodedArgs, f.calls[0].arguments);
     const run = { toolLimits: learnToolLimits([
       { role: "tool", name: "read", content: "Error: limit must be at most 20" },
       { role: "tool", name: "read", isError: false, content: "Error: limit must be at most 10" },
@@ -67,11 +74,19 @@ for (const route of ["read", "mcp", "proxy"]) {
     bridge.openSession({ realtime: { async *stream() {} } });
     const ready = f.hub.callsForDelivery(jam, f.calls);
     assert.equal(ready.length, 1);
+    const sealed = f.pending.plan;
+    assert.ok(Object.isFrozen(sealed));
+    assert.notEqual(sealed, queued);
+    assert.deepEqual(sealed, { ...queued, encodedArgs: ready[0].arguments });
+    assert.equal(JSON.parse(queued.encodedArgs).limit, 60);
     const { value } = bridge.emitHeldCalls(ready, { clearFallbackTimers() {} }).next();
     assert.equal(JSON.parse(value.calls[0].arguments).limit, 20);
     assert.deepEqual(committed, value.calls);
     assert.deepEqual(f.pending.call, value.calls[0]);
     assert.equal(f.pending.deliveryKey.arguments, value.calls[0].arguments);
+    assert.equal(f.pending.plan, sealed);
+    assert.equal(sealed.encodedArgs, value.calls[0].arguments);
+    assert.deepEqual(Object.keys(value.calls[0]).sort(), ["arguments", "id", "name"]);
     assert.equal(f.pending.offered, true);
     assert.deepEqual(f.replies, []);
   });
@@ -84,12 +99,15 @@ for (const route of ["read", "mcp", "proxy"]) {
       const tool = reader();
       Object.assign(tool.parameters.properties.limit, bounds);
       const f = queue(t, tool, route, { path: "demo.txt", limit: 60 });
+      const original = f.pending.plan;
       const bridge = createToolBridgeLifecycle({
         hub: f.hub, jamId: jam, run: { toolLimits: new Map([["read.limit", 20]]) }, turn: {},
         finalizeThread: assert.fail,
       });
       bridge.openSession({ realtime: { async *stream() {} } });
       f.reject();
+      assert.equal(f.pending.plan, original);
+      assert.equal(JSON.parse(original.encodedArgs).limit, 60);
       assert.equal(bridge.heldToolEmitted, false);
     }
   });
@@ -131,6 +149,25 @@ for (const route of ["read", "mcp", "proxy"]) {
     });
   }
 }
+
+test("交付复核只接受原计划的目标及调用编号，事件参数不能替换封存输入", t => {
+  const f = queue(t, reader());
+  const { plan, callId } = f.pending;
+  const fake = { id: callId, name: "other", arguments: '{"path":"other.txt","limit":2}' };
+  const [call] = f.hub.callsForDelivery(jam, [fake], calls => {
+    assert.equal(calls[0].arguments, plan.encodedArgs);
+    return calls;
+  });
+  assert.equal(call.name, plan.targetName);
+  assert.equal(call.arguments, plan.encodedArgs);
+  for (const change of [{ name: "other" }, { id: "unrelated" }]) {
+    const g = queue(t, reader());
+    const queued = g.pending.plan;
+    assert.deepEqual(g.hub.callsForDelivery(jam, g.calls, ([item]) => [{ ...item, ...change }]), []);
+    assert.equal(g.pending.completion.settlementReason, "declaration_changed");
+    assert.equal(g.pending.plan, queued);
+  }
+});
 
 test("原生同级候选冲突、优先级更高的工具和 Shell 方言变化不接管旧调用", t => {
   for (const next of [reader("ReadFile"), reader("read")]) {

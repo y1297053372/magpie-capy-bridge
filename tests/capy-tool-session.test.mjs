@@ -232,6 +232,63 @@ test("订阅前和等待中取消都不结算，也不记订阅故障", async ()
   assert.equal(getEventListeners(f.run.signal, "abort").length, 0);
 });
 
+test("emitHeldCalls 即使无需限幅也按计划交付，拒绝已撤回的声明", t => {
+  const hub = new ToolBridgeHub();
+  const jam = "emit-plan";
+  t.after(() => hub.cancel(jam));
+  const tools = [{ name: "lookup" }, { name: "removed" }];
+  hub.register(jam, { clientTools: tools });
+  const held = tools.map(({ name }) => hub.hold(jam, {
+    handler: "mcp_call", params: { name, arguments: { query: "original" } },
+  }));
+  const [first, removed] = held.map(({ callId }) => hub.findByCallId(callId));
+  const calls = hub.callsForDelivery(jam, hub.flushHeld(jam));
+  hub.register(jam, { clientTools: [tools[0]] });
+  const commits = [];
+  const bridge = createToolBridgeLifecycle({
+    hub, jamId: jam, run: {}, turn: {},
+    finalizeThread(held, failed, batch) { commits.push(structuredClone(batch)); },
+  });
+  const events = calls.map(call => ({ ...call, name: "other", arguments: "{}" }));
+  const { value } = bridge.emitHeldCalls(events, { clearFallbackTimers() {} }).next();
+  const expected = [{ id: first.callId, name: first.plan.targetName, arguments: first.plan.encodedArgs }];
+  assert.deepEqual(value.calls, expected);
+  assert.deepEqual(commits, [expected]);
+  assert.deepEqual(hub.contextOf(jam).offeredCallIds, new Set([first.callId]));
+  assert.equal(removed.completion.settlementReason, "declaration_changed");
+});
+
+test("多次入队合并交付按最终批次报告一次，媒体按计划和调用编号结算", t => {
+  const hub = new ToolBridgeHub();
+  const jam = "merged-plan";
+  t.after(() => hub.cancel(jam));
+  const tools = [{ name: "lookup" }, { name: "read_image" }];
+  const context = hub.register(jam, { clientTools: tools });
+  hub.markToolsReported(jam, ["lookup"]);
+  const replies = [];
+  const hold = (name, args = {}) => hub.hold(jam, {
+    handler: "mcp_call", params: { name, arguments: args }, respond: ({ result }) => replies.push(result),
+  }).callId;
+  const imageId = hold("read_image", { path: "original.png" });
+  const first = hold("lookup");
+  const calls = hub.flushHeld(jam);
+  const last = hold("lookup");
+  const bridge = createToolBridgeLifecycle({ hub, jamId: jam, run: {}, turn: {}, finalizeThread() {} });
+  bridge.emitHeldCalls([...calls, ...hub.flushHeld(jam)], { clearFallbackTimers() {} }).next();
+  assert.equal(hub.findByCallId(imageId).plan.mediaMode, "image");
+  const fresh = Array.from({ length: 41 }, (_, index) => ({ name: "new_" + index }));
+  hub.register(jam, { clientTools: [...tools, ...fresh] });
+  const batch = [imageId, first, last].map(result);
+  const delta = [batch[0], image("AA=="), batch[1], image("AQ=="), batch[2]];
+  settleMatchedResults(hub, jam, 1, batch, delta);
+  assert.equal(replies[0].kind, "media");
+  assert.equal(replies[0].bytes, "AA==");
+  assert.equal(replies[0].name, "original.png");
+  assert.match(replies[1].content[0].text, /客户端工具已更新/u);
+  assert.equal(replies[2].content[0].text, batch[2].content);
+  assert.equal(context.reportedToolNames.has("new_40"), false);
+});
+
 test("真实回填保留 isError 三态，明确成功的工具正文可以以 Error: 开头", t => {
   const hub = new ToolBridgeHub();
   const jam = "settle-status";

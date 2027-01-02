@@ -4,8 +4,8 @@ import { join, resolve } from "node:path";
 import { claudeRead, openCodeRead } from "./fixtures/multimodal-read.mjs";
 import { ToolBridgeHub } from "../src/capy/application/tool-bridge.mjs";
 import {
-  PROXY_TOOL_NAME, buildClientCall, buildProxyCall, clientReadRefusal, forcedToolName,
-  isBridgeableHandler, isExtraClientTool, matchClientTool, matchImageTool, mcpToolsOf,
+  BRIDGEABLE, PROXY_TOOL_NAME, buildClientCall, buildProxyCall, clientReadRefusal, describeClientTool, forcedToolName,
+  isBridgeableHandler, isExtraClientTool, isPowerShellTool, matchClientTool, matchImageTool, mcpToolsOf,
   nativeToolCode, parseClientTools, readMediaDeclaration, redirectWorktreePathInCommand, remoteAttachmentReason,
   rewriteCapyTools, rewritePatchPaths, stripCapyCoAuthorGuard, summarizeShellCommand,
 } from "../src/capy/application/tool-mapping.mjs";
@@ -63,6 +63,53 @@ test("额外工具排除原生名和带前缀的代理名，强制选择和可�
   assert.equal(isBridgeableHandler("mcp_call"), true);
   assert.equal(isBridgeableHandler("file_read"), true);
   assert.equal(isBridgeableHandler("execute"), false);
+});
+
+test("能力表统一图片别名的本地路径、MCP 过滤和原生入口边界", () => {
+  assert.deepEqual(BRIDGEABLE, new Set([
+    "bash", "shell", "read", "file_read", "write", "file_write", "edit", "apply_patch", "mcp_call",
+  ]));
+  for (const name of ["read_image", "readimage", "image_read", "view_image", "ViewImage"]) {
+    const target = tool(name, { path: { type: "string" } });
+    assert.equal(isExtraClientTool(target), false);
+    assert.equal(isBridgeableHandler(name), false);
+    const image = buildProxyCall(target, { path: "photo.png" }, { clientRoot: root });
+    assert.equal(callArgs(image).path, join(root, "photo.png"));
+    assert.equal(image.callPlan.mediaMode, "image");
+    assert.equal(image.callPlan.resourceScope, "local");
+    const remote = { ...target, name: "mcp__other__" + name };
+    assert.equal(isExtraClientTool(remote), true);
+    const proxied = buildProxyCall(remote, { path: "photo.png" }, { clientRoot: root });
+    assert.equal(callArgs(proxied).path, "photo.png");
+    assert.equal(proxied.callPlan.resourceScope, "client");
+  }
+  for (const name of ["glob", "grep", "exec_command", "execute"]) {
+    assert.equal(isExtraClientTool({ name }), name !== "execute");
+    assert.equal(callArgs(buildProxyCall({ name }, { path: "demo" }, { clientRoot: root })).path,
+      name === "execute" ? "demo" : join(root, "demo"));
+  }
+});
+
+test("ToolDescriptor 只保存当前名称、签名、输出能力和命名空间的冻结快照", () => {
+  const inputSchema = tool("Read", { filePath: { type: "string" } }, ["filePath"]).parameters;
+  const target = { name: "Read", inputSchema };
+  const capabilities = { tools: { Read: { supportsImages: true } } };
+  const descriptor = describeClientTool(target, capabilities);
+  assert.ok(Object.isFrozen(descriptor) && Object.isFrozen(descriptor.inputKeys) && Object.isFrozen(descriptor.required));
+  assert.equal(descriptor.name, "Read");
+  assert.equal(descriptor.normalizedName, "read");
+  assert.equal(descriptor.namespace, "");
+  assert.equal(descriptor.mediaPathKey, "filePath");
+  assert.equal(descriptor.operationEffect, "read");
+  inputSchema.required.push("page");
+  inputSchema.properties.page = { type: "integer" };
+  capabilities.tools.Read.supportsImages = false;
+  assert.deepEqual(descriptor.inputKeys, ["filePath"]);
+  assert.deepEqual(descriptor.required, ["filePath"]);
+  assert.equal(descriptor.mediaDeclaration, "media");
+  assert.equal(describeClientTool(target, capabilities).mediaDeclaration, "text");
+  assert.equal(describeClientTool({ name: "mcp__demo__Read" }).namespace, "mcp__demo");
+  assert.equal(describeClientTool({ name: "repo.read" }).namespace, "repo");
 });
 
 test("原生匹配在参数兼容的候选中优先用精确名，其次别名", () => {
@@ -336,6 +383,27 @@ test("OpenCode shell 等描述声明 Windows 使用 pwsh 的工具按平台包�
   const pureBash = { name: "bash", description: "Avoid pwsh; runs GNU bash.", parameters: openCodeShell.parameters };
   const bashArgs = callArgs(buildClientCall("bash", { command: "echo ok" }, pureBash, { root, worktreeRoot }));
   assert.equal(bashArgs.command, "echo ok");
+});
+
+test("Shell 方言按明确名称、肯定描述和平台默认值选择，否定 PowerShell 不包装", () => {
+  for (const [name, description, powershell] of [
+    ["exec_command", "", process.platform === "win32"],
+    ["exec_command", "Runs a command using Bash.", false],
+    ["exec_command", "Execute POSIX commands.", false],
+    ["power_shell", "", true],
+    ["shell", "Runs Bash, not PowerShell.", false],
+    ["exec_command", "Runs Bash, not PowerShell.", false],
+    ["shell", "Uses POSIX sh instead of pwsh.", false],
+    ["shell", "Runs in PowerShell, not Bash.", true],
+  ]) {
+    const target = { ...tool(name, { cmd: { type: "string" } }), description };
+    const built = buildClientCall("bash", { command: "pwd" }, target);
+    const dialect = powershell ? "powershell" : "posix";
+    assert.equal(isPowerShellTool(target), powershell, name + " " + description);
+    assert.equal(describeClientTool(target).shellDialect, dialect);
+    assert.equal(built.callPlan.shellDialect, dialect);
+    assert.equal(callArgs(built).cmd === "pwd", !powershell);
+  }
 });
 
 test("命令只重定向临时 worktree 下的 cwd 和命令路径，不覆盖外部绝对目录", () => {

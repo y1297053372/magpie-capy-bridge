@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { toolWaitText } from "../domain/errors.mjs";
-import { patchPaths, patchTextOf } from "./tool-mapping.mjs";
+import { READ_SHELL_FALLBACK_KIND, patchPaths, patchTextOf } from "./tool-mapping.mjs";
 
 function sha256Of(text) {
   return createHash("sha256").update(String(text ?? ""), "utf8").digest("hex");
@@ -92,13 +92,25 @@ export function shapeImageResult(originalPath, result) {
   return { kind: "media", mediaKind: "image", name: `${base}${ext}`, mediaType, bytes: img.data, isError: false };
 }
 
+// 桥使用 (plan, result, maxMcpChars)。旧入口的 handler 和 options 在边界转换一次。
 export function shapeClientResult(handler, params, content, isError = false, maxMcpChars = DEFAULT_MCP_RESULT_MAX_CHARS, options = {}) {
+  if (handler && typeof handler === "object") {
+    const plan = handler;
+    if (plan.mediaMode === "image") return shapeImageResult(plan.originalPath, params);
+    return shapeTextResult(plan, params?.content, params?.isError, content ?? DEFAULT_MCP_RESULT_MAX_CHARS);
+  }
+  const fallback = handler === READ_SHELL_FALLBACK_KIND;
+  return shapeTextResult({
+    handler: fallback ? (options?.originalHandler || "read") : handler, params,
+    shellFallback: fallback || options?.shellFallback === true, targetName: params?.name,
+  }, content, isError, maxMcpChars);
+}
+
+function shapeTextResult({ handler, params, shellFallback, targetName }, content, isError, maxMcpChars) {
   let text = typeof content === "string" ? content : content == null ? "" : String(content);
   const error = isError === true;
   const args = params && typeof params === "object" && !Array.isArray(params) ? params : {};
-  const shellFallback = handler === "read_shell_fallback" || options?.shellFallback === true;
-  const resultHandler = handler === "read_shell_fallback" ? (options?.originalHandler || "read") : handler;
-  if (shellFallback && (resultHandler === "read" || resultHandler === "file_read")) {
+  if (shellFallback && (handler === "read" || handler === "file_read")) {
     const clean = shellExitMarker(text);
     if (error)
       return isMissingFileError(clean)
@@ -119,7 +131,7 @@ export function shapeClientResult(handler, params, content, isError = false, max
       isError: error
     };
   }
-  if (resultHandler === "read") {
+  if (handler === "read") {
     return {
       kind: "read",
       content: text,
@@ -163,7 +175,7 @@ export function shapeClientResult(handler, params, content, isError = false, max
       isError: false
     };
   }
-  if (resultHandler === "file_read") {
+  if (handler === "file_read") {
     if (error && isMissingFileError(text))
       return { kind: "missing", isError: false };
     return {
@@ -188,8 +200,7 @@ export function shapeClientResult(handler, params, content, isError = false, max
   }
   if (handler === "mcp_call") {
     let outText = truncateToolText(text, maxMcpChars);
-    const targetName = String(args.name ?? "").trim();
-    if (!error && /(?:__load_tools|^load_tools)$/u.test(targetName))
+    if (!error && /(?:__load_tools|^load_tools)$/u.test(String(targetName ?? "").trim()))
       outText += "\n\n（以上工具已加载到客户端会话。若你的工具列表尚未刷新，可直接用准确的工具名经 mcp_call 调用；下一次 mcp_sync 也会同步最新工具列表。）";
     return {
       kind: "result",

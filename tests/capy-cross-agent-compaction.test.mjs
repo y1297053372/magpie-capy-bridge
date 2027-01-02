@@ -156,7 +156,7 @@ test("auto 保留显式压缩来源，其他来源、署名、工具引用和附
 test("压缩仅适用于同域、可对账、首条被替换的显式全历史", () => {
   const { invalid, ...decision } = plan([developer, summary, question]);
   assert.equal(invalid.prefixMatch, false);
-  assert.deepEqual(decision, { kind: "compacted", action: "compact_switch", start: 0, probe: "read_only", missing: "replace" });
+  assert.deepEqual(decision, { kind: "compacted", action: "compact_switch", start: 0, probe: "read_only", missing: "replace", allowTrim: false });
   for (const guard of [{ sameScope: false }, { canReconcile: false }, { toolReturn: { userTail: true } },
     { derived: { offset: () => -1 } }, { deltaInput: true }, { sent: [user("one")] }, { sent: [summary, assistant("other"), user("old")] },
     { patch: { sentHistory: undefined } }, { patch: { dropped: true } }, { patch: { heldTool: true } },

@@ -5,6 +5,8 @@
 
 ## 未发布
 
+- 收敛工具能力契约与不可变调用计划（`ToolDescriptor` / `CallPlan`）：从 `CAPABILITY_SPECS` 单源派生工具名单，修复 Shell 方言否定描述与图片文本化描述（UTF-8/Base64）误判，严格图片签名在直接 MCP/代理中共用输出约束，新工具超 40 个按批次续报不再吞漏，并以通用文件交付能力选择替代对 `present` 名称的硬编码。
+- 收敛回合决策器与状态迁移（不可变冻结 `TurnPlan`）：宿主关闭状态迁移唯一收口至 `thread-fsm.mjs` 的 `planReusedPatch`，移除 `turn-reuse.mjs` 依据错误字符串反推分支授权的 `BRANCH_MISMATCHES` 改判，显式拆分 `branchReason` 与 `allowTrim`，并统一单根与存在无关兄弟分支时的切模型选支行为。
 - 统一消息事实层（`CanonicalTurnInput`）：网关在附件预处理后一次性生成规范化只读消息事实（`run.turnInput`），工作目录、合成工具结果、分支隔离、压缩尾部、历史投影、模型切换窗口与工具恢复全链路复用同一事实源，消除各层重复解析与判据漂移；下沉纯图片回声与截短记忆快照判据至兼容层，解除 `turn-projection` 对 `attachments` 的依赖。
 - 消除 `scripts/setup-dsh-compaction-bridge.mjs` 中 658 行手工复制的主桥算法副本，改为安装期直接从 8 个纯生产 `.mjs` 模块确定性内联打包生成独立零依赖 CJS，彻底根除压缩桥与主插件双端摘要漂移。
 - 修复普通用户正文夹带 `<environment_context><cwd>` 或目录文本覆盖有效工作目录头的问题，目录提取仅接受独立环境快照与规范运行时提醒。

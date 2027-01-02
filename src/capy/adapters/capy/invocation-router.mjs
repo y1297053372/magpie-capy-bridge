@@ -1,7 +1,7 @@
 import { CAPY_WORKTREE_INSTRUCTION_NOTICE, isCapyWorktreeFrameworkPath } from "../../application/framework-reads.mjs";
 import { matchCapyBootstrapProbe, runCapyBootstrapProbe } from "../../application/bootstrap-probes.mjs";
 import { isBridgeableHandler, isExtraClientTool, mcpToolsOf, PROXY_TOOL_DEFINITION } from "../../application/tool-bridge.mjs";
-import { nativeToolClientStatus } from "../../application/tool-session.mjs";
+import { FILE_DELIVERY_ALIAS, selectFileDeliveryTool } from "../../application/tool-mapping.mjs";
 import { contextOf, fail, machineRefusal, ok, runMachineTool } from "./device-machine-tools.mjs";
 import { fileDeliveryRefusal, isFileDeliveryHandler } from "./machine-capability.mjs";
 import { jamIdOf, resolveMachineRoot } from "./machine-path.mjs";
@@ -150,13 +150,14 @@ function isResponseOpen(deps, target) {
   return deps.responseIsOpen(target);
 }
 
-function activePresent(deps, jamId, context, params) {
+function activeFileDeliveryTool(deps, jamId, context, params) {
   if (!jamId || !Array.isArray(context?.clientTools) || deps.outputOwnerKnown === false
+    || context.closed || context.recoveryTextOnly
     || (params?.jamId != null && params.jamId !== jamId)
     || (context.jamId !== undefined && context.jamId !== jamId)
     || (context.invocationScope !== undefined && context.invocationScope !== deps.invocationScope)
-    || deps.toolBridge?.isActiveContext?.(context) === false) return false;
-  return nativeToolClientStatus(context, "present") === "declared";
+    || deps.toolBridge?.isActiveContext?.(context) === false) return null;
+  return selectFileDeliveryTool(context.clientTools, context.toolChoice, context.clientCapabilities);
 }
 
 function routerContext(deps, jamId, root) {
@@ -192,8 +193,10 @@ export async function dispatchInvocation(deps, invocation, claim, target, emit) 
   // 已通过 begin 查重和恢复守卫。原生附件交付从不进入客户端映射或本地文件路径。
   const context = recoveryTextOnlyOf(deps, jamId).context;
   if (isFileDeliveryHandler(handler)) {
-    const present = activePresent(deps, jamId, context, params);
-    return refuse("file_delivery", fail("MachineServer.Unavailable", fileDeliveryRefusal(present)));
+    const tool = activeFileDeliveryTool(deps, jamId, context, params);
+    // 设备层仍只提供布尔模板，提示使用本轮选定的原名，绝不代执行。
+    const message = tool ? fileDeliveryRefusal(true).replace(FILE_DELIVERY_ALIAS, tool.name) : fileDeliveryRefusal();
+    return refuse("file_delivery", fail("MachineServer.Unavailable", message));
   }
 
   if (handler === "read" && isCapyWorktreeFrameworkPath(params?.path ?? params?.file_path)) {

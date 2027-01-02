@@ -6,6 +6,7 @@ import test from "node:test";
 import { InvocationRegistry } from "../src/capy/application/invocations.mjs";
 import { NativeToolGuard } from "../src/capy/application/native-tool-guard.mjs";
 import { ToolBridgeHub } from "../src/capy/application/tool-bridge.mjs";
+import { parseClientTools, selectFileDeliveryTool } from "../src/capy/application/tool-mapping.mjs";
 import { JamRootRegistry } from "../src/capy/adapters/capy/machine-path.mjs";
 import {
   RECOVERY_ALLOWED_HANDLERS,
@@ -67,7 +68,55 @@ function fileRouter(t) {
   return { deps, hub, jam, logs };
 }
 
+test("selectFileDeliveryTool 优先精确能力，强制选择、撤回、重名和同级歧义均受当前请求限制", () => {
+  const present = { name: "present" };
+  const ship = { name: "send_report", capabilities: { file_delivery: true } };
+  const other = { name: "share", capabilities: ["deliver_file"] };
+  const tools = [present, ship, other];
+  assert.equal(selectFileDeliveryTool([present]), present);
+  assert.equal(selectFileDeliveryTool([present, ship]), ship);
+  assert.equal(selectFileDeliveryTool([other, present]), other);
+  assert.equal(selectFileDeliveryTool(tools, "auto"), null);
+  assert.equal(selectFileDeliveryTool(tools, "none"), null);
+  assert.equal(selectFileDeliveryTool(tools, { name: "absent" }), null);
+  for (const tool of tools)
+    assert.equal(selectFileDeliveryTool(tools, { function: { name: tool.name } }), tool);
+  assert.equal(selectFileDeliveryTool([ship, { name: ship.name }, present]), null);
+  assert.equal(selectFileDeliveryTool([present], "auto", { tools: { present: { file_delivery: false } } }), null);
+  assert.equal(selectFileDeliveryTool([ship], "auto", { tools: { send_report: { deliver_file: false } } }), null);
+  assert.equal(selectFileDeliveryTool([{ name: "deliver_file" }, { name: "represent" }]), null);
+  assert.equal(selectFileDeliveryTool([{ name: "bad\nname", capabilities: ["present"] }]), null);
+  assert.equal(selectFileDeliveryTool([{ name: "capy_bridge_call", capabilities: ["file_delivery"] }]), null);
+});
+
 for (const handler of ["files_stage", "files_upload"]) {
+  test(handler + " 仅提示当前工具或请求显式声明的交付工具，仍不执行或泄露参数", async t => {
+    const { deps, hub, jam, logs } = fileRouter(t);
+    let id = 400;
+    const request = async () => {
+      const { replies } = await invoke(deps, ++id, jam, handler, { files: [{ path: "private-path" }] });
+      assert.equal(replies[0].payload.error.code, "MachineServer.Unavailable");
+      return replies[0].payload.error.message;
+    };
+    for (const flag of ["file_delivery", "deliver_file", "present"]) {
+      const tools = parseClientTools([{ name: "send_report", capabilities: { [flag]: true } }, { name: "present" }]);
+      hub.register(jam, { clientTools: tools, toolChoice: "auto" });
+      const direct = await request();
+      assert.match(direct, /不要重复.*send_report.*成功后.*不带 files 的 message_user/u);
+      assert.doesNotMatch(direct, /present|private-/u);
+      const clientTools = [{ name: "send_report" }];
+      const clientCapabilities = { tools: { send_report: { [flag]: true } } };
+      hub.register(jam, { clientTools, clientCapabilities });
+      assert.match(await request(), /send_report/u);
+      hub.register(jam, { clientTools, clientCapabilities, toolChoice: "none" });
+      assert.doesNotMatch(await request(), /send_report|message_user/u);
+      hub.register(jam, { toolChoice: "auto" });
+      assert.doesNotMatch(await request(), /send_report|message_user/u);
+    }
+    assert.equal(hub.hasPending(jam), false);
+    assert.doesNotMatch(JSON.stringify(logs), /send_report|private-/u);
+  });
+
   test(handler + " 始终拒绝，不读文件、不上传、不转工具，重复 POST 和 GET 只取原拒绝", async t => {
     const { deps, hub, jam, logs } = fileRouter(t);
     const params = { files: [{ path: "private-path", url: "private-url", headers: { demo: "private-header" } }] };

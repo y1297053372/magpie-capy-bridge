@@ -152,12 +152,10 @@ export function createToolBridgeLifecycle({
   }
 
   function* emitHeldCalls(calls, nativeTools) {
-    let sealedCalls = sealHeldCalls(calls);
-    // 标准流在 callsForDelivery 中已封存。独立调用或本轮限制变化时也要复核最终值。
-    if (hub.callsForDelivery && sealedCalls.some((call, i) => call.arguments !== calls[i].arguments)) {
-      sealedCalls = hub.callsForDelivery(jamId, calls, sealHeldCalls);
-      if (!sealedCalls.length) throw new CapyError("invalid_request", "封存后的参数不符合当前工具声明，本次调用未交付。");
-    }
+    // 即使事件中的参数无需限幅，也只能交付原桥核准的计划。无桥适配器保留旧封存入口。
+    const sealedCalls = hub.callsForDelivery
+      ? hub.callsForDelivery(jamId, calls, sealHeldCalls) : sealHeldCalls(calls);
+    if (!sealedCalls.length) throw new CapyError("invalid_request", "封存后的参数不符合当前工具声明，本次调用未交付。");
     nativeTools.clearFallbackTimers();
     run.needsProbe = true;
     if (session) {
@@ -169,8 +167,10 @@ export function createToolBridgeLifecycle({
     const context = hub.contextOf(jamId);
     if (context) context.offeredCallIds = new Set(sealedCalls.map(call => call.id));
     const items = sealedCalls.map(call => context?.pending.get(call.id));
+    const noticeBatch = { reported: false };
     for (const pending of items) {
       if (pending) {
+        pending.noticeBatch = noticeBatch;
         pending.offered = true;
         pending.clientState = "offered";
       }
@@ -255,7 +255,8 @@ export function settleMatchedResults(hub, jamId, requestNo, matchedToolResults, 
     // 前一项的同步响应也可能触发下一项取消。每次写回都核实同一个活对象。
     if (!pending || pending.settled || hub.contextOf(jamId)?.pending.get(message.toolCallId) !== pending
       || hub.findByCallId(message.toolCallId) !== pending || !pendingBelongsTo(pending, hub.contextOf(jamId), delivery)) throw unconfirmedToolResult();
-    const images = pending.image || pending.mediaProbe ? pendingImages.get(message.toolCallId) ?? [] : [];
+    const acceptsImages = pending.plan ? pending.plan.mediaMode !== "text" : pending.image || pending.mediaProbe;
+    const images = acceptsImages ? pendingImages.get(message.toolCallId) ?? [] : [];
     const accepted = hub.settle(jamId, message.toolCallId, {
       content: textOfContent(message.content),
       isError: typeof message.isError === "boolean" ? message.isError : undefined,
